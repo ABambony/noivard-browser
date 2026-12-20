@@ -376,6 +376,11 @@ pub(super) unsafe fn show(owner: H, items: &[&str], selected: Option<usize>, at:
             }
             break;
         }
+        // Closing the owner while a menu is open must leave this nested loop
+        // so the browser can process its queued exit action.
+        if msg.hw == owner && msg.m == 0x10 {
+            p.done = true;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

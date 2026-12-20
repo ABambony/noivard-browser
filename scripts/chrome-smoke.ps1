@@ -16,7 +16,12 @@ public class ChromeWindow {
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h,out Rect r);
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
- [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern bool SetWindowText(IntPtr h,string text);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,string text);
+ public static void Filter(IntPtr h,string text) {
+   var field=GetDlgItem(h,102);
+   if(field==IntPtr.Zero)throw new Exception("Missing search field");
+   SendMessage(field,0xC,IntPtr.Zero,text);
+ }
  [StructLayout(LayoutKind.Sequential)] public struct Rect {public int x,y,w,h;}
  public static void Click(IntPtr h,int x,int y) {
   double s=GetDpiForWindow(h)/96.0;
@@ -87,7 +92,7 @@ try {
  [ChromeWindow]::Key($popup,40)
  [ChromeWindow]::Key($popup,13)
  Start-Sleep -Milliseconds 250
- [void][ChromeWindow]::SetWindowText([ChromeWindow]::GetDlgItem($window,102),'Кнопка загрузок')
+ [ChromeWindow]::Filter($window,'Кнопка загрузок')
  Start-Sleep -Milliseconds 350
  Save-Chrome $window '12-toolbar-setting'
  [ChromeWindow]::Click($window,($bx+$bw-30),268)
