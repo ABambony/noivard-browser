@@ -858,7 +858,7 @@ impl Frame {
                     ""
                 }
             )
-        } else if let Some(p @ (READING | SETS | RULES | SHIELD)) = a.page {
+        } else if let Some(p) = a.page {
             format!(
                 "{} — NOIVARD{}",
                 PAGES[p],

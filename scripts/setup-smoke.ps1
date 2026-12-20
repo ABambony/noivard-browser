@@ -21,6 +21,7 @@ public static class SetupWindow {
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int process);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect rect);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int x,y,width,height; }
 
@@ -73,6 +74,7 @@ function Save-Panel([IntPtr]$window, [string]$name) {
             $dc = $canvas.GetHdc()
             try {
                 if (![SetupWindow]::PrintWindow($window, $dc, 3)) { throw "Cannot capture $name" }
+                [void][SetupWindow]::SendMessage($window, 0x318, $dc, [IntPtr]::Zero)
             } finally { $canvas.ReleaseHdc($dc) }
         } finally { $canvas.Dispose() }
         $image.Save((Join-Path $screens.FullName "$name.png"), [Drawing.Imaging.ImageFormat]::Png)
