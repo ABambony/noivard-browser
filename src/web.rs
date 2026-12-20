@@ -81,9 +81,14 @@ unsafe fn strval(p: H, i: usize) -> String {
 }
 thread_local! {
  static READY:Cell<Option<H>>=const{Cell::new(None)};
- static POLICY:Cell<[usize;30]>=const{Cell::new([0;30])};
+ static POLICY:Cell<[usize;OPTS.len()]>=const{Cell::new([0;OPTS.len()])};
+ static EXCEPTIONS:RefCell<std::collections::BTreeSet<String>>=Default::default();
+ static BLOCKED:RefCell<HashMap<usize,u64>>=Default::default();
  static ORIGINS:RefCell<HashMap<usize,String>>=RefCell::new(HashMap::new());
  static COUNT:Cell<u64>=const{Cell::new(0)};
+}
+pub fn blocked(id: usize) -> u64 {
+    BLOCKED.with(|m| m.borrow().get(&id).copied().unwrap_or(0))
 }
 pub fn count() -> u64 {
     COUNT.with(Cell::get)
@@ -214,11 +219,19 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
             dropref(q)
         }
     } else if a != 0 {
-        if h.kind == NavigationStartingEventHandler {
+        if h.kind == ProcessFailedEventHandler {
+            match get(a, 3) {
+                kind @ (0 | 1) => signal(Event::Crashed(id, kind == 0)),
+                2 => signal(Event::Note("Страница не отвечает")),
+                _ => {}
+            }
+        } else if h.kind == NavigationStartingEventHandler {
             let url = strval(a, 3);
             if !web(&url) && url != "about:blank" {
                 call!(a,8,i32=>1);
             } else {
+                BLOCKED.with(|m| m.borrow_mut().remove(&id));
+                ORIGINS.with(|m| m.borrow_mut().insert(id, url));
                 signal(Event::Busy(id, true))
             }
         } else if h.kind == NewWindowRequestedEventHandler {
@@ -255,7 +268,13 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
                         let u = strval(req, 3);
                         dropref(req);
                         deny = ORIGINS.with(|o| {
-                            block(&u, o.borrow().get(&id).map(String::as_str).unwrap_or(""))
+                            EXCEPTIONS.with(|e| {
+                                privacy::filtered(
+                                    &u,
+                                    o.borrow().get(&id).map(String::as_str).unwrap_or(""),
+                                    &e.borrow(),
+                                )
+                            })
                         });
                     }
                 }
@@ -263,8 +282,14 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
                     let mut r = 0;
                     call!(h.env,4,H=>0,i32=>403,*const u16=>wide("Blocked").as_ptr(),*const u16=>wide("Cache-Control: no-store").as_ptr(),*mut H=>&mut r);
                     if r != 0 {
-                        call!(a,5,H=>r);
+                        let hr = call!(a,5,H=>r);
                         dropref(r);
+                        if hr < 0 {
+                            return 0;
+                        }
+                        if cfg[15] != 0 && !(k == 3 && cfg[21] == 0) {
+                            BLOCKED.with(|m| *m.borrow_mut().entry(id).or_default() += 1);
+                        }
                         COUNT.with(|q| q.set(q.get() + 1));
                     }
                 }
@@ -428,6 +453,7 @@ impl Engine {
             (11, SourceChangedEventHandler),
             (15, NavigationCompletedEventHandler),
             (23, PermissionRequestedEventHandler),
+            (25, ProcessFailedEventHandler),
             (44, NewWindowRequestedEventHandler),
             (46, DocumentTitleChangedEventHandler),
             (55, WebResourceRequestedEventHandler),
@@ -475,6 +501,12 @@ impl Engine {
     pub unsafe fn apply(&self, a: &App) {
         let cfg = a.prefs.v;
         POLICY.with(|q| q.set(cfg));
+        EXCEPTIONS.with(|e| e.borrow_mut().clone_from(&a.prefs.exceptions));
+        if self.profile != 0 && !self.tracking(cfg[30]) {
+            signal(Event::Note(
+                "Обновите WebView2 для настройки защиты от слежки",
+            ))
+        }
         for p in self.pages.values() {
             let s = obj(p.v, 3);
             if s == 0 {
@@ -495,6 +527,19 @@ impl Engine {
             call!(self.profile,7,*const u16=>wide(&a.prefs.folder).as_ptr());
         }
     }
+    pub unsafe fn tracking(&self, level: usize) -> bool {
+        if self.profile == 0 {
+            return true;
+        }
+        // ICoreWebView2Profile3::put_PreferredTrackingPreventionLevel
+        let q = qi(self.profile, 0xb188e65956854e05bdbafc640e0f1992);
+        if q == 0 {
+            return false;
+        }
+        let ok = call!(q,14,i32=>level as i32) >= 0;
+        dropref(q);
+        ok
+    }
     pub unsafe fn navigate(&self, id: usize, url: &str) -> bool {
         if !web(url) {
             return false;
@@ -506,6 +551,7 @@ impl Engine {
         call!(p.v,5,*const u16=>wide(url).as_ptr()) >= 0
     }
     pub fn remove(&mut self, id: usize) {
+        BLOCKED.with(|m| m.borrow_mut().remove(&id));
         self.pages.remove(&id);
         if self.pages.is_empty() {
             unsafe {

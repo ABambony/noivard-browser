@@ -14,6 +14,7 @@ function Install-Browser {
     if ((Get-ItemProperty $key).DisplayVersion -ne $env:EXPECTED_VERSION) { throw 'Missing registration' }
     if ((Get-Item $exe).VersionInfo.ProductVersion -ne $env:EXPECTED_VERSION) { throw 'Wrong PE version' }
     if (!(Test-Path "$dir/WebView2Loader.dll")) { throw 'Missing loader' }
+    if (!(Test-Path "$dir/ThirdParty.txt") -or !(Test-Path "$dir/AdAway.txt")) { throw 'Missing license notices' }
     if (!(Test-Path "$dir/Uninstall.exe")) { throw 'No uninstaller' }
 }
 Install-Browser
@@ -43,20 +44,43 @@ $server = Start-Process python -ArgumentList @('-m','http.server','17836','--bin
 try {
     Start-Sleep -Seconds 2
     if ($server.HasExited) { throw 'Local test server failed' }
-    $page = Start-Process $exe -ArgumentList 'http://127.0.0.1:17836/' -PassThru
-    try {
-        for ($i=0; $i -lt 100; $i++) {
-            Start-Sleep -Milliseconds 400
+    function Test-Page([string]$expected) {
+        $page = Start-Process $exe -ArgumentList 'http://127.0.0.1:17836/' -PassThru
+        try {
+            for ($i=0; $i -lt 100; $i++) {
+                Start-Sleep -Milliseconds 400
+                $page.Refresh()
+                if ($page.HasExited) { throw 'Browser exited early' }
+                if ($page.MainWindowTitle -like "$expected*") { break }
+            }
+            Write-Host "Page title $($page.MainWindowTitle)"
+            Start-Sleep -Milliseconds 600
             $page.Refresh()
-            if ($page.HasExited) { throw 'Browser exited early' }
-            if ($page.MainWindowTitle -like 'Ready-42*') { break }
+            if ($page.MainWindowTitle -notlike "$expected*") { throw 'JavaScript navigation failed' }
+            if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) { throw 'Close failed' }
+        } finally {
+            if (!$page.HasExited) { $page.Kill() }
         }
-        Write-Host "Page title $($page.MainWindowTitle)"
-        if ($page.MainWindowTitle -notlike 'Ready-42*') { throw 'JavaScript navigation failed' }
-        if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) { throw 'Close failed' }
-    } finally {
-        if (!$page.HasExited) { $page.Kill() }
     }
+    Test-Page 'Ready-42'
+    $prefs = [IO.File]::ReadAllText($profileFile)
+    if (!$prefs.Contains("O`t20`t1`n")) { throw 'JavaScript setting not found' }
+    [IO.File]::WriteAllText($profileFile,$prefs.Replace("O`t20`t1`n","O`t20`t0`n"))
+    Test-Page 'Initial'
+    if (![IO.File]::ReadAllText($profileFile).Contains("O`t20`t0`n")) { throw 'JavaScript unexpectedly enabled' }
+    $digest = (Get-FileHash $profileFile).Hash
+    $private = Start-Process $exe -ArgumentList '--private' -PassThru
+    try {
+        for ($i=0; $i -lt 60; $i++) {
+            Start-Sleep -Milliseconds 200
+            $private.Refresh()
+            if ($private.MainWindowTitle -like '*Приватно*') { break }
+        }
+        if ($private.MainWindowTitle -notlike '*Приватно*' -or !$private.CloseMainWindow() -or !$private.WaitForExit(10000)) { throw 'Private window failed' }
+    } finally {
+        if (!$private.HasExited) { $private.Kill() }
+    }
+    if ((Get-FileHash $profileFile).Hash -ne $digest) { throw 'Private window changed profile' }
 } finally {
     if (!$server.HasExited) { $server.Kill() }
 }

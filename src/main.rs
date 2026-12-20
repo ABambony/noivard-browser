@@ -1,6 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
+mod privacy;
 mod profile;
+#[cfg(test)]
+use privacy::block;
 mod ui;
 mod update;
 #[cfg(windows)]
@@ -54,7 +57,7 @@ const PAGES: [&str; 12] = [
 const ENGINES: [&str; 4] = ["Google", "DuckDuckGo", "Bing", "Яндекс"];
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
 const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
-const OPTS: [(&str, usize, &[&str], usize); 30] = [
+const OPTS: [(&str, usize, &[&str], usize); 31] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
         "При запуске",
@@ -95,7 +98,7 @@ const OPTS: [(&str, usize, &[&str], usize); 30] = [
     ("Приостанавливать фоновые вкладки", SMART, &[], 1),
     ("Защищать вкладки со звуком", SMART, &[], 1),
     ("Записывать историю посещений", PRIV, &[], 1),
-    ("Блокировать известные трекеры", PRIV, &[], 1),
+    ("Фильтр рекламы и трекеров", PRIV, &[], 1),
     ("Блокировать всплывающие окна", PRIV, &[], 1),
     ("Предлагать сохранение паролей", PRIV, &[], 0),
     ("Автозаполнение форм", PRIV, &[], 0),
@@ -117,6 +120,12 @@ const OPTS: [(&str, usize, &[&str], usize); 30] = [
     ("Подтверждать закрытие нескольких вкладок", GENERAL, &[], 1),
     ("Фоновый звук", SMART, &["Разрешить", "Отключить"], 0),
     ("Предлагать обновления с GitHub", ABOUT, &[], 1),
+    (
+        "Защита от слежки WebView2",
+        PRIV,
+        &["Отключена", "Базовая", "Сбалансированная", "Строгая"],
+        2,
+    ),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {
@@ -261,16 +270,10 @@ fn within(host: &str, name: &str) -> bool {
     let h = host.trim_end_matches('.');
     h == name || h.strip_suffix(name).is_some_and(|p| p.ends_with('.'))
 }
-fn block(url: &str, origin: &str) -> bool {
-    let Some(h) = host(url) else { return false };
-    let h = h.to_ascii_lowercase();
-    TRACKERS
-        .iter()
-        .any(|d| within(&h, d) && !within(&host(origin).unwrap_or("").to_ascii_lowercase(), d))
-}
 #[derive(Clone, PartialEq)]
 struct Prefs {
-    v: [usize; 30],
+    v: [usize; OPTS.len()],
+    exceptions: std::collections::BTreeSet<String>,
     pins: Vec<Link>,
     stars: Vec<Link>,
     history: Vec<Link>,
@@ -283,6 +286,7 @@ struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            exceptions: Default::default(),
             v: std::array::from_fn(|i| OPTS[i].3),
             pins: [
                 ("YouTube", "www.youtube.com"),
@@ -333,6 +337,9 @@ impl Prefs {
         for (i, n) in self.v.iter().enumerate() {
             s += &format!("O\t{i}\t{n}\n")
         }
+        for name in &self.exceptions {
+            s += &format!("X\t{name}\n")
+        }
         for (kind, list) in [
             ("P", &self.pins),
             ("B", &self.stars),
@@ -365,6 +372,11 @@ impl Prefs {
             let val = a.next().unwrap_or("");
             match kind {
                 "H" if web(k) => p.home = k.into(),
+                "X" if !k.is_empty()
+                    && privacy::site(&format!("https://{k}")).as_deref() == Some(k) =>
+                {
+                    p.exceptions.insert(k.to_owned());
+                }
                 "D" => p.folder = clean(k),
                 "A" => p.selected = k.parse().unwrap_or(0),
                 "F" => {
@@ -404,6 +416,7 @@ struct Tab {
     id: usize,
     link: Link,
     live: bool,
+    crashed: bool,
     busy: bool,
     pinned: bool,
     muted: bool,
@@ -417,6 +430,7 @@ impl Tab {
             id,
             link: Link::new("Новая вкладка", ""),
             live: false,
+            crashed: false,
             busy: false,
             pinned: false,
             muted: false,
@@ -424,6 +438,12 @@ impl Tab {
             zoom,
             last: Instant::now(),
         }
+    }
+    fn crashed(&mut self) {
+        self.live = false;
+        self.busy = false;
+        self.playing = false;
+        self.crashed = true;
     }
     fn sleepy(&self, p: &Prefs) -> bool {
         self.live
@@ -462,6 +482,19 @@ struct App {
     dir: PathBuf,
 }
 impl App {
+    fn fail_pages(&mut self, id: usize, all: bool) -> Vec<usize> {
+        if !self.tabs.iter().any(|t| t.id == id && t.live) {
+            return vec![];
+        }
+        self.tabs
+            .iter_mut()
+            .filter(|t| t.live && (all || id == t.id))
+            .map(|t| {
+                t.crashed();
+                t.id
+            })
+            .collect()
+    }
     fn new(prefs: Prefs, private: bool, dir: PathBuf) -> Self {
         let mut a = Self {
             baseline: prefs.clone(),

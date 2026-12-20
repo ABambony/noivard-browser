@@ -24,3 +24,4 @@ pub const Environment10: u128 = 0xee0eb9df6f1246ceb53f3f47b9c928e0;
 pub const Profile2: u128 = 0xfa740d4b5eae4344a8ad74be31925397;
 pub const ClearBrowsingDataCompletedHandler: u128 = 0xe9710a061d1d49b28234226f35846ae5;
 pub const Settings4: u128 = 0xcb56846c41684d53b04f03b6d6796ff2;
+pub const ProcessFailedEventHandler: u128 = 0x79e0aea4990b42d9aa1d0fcc2e5bc7f1;

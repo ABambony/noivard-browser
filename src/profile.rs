@@ -48,12 +48,19 @@ impl Prefs {
         p.v[15] = v["protect"].as_bool().unwrap_or(true) as usize;
         Ok(p)
     }
-    fn merge(&mut self, old: &Self, other: Self) {
+    fn merge(&mut self, old: &Self, mut other: Self) {
         for (i, v) in self.v.iter_mut().enumerate() {
             if *v == old.v[i] {
                 *v = other.v[i]
             }
         }
+        for added in self.exceptions.difference(&old.exceptions) {
+            other.exceptions.insert(added.clone());
+        }
+        for removed in old.exceptions.difference(&self.exceptions) {
+            other.exceptions.remove(removed);
+        }
+        self.exceptions = other.exceptions;
         if self.folder == old.folder {
             self.folder = other.folder
         }

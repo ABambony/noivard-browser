@@ -134,6 +134,17 @@ impl Scene {
                 (1, -2),
             ],
             Act::Do(6) => &[(0, -8), (0, 3), (-5, -2), (0, 3), (5, -2)],
+            Act::Do(26) => &[
+                (0, -8),
+                (7, -5),
+                (7, 0),
+                (5, 5),
+                (0, 9),
+                (-5, 5),
+                (-7, 0),
+                (-7, -5),
+                (0, -8),
+            ],
             Act::Panel(TABS) => &[(-5, -2), (0, 3), (5, -2)],
             Act::Panel(BOOK) => &[(-5, -7), (5, -7), (5, 7), (0, 3), (-5, 7), (-5, -7)],
             Act::Do(21) => {
@@ -473,7 +484,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             if a.home() && i < 3 { dim } else { ink },
         )
     }
-    let len = w - 261;
+    let len = w - 294;
     let bh = if compact { 25 } else { 33 };
     s.rect([148, nav - bh / 2, len, bh], 10, field);
     s.rect([161, nav - 6, 11, 11], 6, dim);
@@ -481,6 +492,21 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
     s.line(&[(170, nav + 3), (174, nav + 7)], 1, dim);
     s.input = Some(([184, nav - 8, len - 74, 18], field, ink));
     s.icon([148 + len - 34, nav - 14, 29, 28], Act::Star, a, ink);
+    let shield_on = a.prefs.v[15] != 0
+        && !privacy::site(&a.tab().link.url).is_some_and(|name| a.prefs.exceptions.contains(&name));
+    s.icon(
+        [w - 138, nav - 15, 31, 30],
+        Act::Do(26),
+        a,
+        if shield_on { accent } else { dim },
+    );
+    if shield_on {
+        s.line(
+            &[(w - 126, nav), (w - 124, nav + 2), (w - 120, nav - 3)],
+            1,
+            accent,
+        )
+    }
     for (i, act) in [Act::Panel(BOOK), Act::Do(6), Act::Do(21)]
         .into_iter()
         .enumerate()
@@ -504,7 +530,32 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             s.text(r, &l.label, 13, 400, ink, true)
         }
     }
-    if a.home() {
+    if a.page.is_none() && a.tab().crashed {
+        let x = w / 2;
+        let y = (h + t) / 2;
+        s.rect([0, t, w, h - t], 0, bg);
+        s.list.push(Item::Image([x - 24, y - 112, 48, 43], "mark"));
+        s.text(
+            [0, y - 55, w, 36],
+            "Вкладка перестала отвечать",
+            22,
+            600,
+            ink,
+            true,
+        );
+        s.text(
+            [0, y - 11, w, 26],
+            "Можно открыть страницу заново. Несохранённые данные могли пропасть.",
+            13,
+            400,
+            dim,
+            true,
+        );
+        let b = [x - 110, y + 41, 220, 42];
+        s.hitbox(b, Act::Do(29), a);
+        s.rect(b, 12, accent);
+        s.text(b, "Восстановить вкладку", 14, 600, base, true);
+    } else if a.home() {
         home(
             &mut s,
             a,
@@ -570,8 +621,14 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         );
         s.icon([bx + bw - 32, sy + 1, 32, 32], Act::Dismiss, a, ink);
         let mut rows: Vec<(String, String, Act)> = vec![];
+        let searching = page <= ABOUT && !a.filter.is_empty();
         for (i, (name, group, opts, _)) in OPTS.iter().enumerate() {
-            if *group == page {
+            if if searching {
+                name.to_lowercase().contains(&a.filter)
+                    || opts.iter().any(|s| s.to_lowercase().contains(&a.filter))
+            } else {
+                *group == page
+            } {
                 let v = a.prefs.v[i];
                 let val = if opts.is_empty() {
                     if v == 1 {
@@ -585,11 +642,21 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 rows.push((name.to_string(), val.into(), Act::Set(i)))
             }
         }
-        let mut y = sy + 60;
+        let mut y = sy + 54;
+        if page <= ABOUT {
+            s.rect([bx, y, bw, 39], 10, if light { 0xd2d8e1 } else { 0x35353c });
+            s.rect([bx + 1, y + 1, bw - 2, 37], 9, field);
+            s.rect([bx + 14, y + 12, 12, 12], 6, dim);
+            s.rect([bx + 15, y + 13, 10, 10], 5, field);
+            s.line(&[(bx + 24, y + 22), (bx + 29, y + 27)], 1, dim);
+            s.field = Some(([bx + 40, y + 9, bw - 56, 22], field, ink));
+            y += 54
+        }
         let mut push = |label: &str, value: &str, op: usize| {
             rows.push((label.into(), value.into(), Act::Do(op)))
         };
         match page {
+            _ if searching => {}
             MENU => {
                 for (i, (n, v)) in [
                     ("Новая вкладка", "Ctrl+T"),
@@ -607,8 +674,16 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     push(n, v, i)
                 }
             }
-            GENERAL => push("Адрес домашнего сайта", &a.prefs.home, 8),
+            GENERAL => {
+                push("Адрес домашнего сайта", &a.prefs.home, 8);
+                push("Браузер по умолчанию", "Выбрать в Windows", 28)
+            }
             PRIV => {
+                push(
+                    "Исключения фильтра",
+                    &format!("Сайтов: {}", a.prefs.exceptions.len()),
+                    27,
+                );
                 push("Удалить cookies и данные сайтов", "Потребуется вход", 9);
                 push("Очистить кэш", "", 10);
                 push("Очистить историю", "", 11)
@@ -654,6 +729,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 push("От запуска кода до отрисовки", &a.timing, 99);
                 push("Веб-движок", "Microsoft WebView2", 99);
 
+                push("Лицензии компонентов", "Открыть", 30);
                 push("Открыть папку профиля", "", 18)
             }
             ADD => {
@@ -736,7 +812,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         let rh = if w < 850 || matches!(page, HIST | BOOK | TABS) {
             54
         } else {
-            44
+            50
         };
         let cap = ((h - y - 48) / rh).max(1) as usize;
         s.maxscroll = rows.len().saturating_sub(cap);
@@ -762,6 +838,66 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             if *act != Act::Do(99) {
                 s.hitbox(b, *act, a)
             }
+            if let Act::Set(i) = *act {
+                let toggle = OPTS[i].2.is_empty();
+                let width = if toggle {
+                    38
+                } else {
+                    (bw * 39 / 100).clamp(170, 254)
+                };
+                let x = bx + bw - width - 14;
+                let cy = y + rh / 2;
+                s.text([bx + 15, y, x - bx - 23, rh], label, 13, 400, ink, false);
+                if toggle {
+                    let on = a.prefs.v[i] > 0;
+                    s.rect(
+                        [x, cy - 10, 38, 20],
+                        10,
+                        if on {
+                            accent
+                        } else if light {
+                            0xb1b9c7
+                        } else {
+                            0x54545f
+                        },
+                    );
+                    s.rect(
+                        [x + if on { 21 } else { 3 }, cy - 7, 14, 14],
+                        7,
+                        if on { base } else { 0xffffff },
+                    );
+                } else {
+                    s.rect(
+                        [x, cy - 16, width, 32],
+                        8,
+                        if light { 0xcdd4df } else { 0x47474f },
+                    );
+                    s.rect(
+                        [x + 1, cy - 15, width - 2, 30],
+                        7,
+                        if light { 0xffffff } else { 0x303035 },
+                    );
+                    s.text(
+                        [x + 11, cy - 14, width - 39, 28],
+                        value,
+                        13,
+                        400,
+                        ink,
+                        false,
+                    );
+                    s.line(
+                        &[
+                            (x + width - 23, cy - 2),
+                            (x + width - 18, cy + 3),
+                            (x + width - 13, cy - 2),
+                        ],
+                        1,
+                        ink,
+                    )
+                }
+                y += rh;
+                continue;
+            }
             let small = w < 850 || matches!(act, Act::Open(..) | Act::Tab(_));
             let sw = if small { bw - 65 } else { bw * 58 / 100 };
             s.text(
@@ -774,16 +910,6 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             );
             if let Act::Open(p, i) = *act {
                 s.icon([bx + bw - 43, y + 8, 31, 32], Act::Del(p, i), a, dim)
-            }
-            if let Act::Set(i) = *act {
-                if OPTS[i].2.is_empty() && !small {
-                    let x = bx + bw - 53;
-                    let on = a.prefs.v[i] > 0;
-                    s.rect([x, y + 13, 32, 17], 9, if on { accent } else { dim });
-                    s.rect([x + if on { 17 } else { 2 }, y + 15, 13, 13], 7, base);
-                    y += rh;
-                    continue;
-                }
             }
             if small {
                 s.text(

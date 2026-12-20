@@ -158,6 +158,7 @@ extern "system" {
     fn AppendMenuW(m: H, f: u32, id: usize, t: W) -> i32;
     fn TrackPopupMenu(m: H, f: u32, x: i32, y: i32, n: i32, h: H, r: H) -> i32;
     fn DestroyMenu(m: H) -> i32;
+    fn ClientToScreen(h: H, p: *mut Point) -> i32;
     fn GetCursorPos(p: *mut Point) -> i32;
 }
 #[link(name = "gdi32")]
@@ -216,6 +217,7 @@ pub enum Event {
     Note(&'static str),
     Update(usize, Link, bool, bool),
     Busy(usize, bool),
+    Crashed(usize, bool),
     Sound(usize, bool),
     Open(String, bool),
     SaveAs(H, H, String),
@@ -285,7 +287,8 @@ unsafe fn paint(h: H) {
         }
         let mut r = Rect::default();
         GetClientRect(h, &mut r);
-        if s.field.is_none()
+        if !s.hits.iter().any(|(_, a)| *a == Act::Do(29))
+            && s.field.is_none()
             && s.list.len() < 100
             && s.hits.iter().all(|(_, a)| !matches!(a, Act::Dismiss))
         {
@@ -588,21 +591,55 @@ unsafe fn dialog(h: H, save: bool, name: &str, ext: &str) -> Option<String> {
         None
     }
 }
+unsafe fn open_system(h: H, target: &str) -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(h: H, op: W, file: W, args: W, dir: W, show: i32) -> H;
+    }
+    let null = std::ptr::null();
+    ShellExecuteW(h, null, wide(target).as_ptr(), null, null, 1) > 32
+}
 unsafe fn confirm(h: H, s: &str) -> bool {
     MessageBoxW(h, wide(s).as_ptr(), wide("NOIVARD").as_ptr(), 0x124) == 6
 }
 unsafe fn menu(h: H, items: &[&str]) -> i32 {
+    choose(h, items, None)
+}
+unsafe fn choose(h: H, items: &[&str], selection: Option<(usize, usize)>) -> i32 {
     let m = CreatePopupMenu();
     for (i, n) in items.iter().enumerate() {
         AppendMenuW(
             m,
-            if n.is_empty() { 0x800 } else { 0 },
+            if n.is_empty() {
+                0x800
+            } else if selection.is_some_and(|(_, v)| v == i) {
+                8
+            } else {
+                0
+            },
             i + 1,
             wide(n).as_ptr(),
         );
     }
     let mut p = Point::default();
     GetCursorPos(&mut p);
+    if let Some((index, _)) = selection {
+        let rect = SCENE.with(|s| {
+            s.borrow().as_ref().and_then(|s| {
+                s.hits
+                    .iter()
+                    .find(|(_, act)| *act == Act::Set(index))
+                    .map(|r| r.0)
+            })
+        });
+        if let Some([x, y, w, height]) = rect {
+            p = Point {
+                x: px(x + w - (w * 39 / 100).clamp(170, 254) - 14),
+                y: px(y + height / 2 + 16),
+            };
+            ClientToScreen(h, &mut p);
+        }
+    }
     let i = TrackPopupMenu(m, 0x102, p.x, p.y, 0, h, 0);
     DestroyMenu(m);
     i - 1
@@ -699,6 +736,8 @@ impl Frame {
                 let mode = if i == 0 { 100 } else { a.page.unwrap_or(101) };
                 let cue = if i == 0 {
                     "Поиск или адрес сайта".into()
+                } else if mode <= ABOUT {
+                    "Поиск по всем настройкам".into()
                 } else if i == 2 {
                     "Название (необязательно)".into()
                 } else if mode == ADD {
@@ -762,7 +801,9 @@ impl Frame {
     unsafe fn ensure(&mut self, a: &mut App) -> bool {
         let id = a.tab().id;
         if !self.web.create(id, a) {
-            MessageBoxW(self.h,wide("Не удалось запустить веб-движок. Проверьте наличие WebView2Loader.dll рядом с NOIVARD.exe и установленного Microsoft Edge WebView2 Runtime.").as_ptr(),wide("NOIVARD").as_ptr(),16);
+            if confirm(self.h,"Не удалось запустить WebView2. Открыть страницу Microsoft для установки или восстановления WebView2 Runtime?"){
+                open_system(self.h,"https://developer.microsoft.com/microsoft-edge/webview2/");
+            }
             return false;
         }
         true
@@ -775,6 +816,7 @@ impl Frame {
             a.page = None;
             let t = &mut a.tabs[a.at];
             t.live = true;
+            t.crashed = false;
             t.busy = true;
             t.link = Link::new(host(&url).unwrap_or("Сайт"), &url);
             set(self.ed[1], "");
@@ -783,7 +825,7 @@ impl Frame {
         }
     }
     unsafe fn wake(&mut self, a: &mut App) {
-        if !a.tab().live && web(&a.tab().link.url) {
+        if !a.tab().live && !a.tab().crashed && web(&a.tab().link.url) {
             self.go(a, a.tab().link.url.clone());
             if !a.tab().live {
                 a.add(Link::new("Новая вкладка", ""), true)
@@ -1072,6 +1114,7 @@ impl Frame {
                     "Вернуть настройки и ярлыки по умолчанию? Закладки и история сохранятся.",
                 ) {
                     let p = Prefs::default();
+                    a.prefs.exceptions.clear();
                     a.prefs.v = p.v;
                     a.prefs.pins = p.pins;
                     a.prefs.home = p.home;
@@ -1081,6 +1124,75 @@ impl Frame {
                     }
                     self.web.apply(a);
                     a.note("Настройки сброшены")
+                }
+            }
+            26 => {
+                let Some(site) = privacy::site(&a.tab().link.url) else {
+                    a.open_panel(PRIV);
+                    return;
+                };
+                let title = format!("{}  ·  Заблокировано: {}", site, web::blocked(id));
+                let off = a.prefs.exceptions.contains(&site);
+                let toggle = if a.prefs.v[15] == 0 {
+                    "Включить фильтр рекламы"
+                } else if off {
+                    "Включить фильтр на этом сайте"
+                } else {
+                    "Выключить фильтр на этом сайте"
+                };
+                match menu(h, &[&title, "", toggle, "Настройки защиты"]) {
+                    2 => {
+                        if off || a.prefs.v[15] == 0 {
+                            a.prefs.v[15] = 1;
+                            a.prefs.exceptions.remove(&site);
+                        } else {
+                            a.prefs.exceptions.insert(site);
+                        }
+                        self.web.apply(a);
+                        if confirm(h, "Перезагрузить страницу для применения фильтра?")
+                        {
+                            self.web.action(id, 31);
+                        }
+                    }
+                    3 => a.open_panel(PRIV),
+                    _ => {}
+                }
+            }
+            27 => {
+                let sites: Vec<_> = a.prefs.exceptions.iter().cloned().collect();
+                if sites.is_empty() {
+                    a.note("Для исключения сайта нажмите щит рядом с адресом");
+                    return;
+                }
+                let names: Vec<_> = sites
+                    .iter()
+                    .map(|s| format!("Вернуть защиту для {s}"))
+                    .collect();
+                let labels: Vec<_> = names.iter().map(String::as_str).collect();
+                if let Some(site) = sites.get(menu(h, &labels) as usize) {
+                    a.prefs.exceptions.remove(site);
+                    self.web.apply(a);
+                    a.note("Фильтр включится при следующей загрузке")
+                }
+            }
+            28 => {
+                if !open_system(h, "ms-settings:defaultapps") {
+                    a.note("Откройте приложения по умолчанию в параметрах Windows")
+                }
+            }
+            30 => {
+                if let Ok(exe) = std::env::current_exe() {
+                    if !open_system(h, &exe.with_file_name("ThirdParty.txt").to_string_lossy()) {
+                        a.note("Не удалось открыть лицензии")
+                    }
+                }
+            }
+            29 if a.tab().crashed => {
+                let url = a.tab().link.url.clone();
+                if web(&url) {
+                    self.go(a, url)
+                } else {
+                    a.tabs[a.at] = Tab::new(id, ZOOMS[a.prefs.v[19]])
                 }
             }
             20 => self.check(a, true),
@@ -1218,6 +1330,7 @@ impl Frame {
                 }
             }
             Act::Back if a.page.is_some() => a.page = None,
+            Act::Reload if a.tab().crashed => self.op(a, 29),
             Act::Back | Act::Forward | Act::Reload => {
                 if a.tab().live {
                     a.page = None;
@@ -1263,7 +1376,7 @@ impl Frame {
                 let v = if opts.is_empty() {
                     1 - a.prefs.v[i]
                 } else {
-                    let v = menu(h, opts);
+                    let v = choose(h, opts, Some((i, a.prefs.v[i])));
                     if v < 0 {
                         return true;
                     }
@@ -1316,13 +1429,22 @@ impl Frame {
                     continue;
                 }
                 Event::Note(n) => a.note(n),
+                Event::Crashed(id, all) => {
+                    let pages = a.fail_pages(id, all);
+                    for page in pages {
+                        self.web.remove(page)
+                    }
+                    if a.tab().crashed && a.full {
+                        self.fullscreen(a)
+                    }
+                }
                 Event::Sound(id, play) => {
-                    if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
+                    if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id && t.live) {
                         t.playing = play
                     }
                 }
                 Event::Busy(id, b) => {
-                    if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
+                    if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id && t.live) {
                         t.busy = b
                     }
                 }
@@ -1605,7 +1727,7 @@ impl Frame {
                     }
                 }
                 Event::Change => {
-                    if !matches!(a.page, Some(BOOK | HIST | TABS)) {
+                    if !matches!(a.page, Some(GENERAL..=ABOUT | BOOK | HIST | TABS)) {
                         continue;
                     }
                     a.filter = text(self.ed[1]).to_lowercase();

@@ -136,7 +136,7 @@ fn history() {
 fn settings_visible() {
     for (w, h) in [(660, 510), (1280, 720), (1920, 1080)] {
         let mut a = new();
-        let mut seen = [false; 30];
+        let mut seen = [false; OPTS.len()];
         for p in 0..=ABOUT {
             a.open_panel(p);
             let pages = render(&a, w, h).maxscroll;
@@ -320,4 +320,60 @@ fn new_tab_layout() {
             }
         }
     }
+}
+
+#[test]
+fn filtering_and_exceptions() {
+    let url = "https://analytics.163.com/resource";
+    assert!(privacy::domains().len() > 6000);
+    assert!(privacy::block(url, "https://example.com"));
+    assert!(!privacy::block(
+        "https://notanalytics.163.com",
+        "https://example.com"
+    ));
+    assert!(!privacy::block(url, "https://analytics.163.com"));
+    let mut p = Prefs::default();
+    p.exceptions.insert("example.com".into());
+    let p = Prefs::decode(&p.encode());
+    assert!(!privacy::filtered(
+        url,
+        "https://EXAMPLE.com./page",
+        &p.exceptions
+    ));
+    assert!(privacy::filtered(
+        url,
+        "https://example.com.other",
+        &p.exceptions
+    ));
+}
+#[test]
+fn search_across_settings() {
+    let mut a = new();
+    a.open_panel(GENERAL);
+    a.filter = "строгая".into();
+    let scene = render(&a, 660, 510);
+    assert!(scene.field.is_some());
+    assert!(scene.hits.iter().any(|(_, k)| *k == Act::Set(30)));
+    assert!(!scene.hits.iter().any(|(_, k)| *k == Act::Set(0)));
+    a.prefs.v[30] = 3;
+    assert_eq!(Prefs::decode(&a.prefs.encode()).v[30], 3);
+}
+#[test]
+fn isolate_crashed_tabs() {
+    let mut a = new();
+    for _ in 0..3 {
+        a.add(Link::new("Tab", "https://example.com/"), true);
+        a.tabs[a.at].live = true;
+    }
+    let id = a.tab().id;
+    assert_eq!(a.fail_pages(id, false), [id]);
+    assert!(a.tabs[1].live && a.tab().crashed);
+    assert!(render(&a, 660, 510)
+        .hits
+        .iter()
+        .any(|(_, k)| *k == Act::Do(29)));
+    assert_eq!(a.tab().link.url, "https://example.com/");
+    assert_eq!(a.fail_pages(a.tabs[1].id, true).len(), 2);
+    assert!(a.fail_pages(id, true).is_empty());
+    assert!(!a.tabs[0].crashed);
 }
