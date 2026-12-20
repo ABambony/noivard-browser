@@ -1,0 +1,77 @@
+name: Windows x64
+on:
+  push:
+    branches: [main]
+    paths: ['Cargo.*', 'src/**', 'assets/**', 'build.rs', 'app.rc', 'scripts/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: noivard-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare cross compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix
+          rustup toolchain install 1.88.0 --profile minimal --target x86_64-pc-windows-gnu
+          rustup default 1.88.0
+      - name: Test and package
+        run: bash scripts/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+      - name: Check portable build on Windows
+        run: ./scripts/smoke.ps1
+
+  publish:
+    needs: smoke
+    if: github.ref == 'refs/heads/main' && github.repository == 'ABambony/noivard-browser'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+      - name: Publish a new version once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          read -r version size sha < dist/update.txt
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf '%s  dist/NOIVARD.exe\n' "$sha" | sha256sum --check
+          if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Already published v$version"
+            exit 0
+          fi
+          gh release create "v$version" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "NOIVARD Browser $version · Windows x64" \
+            --notes "Распакуйте весь архив NOIVARD-Browser-$version-Win64.zip и запустите NOIVARD.exe. Для сайтов нужен Microsoft Edge WebView2 Runtime. Отдельный EXE и update.txt используются для автообновления." \
+            dist/*.zip dist/update.txt dist/NOIVARD.exe
