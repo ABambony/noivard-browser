@@ -109,8 +109,13 @@ public class BrowserWindow {
         GetWindowThreadProcessId(dlg,out pid);
         return pid==process?dlg:IntPtr.Zero;
     }
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     public static void ConfirmSave(IntPtr dlg) {
-        PostMessage(dlg,0x111,(IntPtr)1,IntPtr.Zero);
+        var button=GetDlgItem(dlg,1);
+        if(button==IntPtr.Zero || !IsWindowVisible(button) || !IsWindowEnabled(button)) throw new Exception("Save button unavailable");
+        if(!PostMessage(button,0xf5,IntPtr.Zero,IntPtr.Zero)) throw new Exception("Save click failed");
     }
     public static void Click(IntPtr h, string button) {
         Rect r;
@@ -184,11 +189,13 @@ public class BrowserWindow {
             if ($dialog -ne [IntPtr]::Zero) {break}
         }
         if ($dialog -eq [IntPtr]::Zero) {throw 'Save As not shown'}
+        Start-Sleep -Milliseconds 1200
         [BrowserWindow]::ConfirmSave($dialog)
         for ($i=0; $i -lt 80; $i++) {
             Start-Sleep -Milliseconds 200
             if ((Test-Path "$target/private.txt") -and (Get-Item "$target/private.txt").Length -eq 12) {break}
         }
+        Write-Host "Dialog after Save: $([BrowserWindow]::SaveDialog($page.Id))   target files: $((Get-ChildItem $target -Force).Name)"
         if ([IO.File]::ReadAllText("$target/private.txt") -ne 'NOIVARD-test') {throw 'Wrong Save As folder or contents'}
         Start-Sleep -Seconds 2
         $page.Refresh()

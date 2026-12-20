@@ -562,7 +562,15 @@ unsafe fn focus(h: H) {
 }
 unsafe fn dialog(h: H, save: bool, name: &str, ext: &str) -> Option<String> {
     let mut buf = [0u16; 32768];
-    let n = wide(name);
+    let path = Path::new(name);
+    let parent = path.parent().filter(|p| p.is_absolute() && p.is_dir());
+    let initial = parent.map(|p| wide(&p.to_string_lossy()));
+    let file = if initial.is_some() {
+        path.file_name()?.to_str()?
+    } else {
+        name
+    };
+    let n = wide(file);
     if n.len() >= buf.len() {
         return None;
     }
@@ -570,6 +578,9 @@ unsafe fn dialog(h: H, save: bool, name: &str, ext: &str) -> Option<String> {
     let mut f: FileName = std::mem::zeroed();
     f.size = size_of::<FileName>() as u32;
     f.h = h;
+    if let Some(folder) = &initial {
+        f.dir = folder.as_ptr()
+    }
     f.file = buf.as_mut_ptr();
     f.cap = 32768;
     let suffix = wide(ext);
@@ -1643,7 +1654,23 @@ impl Frame {
                 }
                 Event::SaveAs(tab, p, d, s, ask) => {
                     let path = if ask {
-                        dialog(self.h, true, &s, "")
+                        let folder = web::download_dir(&a.prefs);
+                        let proposed = Path::new(&s);
+                        let target = if folder.is_dir() {
+                            folder.join(
+                                proposed
+                                    .file_name()
+                                    .unwrap_or_else(|| std::ffi::OsStr::new("download")),
+                            )
+                        } else {
+                            proposed.to_path_buf()
+                        };
+                        dialog(
+                            self.h,
+                            true,
+                            &target.to_string_lossy(),
+                            target.extension().and_then(|s| s.to_str()).unwrap_or(""),
+                        )
                     } else {
                         Some(s)
                     };
