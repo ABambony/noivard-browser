@@ -20,46 +20,60 @@ fn version(s: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(v)
 }
 #[derive(Debug, PartialEq)]
-struct Release {
-    tag: String,
+pub struct Release {
+    pub tag: String,
     size: usize,
     hash: String,
 }
+impl Release {
+    pub fn size_mb(&self) -> f64 {
+        self.size as f64 / 1048576.0
+    }
+}
+const SETUP: &str = "NOIVARD-Setup.exe";
 fn parse(data: &[u8], current: &str) -> Result<Option<Release>> {
-    let s = std::str::from_utf8(data).map_err(|_| INVALID)?;
-    let mut p = s.split_ascii_whitespace();
-    let tag = p.next().ok_or(INVALID)?;
-    let n = version(tag).ok_or(INVALID)?;
-    let size: usize = p.next().ok_or(INVALID)?.parse().map_err(|_| INVALID)?;
-    let hash = p.next().ok_or(INVALID)?;
-    if p.next().is_some()
-        || !(65536..=MAX).contains(&size)
+    let r: serde_json::Value = serde_json::from_slice(data).map_err(|_| INVALID)?;
+    if r["draft"] != false || r["prerelease"] != false {
+        return Err(INVALID);
+    }
+    let tag = r["tag_name"]
+        .as_str()
+        .and_then(|s| s.strip_prefix('v'))
+        .ok_or(INVALID)?;
+    if version(tag).ok_or(INVALID)? <= version(current).ok_or(INVALID)? {
+        return Ok(None);
+    }
+    let asset = r["assets"]
+        .as_array()
+        .and_then(|items| items.iter().find(|a| a["name"] == SETUP))
+        .ok_or(INVALID)?;
+    let size = asset["size"].as_u64().ok_or(INVALID)? as usize;
+    let hash = asset["digest"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .ok_or(INVALID)?;
+    if !(65536..=MAX).contains(&size)
         || hash.len() != 64
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(INVALID);
     }
-    Ok((n > version(current).ok_or(INVALID)?).then(|| Release {
+    Ok(Some(Release {
         tag: tag.into(),
         size,
         hash: hash.to_ascii_lowercase(),
     }))
 }
-fn pe64(data: &[u8]) -> bool {
+fn installer(data: &[u8]) -> bool {
     if data.len() < 64 || !data.starts_with(b"MZ") {
         return false;
     }
     let i = u32::from_le_bytes(data[60..64].try_into().unwrap()) as usize;
-    data.get(i..i + 6) == Some(&b"PE\0\0\x64\x86"[..])
+    // The NSIS bootstrap program is x86 and installs an x64 browser.
+    data.get(i..i + 6) == Some(&b"PE\0\0\x4c\x01"[..])
 }
 fn identity(data: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(data) else {
-        return false;
-    };
-    // GitHub returns the repository id as the first field of the API response.
-    s.split(',')
-        .next()
-        .is_some_and(|f| f.split_ascii_whitespace().collect::<String>() == "{\"id\":1503862716")
+    serde_json::from_slice::<serde_json::Value>(data).is_ok_and(|r| r["id"] == 1503862716)
 }
 #[cfg(windows)]
 pub use native::*;
@@ -75,7 +89,6 @@ mod native {
         process::Command,
         ptr::null,
         thread,
-        time::Duration,
     };
     type H = isize;
     type W = *const u16;
@@ -222,7 +235,7 @@ mod native {
         }
         Ok(out.iter().map(|b| format!("{b:02x}")).collect())
     }
-    const EXE: &str = "NOIVARD.exe";
+
     fn write_new(path: &Path, data: &[u8]) -> Result<()> {
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -247,11 +260,10 @@ mod native {
         }
         Ok((file, bytes))
     }
+
     pub struct Pending {
-        pub tag: String,
         path: PathBuf,
         digest: String,
-        old: String,
     }
     impl Drop for Pending {
         fn drop(&mut self) {
@@ -259,178 +271,134 @@ mod native {
         }
     }
     impl Pending {
-        pub fn apply(mut self) -> Result<()> {
-            let (_lock, bytes) = locked(&self.path)?;
+        pub fn launch(self) -> Result<()> {
+            let (_guard, bytes) = locked(&self.path)?;
             if hash(&bytes)? != self.digest {
                 return Err(INVALID);
             }
-            Command::new(&self.path)
-                .args(["--finish-update", &self.old])
+            let child = Command::new(&self.path)
+                .current_dir(self.path.parent().ok_or(IO)?)
                 .spawn()
                 .map_err(|_| IO)?;
-            self.path.clear();
+            // Keep setup alive independently when the browser closes.
+            thread::spawn(move || {
+                let mut child = child;
+                let _ = child.wait();
+                drop(self);
+            });
             Ok(())
         }
     }
-    pub type Check = thread::JoinHandle<Result<Option<Pending>>>;
+    pub type Check = thread::JoinHandle<Result<Option<Release>>>;
+    pub type Download = thread::JoinHandle<Result<Pending>>;
     pub fn check() -> Check {
         thread::spawn(|| {
-            let meta = get("api.github.com", "/repos/ABambony/noivard-browser", 65536)?;
-            if !identity(&meta) {
+            let repo = get("api.github.com", "/repos/ABambony/noivard-browser", 65536)?;
+            if !identity(&repo) {
                 return Err("Проверьте репозиторий");
             }
             let info = get(
-                "github.com",
-                "/ABambony/noivard-browser/releases/latest/download/update.txt",
-                512,
+                "api.github.com",
+                "/repos/ABambony/noivard-browser/releases/latest",
+                512 * 1024,
             )?;
-            let Some(release) = parse(&info, VERSION)? else {
-                return Ok(None);
-            };
-            let exe = env::current_exe().map_err(|_| IO)?;
-            if !exe
-                .file_name()
-                .unwrap_or_default()
-                .eq_ignore_ascii_case(EXE)
-            {
-                return Err("Верните имя NOIVARD.exe");
-            }
-            let path = exe.with_file_name(format!("NOIVARD.next-{}.exe", std::process::id()));
-            let url = format!(
-                "/ABambony/noivard-browser/releases/download/v{}/NOIVARD.exe",
-                release.tag
-            );
-            let buf = get("github.com", &url, release.size)?;
-            if buf.len() != release.size || !pe64(&buf) || hash(&buf)? != release.hash {
-                return Err("Ошибка проверки файла");
-            }
-            let old = hash(&locked(&exe)?.1)?;
-            write_new(&path, &buf)?;
-            Ok(Some(Pending {
-                tag: release.tag,
-                path,
-                digest: release.hash,
-                old,
-            }))
+            parse(&info, VERSION)
         })
     }
-    // The verified new program installs its own bytes only. No command from the
-    // server, no elevation, and no replacement if another instance already won.
-    fn install(source: &Path, old: &str) -> Result<()> {
-        let target = source.with_file_name(EXE);
-        let backup = source.with_file_name("NOIVARD.previous.exe");
-        let tmp = source.with_extension("tmp");
-        let bytes = locked(source)?.1;
-        let original = locked(&target)?.1;
-        if hash(&original)? != old {
-            return Err(INVALID);
-        }
-        write_new(&tmp, &bytes)?;
-        let _ = fs::remove_file(&backup);
-        write_new(&backup, &original)?;
-        for _ in 0..100 {
-            if hash(&locked(&target)?.1)? != old {
-                break;
-            }
-            if fs::rename(&tmp, &target).is_ok() {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(150));
-        }
-        let _ = fs::remove_file(tmp);
-        Err(IO)
+    fn cache() -> Result<PathBuf> {
+        let dir = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or(IO)?)
+            .join("NOIVARD Studio")
+            .join("Updates");
+        fs::create_dir_all(&dir).map_err(|_| IO)?;
+        Ok(dir)
     }
-    pub fn helper() -> bool {
-        let mut args = env::args_os().skip(1);
-        if args.next().as_deref() != Some(std::ffi::OsStr::new("--finish-update")) {
-            return false;
-        }
-        if let (Ok(src), Some(old)) = (env::current_exe(), args.next()) {
-            if src
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .starts_with("NOIVARD.next-")
-            {
-                let failed = src.with_file_name("NOIVARD.update-error");
-                if install(&src, &old.to_string_lossy()).is_err() {
-                    let _ = write_new(&failed, b"Update failed. Close all windows and retry.");
-                } else {
-                    let _ = fs::remove_file(failed);
-                }
-            }
-        }
-        true
-    }
-    pub fn cleanup() -> bool {
-        let Ok(exe) = env::current_exe() else {
-            return false;
-        };
-        let Some(dir) = exe.parent() else {
-            return false;
-        };
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name
+    pub fn cleanup() {
+        if let Ok(files) = cache().and_then(|d| fs::read_dir(d).map_err(|_| IO)) {
+            for f in files.flatten() {
+                if f.file_name()
                     .to_string_lossy()
-                    .strip_prefix("NOIVARD.next-")
+                    .strip_prefix("NOIVARD-Setup-")
                     .and_then(|s| s.strip_suffix(".exe"))
                     .is_some_and(|s| s.parse::<u32>().is_ok())
-                    && entry
-                        .metadata()
+                    && f.metadata()
                         .ok()
                         .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|d| d.as_secs() > 86400)
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|t| t.as_secs() > 86400)
                 {
-                    let _ = fs::remove_file(entry.path());
+                    let _ = fs::remove_file(f.path());
                 }
             }
         }
-        fs::remove_file(dir.join("NOIVARD.update-error")).is_ok()
+    }
+    pub fn download(release: Release) -> Download {
+        thread::spawn(move || {
+            let url = format!(
+                "/ABambony/noivard-browser/releases/download/v{}/{}",
+                release.tag, SETUP
+            );
+            let bytes = get("github.com", &url, release.size)?;
+            if bytes.len() != release.size || !installer(&bytes) || hash(&bytes)? != release.hash {
+                return Err("Ошибка проверки установщика");
+            }
+            let path = cache()?.join(format!("NOIVARD-Setup-{}.exe", std::process::id()));
+            let _ = fs::remove_file(&path);
+            write_new(&path, &bytes)?;
+            Ok(Pending {
+                path,
+                digest: release.hash,
+            })
+        })
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture(tag: &str) -> serde_json::Value {
+        serde_json::json!({"draft":false,"prerelease":false,"tag_name":tag,"assets":[{"name":SETUP,"size":500000,"digest":format!("sha256:{}","f".repeat(64))}]})
+    }
+    fn read(v: serde_json::Value) -> Result<Option<Release>> {
+        parse(v.to_string().as_bytes(), "0.5.0")
+    }
     #[test]
     fn versions() {
-        let m = |v: &str| parse(format!("{v} 500000 {}", "a".repeat(64)).as_bytes(), "0.4.0");
-        assert!(m("0.4.0").unwrap().is_none());
-        assert!(m("0.3.9").unwrap().is_none());
-        assert!(m("0.10.0").unwrap().is_some());
-        for v in [
-            "v1",
-            "1.0",
-            "01.2.3",
-            "1.0.1-beta",
-            "9.1.1/a",
-            "5.0.0 0",
-            "1.2.+3",
-        ] {
-            assert!(m(v).is_err())
+        assert!(read(fixture("v0.10.0")).unwrap().is_some());
+        for tag in ["v0.4.1", "v0.5.0"] {
+            assert!(read(fixture(tag)).unwrap().is_none())
+        }
+        for tag in ["v01.0.0", "v1.0.0/", "v0.6.0-beta", "v0.6", "1.2.3"] {
+            assert!(read(fixture(tag)).is_err())
         }
     }
     #[test]
     fn validate() {
-        for s in ["0.4.1 0", "1.0.0 900000000", "2.1.0 120000 invalid"] {
-            assert!(parse(format!("{s} {}", "e".repeat(64)).as_bytes(), VERSION).is_err())
+        for k in ["draft", "prerelease"] {
+            let mut v = fixture("v1.0.0");
+            v[k] = true.into();
+            assert!(read(v).is_err())
         }
-        assert!(!pe64(b"MZ"));
-        let mut b = [0u8; 200];
+        for (key, val) in [
+            ("name", "NOIVARD.exe".into()),
+            ("size", 0.into()),
+            ("size", (MAX + 1).into()),
+            ("digest", "sha256:invalid".into()),
+        ] {
+            let mut v = fixture("v1.0.0");
+            v["assets"][0][key] = val;
+            assert!(read(v).is_err())
+        }
+        assert!(!installer(b"MZ"));
+        let mut b = [0; 128];
         b[..2].copy_from_slice(b"MZ");
-        b[60] = 70;
-        b[70..76].copy_from_slice(b"PE\0\0\x64\x86");
-        assert!(pe64(&b));
-        b[75] = 0;
-        assert!(!pe64(&b));
+        b[60] = 64;
+        b[64..70].copy_from_slice(b"PE\0\0\x4c\x01");
+        assert!(installer(&b));
+        b[69] = 0;
+        assert!(!installer(&b))
     }
     #[test]
     fn repo() {
-        assert!(identity(
-            br#"{ "id": 1503862716, "name":"noivard-browser"}"#
-        ));
-        assert!(!identity(br#"{"id":123,"other":1503862716}"#));
+        assert!(identity(br#"{"owner":{},"id":1503862716}"#));
+        assert!(!identity(br#"{"id":123,"other":1503862716}"#))
     }
 }

@@ -1,0 +1,139 @@
+use super::*;
+use std::{collections::HashSet, io, path::Path};
+
+impl Prefs {
+    // Prefer a native profile. Import the 0.2 JSON only on first launch.
+    pub(super) fn load(dir: &Path) -> io::Result<Self> {
+        match fs::read_to_string(dir.join("profile.txt")) {
+            Ok(s) if s.starts_with("NOIVARD4\n") || s.starts_with("VALE3\n") => {
+                return Ok(Self::decode(&s))
+            }
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Err(_) => {}
+        }
+        let mut p = Self::default();
+        let data = match fs::read(dir.join("preferences.json")) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(p),
+            Err(e) => return Err(e),
+        };
+        let v: serde_json::Value = serde_json::from_slice(&data)?;
+        for (key, list, limit) in [
+            ("pins", &mut p.pins, 10),
+            ("stars", &mut p.stars, usize::MAX),
+            ("history", &mut p.history, 500),
+        ] {
+            if let Some(items) = v[key].as_array() {
+                *list = items
+                    .iter()
+                    .filter_map(|item| {
+                        let u = item["url"].as_str()?;
+                        web(u).then(|| Link::new(item["title"].as_str().unwrap_or(u), u))
+                    })
+                    .take(limit)
+                    .collect()
+            }
+        }
+        p.v[0] = ENGINES
+            .iter()
+            .position(|name| v["search"] == *name)
+            .unwrap_or(0);
+        p.v[6] = match v["theme"].as_str() {
+            Some("ice") => 0,
+            Some("ember") => 1,
+            _ => 2,
+        };
+        p.v[14] = v["remember"].as_bool().unwrap_or(true) as usize;
+        p.v[15] = v["protect"].as_bool().unwrap_or(true) as usize;
+        Ok(p)
+    }
+    fn merge(&mut self, old: &Self, other: Self) {
+        for (i, v) in self.v.iter_mut().enumerate() {
+            if *v == old.v[i] {
+                *v = other.v[i]
+            }
+        }
+        if self.folder == old.folder {
+            self.folder = other.folder
+        }
+        if self.home == old.home {
+            self.home = other.home
+        }
+        if self.pins == old.pins {
+            self.pins = other.pins
+        }
+        if self.session == old.session
+            && self.selected == old.selected
+            && self.tab_flags == old.tab_flags
+            && self.v[1] == 1
+        {
+            self.session = other.session;
+            self.selected = other.selected;
+            self.tab_flags = other.tab_flags;
+        }
+        merge_links(&mut self.stars, &old.stars, other.stars);
+        merge_links(&mut self.history, &old.history, other.history);
+        self.history.truncate(500);
+    }
+}
+// An unchanged row in a stale window must never restore a deleted bookmark or visit.
+fn merge_links(local: &mut Vec<Link>, old: &[Link], disk: Vec<Link>) {
+    if *local == old {
+        *local = disk;
+        return;
+    }
+    if disk == old {
+        return;
+    }
+    let seen: HashSet<_> = old.iter().map(|l| &l.url).collect();
+    let present: HashSet<_> = local.iter().map(|l| &l.url).collect();
+    let mut merged: Vec<_> = local
+        .iter()
+        .filter(|l| !seen.contains(&l.url))
+        .cloned()
+        .collect();
+    merged.extend(
+        disk.into_iter()
+            .filter(|l| seen.contains(&l.url) == present.contains(&l.url)),
+    );
+    *local = merged
+}
+
+#[cfg(windows)]
+fn lock(dir: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    for i in 0..20 {
+        match fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(dir.join("profile.lock"))
+        {
+            Err(e) if e.raw_os_error() == Some(32) && i < 19 => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+impl App {
+    pub(super) fn persist(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        let _guard = lock(&self.dir)?;
+        let path = self.dir.join("profile.txt");
+        if path.try_exists()? {
+            let disk = Prefs::load(&self.dir)?;
+            if disk != self.baseline {
+                self.prefs.merge(&self.baseline, disk)
+            }
+        }
+        let tmp = self.dir.join(format!("{}.tmp", std::process::id()));
+        fs::write(&tmp, self.prefs.encode())?;
+        fs::rename(tmp, path)?;
+        self.baseline = self.prefs.clone();
+        Ok(())
+    }
+}

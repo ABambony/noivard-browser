@@ -1,6 +1,7 @@
 pub fn preview() {
     let mut app = App::new(Prefs::default(), false, PathBuf::new());
-    for mode in [0, 1, 2] {
+    for mode in [0, 1, 2, 3, 4] {
+        app.prefs.v[6]=match mode{3=>0,4=>1,_=>2};
         app.page = match mode {
             1 => Some(0),
             2 => Some(2),
@@ -10,15 +11,16 @@ pub fn preview() {
             String::from("<svg xmlns='http://www.w3.org/2000/svg' width='1280' height='790'>");
         for item in render(&app, 1280, 790).list {
             out+=&match item{
+ Item::Image([x,y,w,h],name)=>format!("<image x='{x}' y='{y}' width='{w}' height='{h}' preserveAspectRatio='none' href='assets/{name}.png'/>"),
  Item::Box([x,y,w,h],r,c)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{r}' fill='#{c:06x}'/>"),
  Item::Text([x,y,w,h],s,z,b,c,m)=>format!("<text x='{}' y='{}' text-anchor='{}' font-family='Arial' font-weight='{b}' font-size='{z}' fill='#{c:06x}'>{}</text>",if m{x+w/2}else{x},y+h/2+z/3,if m{"middle"}else{"start"},s.replace('&',"&amp;").replace('<',"&lt;")),
  Item::Line(p,w,c)=>format!("<polyline fill='none' stroke='#{c:06x}' stroke-width='{w}' points='{}'/>",pts(p)),
  Item::Poly(p,c)=>format!("<polygon fill='#{c:06x}' points='{}'/>",pts(p))
  }
         }
-        out+="<text x='164' y='54' fill='#9db3bd' font-family='Arial' font-size='13'>Поиск или адрес сайта</text>";
-        if mode == 0 {
-            out+="<text x='400' y='391' font-size='14' font-family='Arial' fill='#a4abbd'>Поиск в Google или адрес сайта</text>"
+        out+="<text x='184' y='64' fill='#9797a1' font-family='Arial' font-size='13'>Поиск или адрес сайта</text>";
+        if app.home() {
+            out+="<text x='375' y='406' font-size='16' font-family='Arial' fill='#a4abbd'>Найти в Google или ввести адрес</text>"
         }
         out += "</svg>";
         fs::write(format!("view{mode}.svg"), out).unwrap()

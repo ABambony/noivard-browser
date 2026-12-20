@@ -1,6 +1,6 @@
 [package]
 name="noivard"
-version="0.4.1"
+version="0.5.0"
 edition="2021"
 [profile.release]
 opt-level=3
@@ -8,3 +8,4 @@ strip=true
 lto="thin"
 panic="abort"
 [dependencies]
+serde_json = "1.0"

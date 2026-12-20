@@ -1,42 +1,49 @@
 name: Windows x64
 on:
   push:
-    branches: [main]
-    paths: ['Cargo.*', 'src/**', 'assets/**', 'build.rs', 'app.rc', 'scripts/**']
+    branches: [main, 'noivard-*']
+    paths: ['Cargo.*', 'src/**', 'assets/**', 'installer/**', 'build.rs', 'app.rc', 'scripts/**', '.github/workflows/release.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
-
 concurrency:
-  group: noivard-release
+  group: noivard-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      digest: ${{ steps.meta.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Prepare cross compiler
+      - name: Prepare cross compiler and NSIS
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix nsis
           rustup toolchain install 1.88.0 --profile minimal --target x86_64-pc-windows-gnu
           rustup default 1.88.0
       - name: Test and package
         run: bash scripts/package.sh
+      - id: meta
+        run: |
+          echo "version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum dist/NOIVARD-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: dist/*
+          path: dist/NOIVARD-Setup.exe
           if-no-files-found: error
           retention-days: 7
 
   smoke:
     needs: build
     runs-on: windows-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,11 +52,13 @@ jobs:
         with:
           name: windows-release
           path: dist
-      - name: Check portable build on Windows
+      - name: Install, open JavaScript page, reinstall and uninstall
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
         run: ./scripts/smoke.ps1
 
   publish:
-    needs: smoke
+    needs: [build, smoke]
     if: github.ref == 'refs/heads/main' && github.repository == 'ABambony/noivard-browser'
     runs-on: ubuntu-24.04
     permissions:
@@ -59,19 +68,20 @@ jobs:
         with:
           name: windows-release
           path: dist
-      - name: Publish a new version once
+      - name: Publish installer only
         env:
           GH_TOKEN: ${{ github.token }}
+          version: ${{ needs.build.outputs.version }}
+          digest: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
-          read -r version size sha < dist/update.txt
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          printf '%s  dist/NOIVARD.exe\n' "$sha" | sha256sum --check
+          printf '%s  dist/NOIVARD-Setup.exe\n' "$digest" | sha256sum --check
           if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Already published v$version"
             exit 0
           fi
           gh release create "v$version" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "NOIVARD Browser $version · Windows x64" \
-            --notes "Распакуйте весь архив NOIVARD-Browser-$version-Win64.zip и запустите NOIVARD.exe. Для сайтов нужен Microsoft Edge WebView2 Runtime. Отдельный EXE и update.txt используются для автообновления." \
-            dist/*.zip dist/update.txt dist/NOIVARD.exe
+            --notes "Скачайте NOIVARD-Setup.exe и закройте окна NOIVARD перед установкой. Для сайтов нужен Microsoft Edge WebView2 Runtime. С версии 0.5.0 браузер сам предложит новые стабильные релизы." \
+            dist/NOIVARD-Setup.exe

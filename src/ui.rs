@@ -1,8 +1,8 @@
 use super::*;
 pub type R = [i32; 4];
 pub type C = u32;
-pub const ACC: C = 0x9abafe;
-pub const TOP: C = 0x15171d;
+pub const ACC: C = 0xdedee6;
+pub const TOP: C = 0x111113;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
     Tab(usize),
@@ -27,6 +27,7 @@ pub enum Act {
     Scroll(i32),
 }
 pub enum Item {
+    Image(R, &'static str),
     Box(R, i32, C),
     Line(Vec<(i32, i32)>, i32, C),
     Poly(Vec<(i32, i32)>, C),
@@ -37,6 +38,7 @@ pub struct Scene {
     pub hits: Vec<(R, Act)>,
     pub input: Option<(R, C, C)>,
     pub field: Option<(R, C, C)>,
+    pub pin_name: Option<(R, C, C)>,
     pub drag: R,
     pub visible: usize,
     pub maxscroll: usize,
@@ -68,7 +70,7 @@ impl Scene {
     fn hitbox(&mut self, r: R, a: Act, app: &App) {
         let i = self.hits.len() as i32;
         self.hits.push((r, a));
-        if app.hover == i {
+        if app.hover == i && a != Act::Go {
             self.rect(
                 r,
                 7,
@@ -132,6 +134,7 @@ impl Scene {
                 (1, -2),
             ],
             Act::Do(6) => &[(0, -8), (0, 3), (-5, -2), (0, 3), (5, -2)],
+            Act::Panel(TABS) => &[(-5, -2), (0, 3), (5, -2)],
             Act::Panel(BOOK) => &[(-5, -7), (5, -7), (5, 7), (0, 3), (-5, 7), (-5, -7)],
             Act::Do(21) => {
                 for d in [-5, 0, 5] {
@@ -166,132 +169,169 @@ impl Scene {
         }
     }
 }
-fn mix(a: C, b: C, x: i32, max: i32) -> C {
-    let f = |s: u32| {
-        let l = (a >> s) & 255;
-        let r = (b >> s) & 255;
-        (l * (max - x) as u32 + r * x as u32) / max as u32
-    };
-    (f(16) << 16) | (f(8) << 8) | f(0)
+fn site_icon(url: &str) -> Option<&'static str> {
+    Some(match host(url)?.trim_start_matches("www.") {
+        "youtube.com" => "youtube",
+        "mail.google.com" => "gmail",
+        "chatgpt.com" => "chatgpt",
+        "github.com" => "github",
+        "reddit.com" => "reddit",
+        "google.com" => "google",
+        _ => return None,
+    })
 }
-fn landscape(s: &mut Scene, w: i32, y: i32, h: i32, theme: usize) {
-    let colors = match theme {
-        0 => [
-            0x0c222e, 0x376270, 0x8bb0aa, 0x507f81, 0x315960, 0x1f434d, 0x112d38, 0x0b1e28,
-            0xcee7d6,
-        ],
-        1 => [
-            0x221d38, 0x965568, 0xe8a978, 0xbb7072, 0x834962, 0x583653, 0x362943, 0x1c192e,
-            0xffcf96,
-        ],
-        _ => {
-            s.rect([0, y, w, h], 0, 0x17232f);
-            return;
-        }
+fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, accent: C) {
+    let height = h - t;
+    let small = height < 550;
+    let fg = 0xf5f5f8;
+    let sub = 0xbabac4;
+    let theme = ["ice", "ember", "mono", "plain"][a.prefs.v[6]];
+    s.rect([0, t, w, height], 0, 0x111114);
+    if theme != "plain" {
+        s.list.push(Item::Image([0, t, w, height], theme))
+    }
+    if a.prefs.v[8] > 0 {
+        let x = w - if small { 138 } else { 152 };
+        let y = t + if small { 12 } else { 32 };
+        s.text(
+            [x, y, 112, 35],
+            &a.time,
+            if small { 21 } else { 28 },
+            500,
+            fg,
+            true,
+        );
+        s.text([x - 32, y + 35, 176, 19], &a.date, 12, 400, sub, true);
+    }
+    let cy = t + height * if small { 42 } else { 41 } / 100;
+    let logo = if small {
+        246
+    } else {
+        (w * 30 / 100).clamp(300, 386)
     };
-    let horizon = h * 68 / 100;
-    for n in 0..120 {
-        let t = n * horizon / 120;
-        let col = if n < 74 {
-            mix(colors[0], colors[1], n, 74)
-        } else {
-            mix(colors[1], colors[2], n - 74, 46)
-        };
-        s.rect([0, y + t, w, horizon / 120 + 2], 0, col)
-    }
-    let radius = (w / 21).min(h / 11);
-    s.rect(
+    s.list.push(Item::Image(
         [
-            w * 81 / 100 - radius,
-            y + h * 43 / 100 - radius,
-            radius * 2,
-            radius * 2,
+            (w - logo) / 2,
+            cy - logo / 3 - if small { 8 } else { 20 },
+            logo,
+            logo / 3,
         ],
-        radius,
-        colors[8],
+        "word",
+    ));
+    let sw = (w - 86).min(644);
+    let x = (w - sw) / 2;
+    let sh = if small { 50 } else { 60 };
+    let mid = cy + sh / 2;
+    let tile = 0x262629;
+    s.rect(
+        [x, cy, sw, sh],
+        22,
+        if a.finder_focus { accent } else { 0x46464c },
     );
-    for j in 0..8 {
-        let x = w * (68 + j * 2) / 100;
-        let z = y + h * 26 / 100 + (j * 37 % 45);
-        let a = 3 + j % 4;
-        s.line(&[(x - a, z - 2), (x, z), (x + a, z - 3)], 1, colors[0])
+    s.rect([x + 1, cy + 1, sw - 2, sh - 2], 21, tile);
+    if a.prefs.v[0] == 0 {
+        s.list
+            .push(Item::Image([x + 20, mid - 11, 22, 22], "google"))
+    } else {
+        s.rect([x + 21, mid - 9, 15, 15], 8, sub);
+        s.rect([x + 23, mid - 7, 11, 11], 6, tile);
+        s.line(&[(x + 33, mid + 3), (x + 40, mid + 10)], 2, sub);
     }
-    for n in 0..60 {
-        s.rect(
-            [
-                0,
-                y + horizon + n * (h - horizon) / 60,
-                w,
-                (h - horizon) / 60 + 2,
-            ],
-            0,
-            mix(colors[3], colors[7], n, 60),
-        )
-    }
-    let ranges = [
-        vec![
-            54, 48, 50, 41, 49, 51, 45, 55, 52, 50, 55, 51, 54, 48, 46, 50, 42, 51, 43, 47, 52,
-        ],
-        vec![
-            47, 55, 53, 51, 57, 53, 58, 59, 57, 61, 60, 62, 58, 60, 54, 57, 51, 55, 48, 46, 50,
-        ],
-        vec![
-            44, 48, 56, 55, 59, 63, 61, 64, 66, 67, 68, 68, 66, 64, 65, 59, 61, 58, 56, 51, 47,
-        ],
-    ];
-    for (layer, range) in ranges.iter().enumerate() {
-        let mut p = vec![(0, y + horizon)];
-        for i in 0..200 {
-            let a = i / 10;
-            let v = range[a] * 10 + (range[a + 1] - range[a]) * (i as i32 % 10);
-            let noise = ((i * 3943 + i * i * 17) % 14) as i32;
-            p.push((i as i32 * w / 200, y + (v + noise - 7) * h / 1000))
-        }
-        p.push((w, y + range[20] * h / 100));
-        p.push((w, y + horizon));
-        s.poly(p, colors[layer + 3]);
-    }
-    for n in 0..92 {
-        let x = (n * 471 + 21) % w;
-        let yy = y + horizon + (n * n * 13 + 27) % (h - horizon).max(1);
-        s.line(
-            &[(x, yy), ((x + 10 + n % 61).min(w), yy)],
-            1,
-            mix(
-                colors[3],
-                colors[7],
-                (yy - y - horizon - 25).max(0),
-                (h - horizon).max(1),
-            ),
-        )
-    }
-    for side in 0..2 {
-        let sx = |i: i32| if side == 0 { i } else { w - i };
-        for j in 0..2 {
-            let mut land = vec![(sx(0), y + h)];
-            let width = w * (45 - 11 * j - side * 5) / 100;
-            for i in 0..100 {
-                let x = sx(width * i / 100);
-                let b =
-                    y + h * (53 + 17 * j + i * (28 - 3 * j) / 100 + side * 5) / 100 + (i * 17 % 7);
-                land.push((x, b));
-                if i % 2 == 0 && i < 92 {
-                    let a = (h * (99 - i) * (7 + (i * 31 + side * 17) % 17) / 18000).max(3);
-                    let d = a / 5 + 1;
-                    for l in 0..3 {
-                        let dy = b - a + l * a / 5;
-                        let dx = d * (l + 2) / 4;
-                        s.poly(
-                            vec![(x, dy), (x - dx, dy + a * 3 / 5), (x + dx, dy + a * 3 / 5)],
-                            colors[(6 + j) as usize],
-                        );
-                    }
+    s.field = Some(([x + 57, mid - 11, sw - 123, 23], tile, fg));
+    let go = [x + sw - 49, mid - 19, 38, 38];
+    s.rect(
+        go,
+        19,
+        if a.hover == s.hits.len() as i32 {
+            0xffffff
+        } else {
+            accent
+        },
+    );
+    s.icon(go, Act::Go, a, 0x141416);
+    if a.prefs.v[9] > 0 {
+        let count = (a.prefs.pins.len() + 1).min(10) as i32;
+        let tw = ((w - 36) / count).min(94);
+        let size = if small { 44 } else { 54 };
+        for i in 0..count {
+            let cx = w / 2 - count * tw / 2 + tw * i + tw / 2;
+            let y = cy + sh + if small { 18 } else { 34 };
+            let link = a.prefs.pins.get(i as usize);
+            let hover = a.hover == s.hits.len() as i32;
+            s.hits.push((
+                [cx - tw / 2 + 1, y - 5, tw - 2, size + 33],
+                if link.is_some() {
+                    Act::Open(ADD, i as usize)
+                } else {
+                    Act::Add
+                },
+            ));
+            let y = y - if hover { 3 } else { 0 };
+            let x = cx - size / 2;
+            s.rect(
+                [x, y, size, size],
+                16,
+                if hover { accent } else { 0x3b3b41 },
+            );
+            s.rect(
+                [x + 1, y + 1, size - 2, size - 2],
+                15,
+                if hover { 0x38383e } else { tile },
+            );
+            let mid = y + size / 2;
+            if let Some(l) = link {
+                if let Some(name) = site_icon(&l.url) {
+                    s.list.push(Item::Image([cx - 13, mid - 13, 26, 26], name))
+                } else {
+                    s.text(
+                        [x, y, size, size],
+                        &l.label.chars().take(1).collect::<String>().to_uppercase(),
+                        20,
+                        600,
+                        fg,
+                        true,
+                    )
                 }
+            } else {
+                s.line(&[(cx - 8, mid), (cx + 8, mid)], 2, sub);
+                s.line(&[(cx, mid - 8), (cx, mid + 8)], 2, sub)
             }
-            land.push((sx(0), land.last().unwrap().1));
-            s.poly(land, colors[(6 + j) as usize])
+            s.text(
+                [cx - tw / 2 + 2, y + size + 7, tw - 4, 22],
+                link.map_or("Добавить", |l| l.label.as_str()),
+                12,
+                400,
+                if hover { fg } else { 0xdadade },
+                true,
+            )
         }
     }
+    let bottom = h - if small { 32 } else { 42 };
+    s.list.push(Item::Image([26, bottom - 11, 24, 22], "mark"));
+    s.text(
+        [62, bottom - 10, 170, 20],
+        "N O I V A R D   S T U D I O",
+        10,
+        600,
+        0xd6d6dc,
+        false,
+    );
+    let b = [w - 166, bottom - 18, 144, 36];
+    s.rect(b, 18, 0x414146);
+    s.rect([b[0] + 1, b[1] + 1, 142, 34], 17, 0x1c1c20);
+    s.hitbox(b, Act::Panel(LOOK), a);
+    for (u, v) in [(-4, 4), (4, 11)] {
+        s.line(&[(w - 150, bottom + u), (w - 134, bottom + u)], 1, fg);
+        s.rect([w - 152 + v, bottom + u - 2, 5, 5], 3, fg)
+    }
+    s.text(
+        [w - 128, bottom - 12, 96, 24],
+        "Оформление",
+        12,
+        400,
+        fg,
+        true,
+    );
 }
 pub fn render(a: &App, w: i32, h: i32) -> Scene {
     let mut s = Scene {
@@ -299,6 +339,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         hits: vec![],
         input: None,
         field: None,
+        pin_name: None,
         drag: [0; 4],
         visible: 0,
         maxscroll: 0,
@@ -310,11 +351,19 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             0xeceff5, 0xfafcfd, 0x172733, 0x50636b, 0xe8eff1, 0xdcebff, 0x265bb2,
         )
     } else {
-        (TOP, 0x23262e, 0xf3f6fa, 0xb0b5c2, 0x171920, 0x303c55, ACC)
+        (
+            TOP,
+            0x242427,
+            0xf5f5f8,
+            0xb4b4be,
+            0x141416,
+            0x35353c,
+            [0x76caff, 0xff773e, ACC, ACC][a.prefs.v[6]],
+        )
     };
     let compact = a.prefs.v[7] > 0;
-    let r = if compact { 28 } else { 32 };
-    let nav = r + if compact { 16 } else { 18 };
+    let r = if compact { 28 } else { 38 };
+    let nav = r + if compact { 16 } else { 21 };
     if t == 0 {
         return s;
     }
@@ -328,7 +377,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
     let mut x = 7;
     for (i, tab) in a.tabs.iter().enumerate().skip(start).take(visible) {
         if i == a.at {
-            s.rect([x, 4, tw - 2, r + 2], 6, base)
+            s.rect([x, 4, tw - 2, r + 3], 10, base)
         }
         s.hitbox([x, 5, tw - 2, r - 5], Act::Tab(i), a);
         let dot = if tab.busy {
@@ -342,16 +391,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         };
         let dy = r / 2 + 2;
         if tab.link.url.is_empty() && !tab.busy {
-            s.line(
-                &[
-                    (x + 11, dy + 5),
-                    (x + 11, dy - 5),
-                    (x + 20, dy + 5),
-                    (x + 20, dy - 5),
-                ],
-                2,
-                dot,
-            );
+            s.list.push(Item::Image([x + 7, dy - 8, 18, 16], "mark"));
         } else if tab.muted || tab.playing {
             s.poly(
                 vec![
@@ -370,6 +410,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             } else {
                 s.line(&[(x + 18, dy - 4), (x + 21, dy), (x + 18, dy + 4)], 1, dot)
             }
+        } else if let Some(icon) = site_icon(&tab.link.url) {
+            s.list.push(Item::Image([x + 7, dy - 8, 16, 16], icon))
         } else {
             s.rect(
                 [x + 8, dy - 8, 16, 16],
@@ -412,7 +454,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         x += tw;
     }
     s.icon([x + 2, 4, 30, r - 5], Act::New, a, ink);
-    s.drag = [x + 34, 0, w - 130 - x - 34, r];
+    s.icon([x + 34, 4, 28, r - 5], Act::Panel(TABS), a, dim);
+    s.drag = [x + 64, 0, w - 130 - x - 64, r];
     if a.private {
         s.text([w - 227, 1, 90, r], "Приватно", 12, 600, accent, true)
     }
@@ -431,9 +474,12 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         )
     }
     let len = w - 261;
-    let bh = if compact { 25 } else { 28 };
+    let bh = if compact { 25 } else { 33 };
     s.rect([148, nav - bh / 2, len, bh], 10, field);
-    s.input = Some(([164, nav - 8, len - 54, 18], field, ink));
+    s.rect([161, nav - 6, 11, 11], 6, dim);
+    s.rect([162, nav - 5, 9, 9], 5, field);
+    s.line(&[(170, nav + 3), (174, nav + 7)], 1, dim);
+    s.input = Some(([184, nav - 8, len - 74, 18], field, ink));
     s.icon([148 + len - 34, nav - 14, 29, 28], Act::Star, a, ink);
     for (i, act) in [Act::Panel(BOOK), Act::Do(6), Act::Do(21)]
         .into_iter()
@@ -459,142 +505,14 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         }
     }
     if a.home() {
-        let hh = h - t;
-        let plain = a.prefs.v[6] == 2;
-        let day = plain && light;
-        let fg = if day { ink } else { 0xebedf5 };
-        let sub = if day { dim } else { 0xa4abbd };
-        let tile = if day { 0xffffff } else { 0x242732 };
-        let edge = if day { 0xd5dbe7 } else { 0x393d49 };
-        if plain {
-            s.rect([0, t, w, hh], 0, if day { 0xf6f7fb } else { 0x191b22 });
-        } else {
-            landscape(&mut s, w, t, hh, a.prefs.v[6]);
-        }
-        let cy = t + hh * 41 / 100;
-        let sw = 572.min(w - 88);
-        let x = (w - sw) / 2;
-        if a.prefs.v[8] > 0 {
-            s.text(
-                [w - 244, t + 20, 216, 29],
-                &format!("{}    {}", a.date, a.time),
-                13,
-                400,
-                fg,
-                true,
-            )
-        }
-        // Letter spacing is independent of the system font's kerning.
-        for (j, ch) in "NOIVARD".chars().enumerate() {
-            s.text(
-                [w / 2 - 105 + j as i32 * 30, cy - 81, 30, 48],
-                &ch.to_string(),
-                31,
-                400,
-                fg,
-                true,
-            );
-        }
-        s.rect([x, cy, sw, 46], 16, edge);
-        s.rect([x + 1, cy + 1, sw - 2, 44], 15, tile);
-        s.rect([x + 18, cy + 15, 13, 13], 7, sub);
-        s.rect([x + 19, cy + 16, 11, 11], 6, tile);
-        s.line(&[(x + 29, cy + 26), (x + 34, cy + 31)], 1, sub);
-        s.field = Some(([x + 46, cy + 14, sw - 99, 20], tile, fg));
-        s.icon([x + sw - 41, cy + 7, 32, 32], Act::Go, a, fg);
-        if a.prefs.v[9] > 0 {
-            let count = (a.prefs.pins.len() + 1).min(8) as i32;
-            let tw = ((w - 48) / count).min(82);
-            let y = cy + 75;
-            for i in 0..count {
-                let cx = w / 2 - count * tw / 2 + tw * i + tw / 2;
-                let r = [cx - 20, y, 40, 40];
-                s.rect(r, 11, tile);
-                if let Some(l) = a.prefs.pins.get(i as usize) {
-                    s.hitbox(
-                        [cx - tw / 2 + 2, y - 3, tw - 4, 66],
-                        Act::Open(ADD, i as usize),
-                        a,
-                    );
-                    match host(&l.url).unwrap_or("") {
-                        "www.youtube.com" => {
-                            s.rect([cx - 11, y + 12, 22, 16], 5, 0xff2944);
-                            s.poly(
-                                vec![(cx - 2, y + 16), (cx + 5, y + 20), (cx - 2, y + 24)],
-                                0xffffff,
-                            )
-                        }
-                        "mail.google.com" => {
-                            for (dx, col) in [(-9, 0x5797ff), (9, 0x61c889)] {
-                                s.line(&[(cx + dx, y + 27), (cx + dx, y + 14)], 3, col)
-                            }
-                            s.line(
-                                &[(cx - 9, y + 14), (cx, y + 21), (cx + 9, y + 14)],
-                                3,
-                                0xf75954,
-                            );
-                        }
-                        "github.com" => s.text(r, "</>", 15, 400, fg, true),
-                        "chatgpt.com" => {
-                            for j in 0..6 {
-                                let pt = |k: f32| {
-                                    let a = (j as f32 + k) * std::f32::consts::PI / 3.;
-                                    (
-                                        cx + (a.cos() * 10.).round() as i32,
-                                        y + 20 + (a.sin() * 10.).round() as i32,
-                                    )
-                                };
-                                s.line(
-                                    &[
-                                        pt(0.),
-                                        pt(1.),
-                                        (
-                                            cx + (pt(2.).0 - cx) / 2,
-                                            y + 20 + (pt(2.).1 - y - 20) / 2,
-                                        ),
-                                    ],
-                                    2,
-                                    if day { 0x108566 } else { 0x84dec2 },
-                                );
-                            }
-                        }
-                        "www.reddit.com" => {
-                            s.rect([cx - 10, y + 10, 21, 21], 11, 0xf65b27);
-                            s.text(r, "r", 17, 400, 0xffffff, true)
-                        }
-                        _ => s.text(
-                            r,
-                            &l.label.chars().take(1).collect::<String>().to_uppercase(),
-                            18,
-                            400,
-                            fg,
-                            true,
-                        ),
-                    }
-                    s.text(
-                        [cx - tw / 2 + 1, y + 44, tw - 2, 20],
-                        &l.label,
-                        12,
-                        400,
-                        fg,
-                        true,
-                    );
-                } else {
-                    s.icon(r, Act::Add, a, fg);
-                    s.text(
-                        [cx - tw / 2 + 1, y + 44, tw - 2, 20],
-                        "Добавить",
-                        12,
-                        400,
-                        sub,
-                        true,
-                    );
-                }
-            }
-        }
-        let b = [w - 132, h - 47, 112, 29];
-        s.hitbox(b, Act::Panel(LOOK), a);
-        s.text(b, "Оформление", 12, 400, fg, true);
+        home(
+            &mut s,
+            a,
+            w,
+            h,
+            t,
+            [0x76caff, 0xff773e, ACC, ACC][a.prefs.v[6]],
+        );
     } else if let Some(page) = a.page {
         s.rect([0, t, w, h - t], 0, bg);
         let side = if w < 830 { 184 } else { 216 };
@@ -636,7 +554,20 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         }
         let bw = (w - side - 58).min(820);
         let bx = side + (w - side - bw) / 2;
-        s.text([bx, sy, bw - 42, 38], PAGES[page], 21, 400, ink, false);
+        s.text(
+            [bx, sy, bw - 42, 38],
+            if page == ADD && a.edit_pin.is_some() {
+                "Изменить ярлык"
+            } else if page == ADD && a.from == Some(GENERAL) {
+                "Домашний сайт"
+            } else {
+                PAGES[page]
+            },
+            22,
+            600,
+            ink,
+            false,
+        );
         s.icon([bx + bw - 32, sy + 1, 32, 32], Act::Dismiss, a, ink);
         let mut rows: Vec<(String, String, Act)> = vec![];
         for (i, (name, group, opts, _)) in OPTS.iter().enumerate() {
@@ -731,7 +662,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     if a.from == Some(GENERAL) {
                         "Введите адрес домашней страницы"
                     } else {
-                        "Введи адрес сайта. Название появится автоматически."
+                        "Адрес и название ярлыка"
                     },
                     14,
                     400,
@@ -741,16 +672,42 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 y += 36;
                 s.rect([bx, y, bw, 44], 9, field);
                 s.field = Some(([bx + 12, y + 10, bw - 24, 25], field, ink));
-                y += 60;
+                y += 54;
+                if a.from != Some(GENERAL) {
+                    s.rect([bx, y, bw, 44], 9, field);
+                    s.pin_name = Some(([bx + 12, y + 10, bw - 24, 25], field, ink));
+                    y += 56;
+                }
                 push(
                     if a.from == Some(GENERAL) {
                         "Сохранить адрес"
+                    } else if a.edit_pin.is_some() {
+                        "Сохранить ярлык"
                     } else {
                         "Добавить ярлык"
                     },
                     "Enter",
                     19,
                 )
+            }
+            TABS => {
+                s.rect([bx, y, bw, 42], 10, field);
+                s.field = Some(([bx + 14, y + 9, bw - 28, 25], field, ink));
+                y += 58;
+                for (i, t) in a.matching_tabs() {
+                    let prefix = if i == a.at {
+                        "Текущая  ·  "
+                    } else if t.pinned {
+                        "Закреплена  ·  "
+                    } else {
+                        ""
+                    };
+                    rows.push((
+                        format!("{prefix}{}", t.link.label),
+                        t.link.url.clone(),
+                        Act::Tab(i),
+                    ));
+                }
             }
             BOOK | HIST => {
                 s.rect([bx, y, bw, 42], 10, field);
@@ -776,7 +733,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             }
             _ => {}
         }
-        let rh = if w < 850 || matches!(page, HIST | BOOK) {
+        let rh = if w < 850 || matches!(page, HIST | BOOK | TABS) {
             54
         } else {
             44
@@ -786,7 +743,9 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         if rows.is_empty() {
             s.text(
                 [bx, y, bw, 45],
-                if page == BOOK {
+                if !a.filter.is_empty() {
+                    "Ничего не найдено"
+                } else if page == BOOK {
                     "Сохранить текущий сайт можно через Ctrl+D"
                 } else {
                     "Здесь пока пусто"
@@ -799,11 +758,11 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         }
         for (label, value, act) in rows.iter().skip(a.scroll.min(s.maxscroll)).take(cap) {
             let b = [bx, y, bw, rh - 1];
-            s.rect(b, 2, base);
+            s.rect(b, 8, base);
             if *act != Act::Do(99) {
                 s.hitbox(b, *act, a)
             }
-            let small = w < 850 || matches!(act, Act::Open(..));
+            let small = w < 850 || matches!(act, Act::Open(..) | Act::Tab(_));
             let sw = if small { bw - 65 } else { bw * 58 / 100 };
             s.text(
                 [bx + 16, y + 2, sw, if small { rh / 2 - 1 } else { rh - 8 }],
@@ -880,8 +839,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             410,
             34,
         ];
-        s.rect(b, 12, 0x26344e);
-        s.text(b, &a.notice, 14, 400, 0xebffff, true)
+        s.rect(b, 12, 0x38383e);
+        s.text(b, &a.notice, 14, 400, 0xffffff, true)
     }
     s
 }

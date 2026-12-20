@@ -203,12 +203,121 @@ fn reorder_keeps_active() {
 #[test]
 fn toolbar() {
     let mut a = new();
-    assert_eq!(a.top(), 68);
+    assert_eq!(a.top(), 80);
     a.prefs.v[10] = 1;
-    assert_eq!(a.top(), 98);
+    assert_eq!(a.top(), 110);
     a.open_panel(FILES);
     let scene = render(&a, 1100, 800);
     for k in [6, 13, 14, 15, 16, 17] {
         assert!(scene.hits.iter().any(|(_, op)| *op == Act::Do(k)));
+    }
+}
+fn test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "noivard-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    dir
+}
+#[test]
+fn two_windows() {
+    let dir = test_dir("multi");
+    let mut a = App::new(Prefs::default(), false, dir.clone());
+    a.prefs.visit(Link::new("old", "https://example.org"));
+    a.save();
+    let mut b = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    a.prefs.star(Link::new("new", "https://example.com"));
+    a.prefs.history.clear();
+    a.save();
+    b.prefs.visit(Link::new("later", "https://example.net"));
+    b.prefs.star(Link::new("second", "https://example.edu"));
+    b.save();
+    let p = Prefs::load(&dir).unwrap();
+    assert_eq!(p.stars.len(), 2);
+    assert_eq!(p.history.len(), 1);
+    assert_eq!(p.history[0].label, "later");
+    fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn large_session() {
+    let dir = test_dir("tabs");
+    let mut a = App::new(Prefs::default(), false, dir.clone());
+    a.prefs.v[1] = 1;
+    for i in 0..125 {
+        a.add(Link::new("test", &format!("https://example.com/{i}")), true)
+    }
+    a.tabs[1].pinned = true;
+    a.tabs[125].muted = true;
+    a.save();
+    let b = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    assert_eq!(b.tabs.len(), 125);
+    assert_eq!(b.at, 124);
+    assert!(b.tab().muted && b.tabs[0].pinned);
+    fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn import_v02() {
+    let dir = test_dir("json");
+    let json = r#"{"search":"Bing","theme":"ember","remember":false,"pins":[{"url":"https://example.com","title":"Сайт"},{"url":"file:///test","title":"Файл"}]}"#;
+    fs::write(dir.join("preferences.json"), json).unwrap();
+    let p = Prefs::load(&dir).unwrap();
+    assert_eq!(p.pins.len(), 1);
+    assert_eq!((p.v[0], p.v[6], p.v[14]), (2, 1, 0));
+    assert_eq!(
+        fs::read_to_string(dir.join("preferences.json")).unwrap(),
+        json
+    );
+    fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn operators() {
+    for q in ["16:9", "site:github.com", "rust::vec", "@noivard"] {
+        assert!(dest(q, 0).unwrap().contains("search?q="))
+    }
+    for q in [
+        "file:///secret",
+        "javascript:alert(1)",
+        "https://user@example.org",
+    ] {
+        assert!(dest(q, 0).is_none())
+    }
+}
+#[test]
+fn tab_search() {
+    let mut a = new();
+    a.add(Link::new("Документы", "https://example.org/"), false);
+    a.open_panel(TABS);
+    a.filter = "док".into();
+    assert_eq!(a.matching_tabs().next().unwrap().0, 1);
+    let scene = render(&a, 660, 510);
+    assert!(scene
+        .hits
+        .iter()
+        .any(|(r, k)| *k == Act::Tab(1) && r[1] > a.top()));
+    a.filter = "example.org".into();
+    assert_eq!(a.matching_tabs().count(), 1);
+}
+#[test]
+fn new_tab_layout() {
+    let mut a = new();
+    for width in [660, 800, 1100, 1920] {
+        for height in [510, 640, 768, 1080] {
+            for theme in 0..4 {
+                a.prefs.v[6] = theme;
+                let s = render(&a, width, height);
+                for (r, action) in s.hits {
+                    assert!(
+                        r[0] >= 0 && r[0] + r[2] <= width && r[1] + r[3] <= height,
+                        "{action:?}"
+                    );
+                }
+                assert!(s.field.is_some());
+            }
+        }
     }
 }

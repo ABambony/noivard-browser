@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
+mod profile;
 mod ui;
 mod update;
 #[cfg(windows)]
@@ -34,6 +35,7 @@ const BOOK: usize = 7;
 const HIST: usize = 8;
 const MENU: usize = 9;
 const ADD: usize = 10;
+const TABS: usize = 11;
 
 const PAGES: [&str; 12] = [
     "Основные",
@@ -47,7 +49,7 @@ const PAGES: [&str; 12] = [
     "История",
     "Меню",
     "Новый ярлык",
-    "Запрос доступа",
+    "Поиск по вкладкам",
 ];
 const ENGINES: [&str; 4] = ["Google", "DuckDuckGo", "Bing", "Яндекс"];
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
@@ -77,7 +79,7 @@ const OPTS: [(&str, usize, &[&str], usize); 30] = [
     (
         "Фон новой вкладки",
         LOOK,
-        &["Фьорд", "Закат", "Однотонный"],
+        &["Лёд", "Огонь", "Графит", "Однотонный"],
         2,
     ),
     ("Размер панели", LOOK, &["Обычный", "Компактный"], 0),
@@ -114,7 +116,7 @@ const OPTS: [(&str, usize, &[&str], usize); 30] = [
     ("Спрашивать, куда сохранить файл", FILES, &[], 1),
     ("Подтверждать закрытие нескольких вкладок", GENERAL, &[], 1),
     ("Фоновый звук", SMART, &["Разрешить", "Отключить"], 0),
-    ("Автообновление через GitHub", ABOUT, &[], 1),
+    ("Предлагать обновления с GitHub", ABOUT, &[], 1),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {
@@ -191,7 +193,18 @@ fn dest(s: &str, engine: usize) -> Option<String> {
         return Some(u);
     }
     let first = s.split('/').next()?;
-    if (first.contains(':') || first.contains('@')) && !first.contains(' ') {
+    let operator = first.starts_with("site:")
+        || first.starts_with("filetype:")
+        || first.starts_with("intitle:")
+        || first.contains("::")
+        || first
+            .split_once(':')
+            .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok());
+    if !first.contains(' ')
+        && ((first.contains(':') && !operator)
+            || (first.contains('@') && !first.starts_with('@'))
+            || s.contains("://"))
+    {
         return None;
     }
     let mut url = [
@@ -255,6 +268,7 @@ fn block(url: &str, origin: &str) -> bool {
         .iter()
         .any(|d| within(&h, d) && !within(&host(origin).unwrap_or("").to_ascii_lowercase(), d))
 }
+#[derive(Clone, PartialEq)]
 struct Prefs {
     v: [usize; 30],
     pins: Vec<Link>,
@@ -263,6 +277,7 @@ struct Prefs {
     home: String,
     folder: String,
     session: Vec<Link>,
+    tab_flags: Vec<(bool, bool)>,
     selected: usize,
 }
 impl Default for Prefs {
@@ -284,6 +299,7 @@ impl Default for Prefs {
             home: "https://www.google.com/".into(),
             folder: String::new(),
             session: vec![],
+            tab_flags: vec![],
             selected: 0,
         }
     }
@@ -329,6 +345,11 @@ impl Prefs {
                 }
             }
         }
+        for (i, (pinned, muted)) in self.tab_flags.iter().enumerate() {
+            if *pinned || *muted {
+                s += &format!("F\t{i}\t{}\n", *pinned as u8 + 2 * (*muted as u8))
+            }
+        }
         s
     }
     fn decode(s: &str) -> Self {
@@ -346,6 +367,13 @@ impl Prefs {
                 "H" if web(k) => p.home = k.into(),
                 "D" => p.folder = clean(k),
                 "A" => p.selected = k.parse().unwrap_or(0),
+                "F" => {
+                    if let (Ok(i), Ok(f)) = (k.parse::<usize>(), val.parse::<u8>()) {
+                        if let Some(flags) = p.tab_flags.get_mut(i) {
+                            *flags = (f & 1 != 0, f & 2 != 0)
+                        }
+                    }
+                }
                 "O" => {
                     if let (Ok(i), Ok(v)) = (k.parse::<usize>(), val.parse::<usize>()) {
                         if i < OPTS.len() && v < OPTS[i].2.len().max(2) {
@@ -356,10 +384,13 @@ impl Prefs {
                 _ if web(val) => {
                     let l = Link::new(k, val);
                     match kind {
-                        "P" if p.pins.len() < 8 => p.pins.push(l),
+                        "P" if p.pins.len() < 10 => p.pins.push(l),
                         "B" => p.stars.push(l),
                         "V" if p.history.len() < 500 => p.history.push(l),
-                        "T" if p.session.len() < 100 => p.session.push(l),
+                        "T" => {
+                            p.session.push(l);
+                            p.tab_flags.push((false, false))
+                        }
                         _ => {}
                     }
                 }
@@ -404,12 +435,14 @@ impl Tab {
     }
 }
 struct App {
+    baseline: Prefs,
     prefs: Prefs,
     tabs: Vec<Tab>,
     at: usize,
     next: usize,
     page: Option<usize>,
     from: Option<usize>,
+    edit_pin: Option<usize>,
     scroll: usize,
     first: usize,
     closed: Vec<Link>,
@@ -425,16 +458,19 @@ struct App {
     status: String,
     blocked: u64,
     hover: i32,
+    finder_focus: bool,
     dir: PathBuf,
 }
 impl App {
     fn new(prefs: Prefs, private: bool, dir: PathBuf) -> Self {
         let mut a = Self {
+            baseline: prefs.clone(),
             tabs: vec![],
             at: 0,
             next: 0,
             page: None,
             from: None,
+            edit_pin: None,
             scroll: 0,
             first: 0,
             closed: vec![],
@@ -450,12 +486,17 @@ impl App {
             status: "Проверить сейчас".into(),
             blocked: 0,
             hover: -1,
+            finder_focus: false,
             dir,
             prefs,
         };
         if !private && a.prefs.v[1] == 1 {
-            for link in a.prefs.session.clone() {
-                a.add(link, false)
+            for (i, link) in a.prefs.session.clone().into_iter().enumerate() {
+                a.add(link, false);
+                if let Some(&(pinned, muted)) = a.prefs.tab_flags.get(i) {
+                    a.tabs[i].pinned = pinned;
+                    a.tabs[i].muted = muted
+                }
             }
             a.at = a.prefs.selected.min(a.tabs.len().saturating_sub(1))
         }
@@ -512,6 +553,7 @@ impl App {
             return;
         }
         self.prefs.session.clear();
+        self.prefs.tab_flags.clear();
         self.prefs.selected = 0;
         if self.prefs.v[1] == 1 {
             for (i, t) in self.tabs.iter().enumerate() {
@@ -520,14 +562,11 @@ impl App {
                         self.prefs.selected = self.prefs.session.len()
                     }
                     self.prefs.session.push(t.link.clone());
+                    self.prefs.tab_flags.push((t.pinned, t.muted));
                 }
             }
         }
-        let tmp = self.dir.join(format!("{}.tmp", std::process::id()));
-        if fs::write(&tmp, self.prefs.encode())
-            .and_then(|_| fs::rename(&tmp, self.dir.join("profile.txt")))
-            .is_err()
-        {
+        if self.persist().is_err() {
             self.note("Не удалось записать профиль")
         }
     }
@@ -544,7 +583,7 @@ impl App {
             if self.prefs.v[7] == 1 {
                 60
             } else {
-                68
+                80
             }
         }) + if self.prefs.v[10] > 0 && !self.full {
             30
@@ -552,7 +591,15 @@ impl App {
             0
         }
     }
+    fn matching_tabs(&self) -> impl Iterator<Item = (usize, &Tab)> {
+        self.tabs.iter().enumerate().filter(|(_, t)| {
+            self.filter.is_empty()
+                || t.link.label.to_lowercase().contains(&self.filter)
+                || t.link.url.to_lowercase().contains(&self.filter)
+        })
+    }
     fn open_panel(&mut self, i: usize) {
+        self.edit_pin = None;
         self.from = None;
         self.page = Some(i);
         self.full = false;

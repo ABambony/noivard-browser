@@ -1,33 +1,65 @@
+# Only use a disposable Windows CI user. Never overwrite an existing installation.
 $ErrorActionPreference = 'Stop'
-$package = Get-Item dist/*.zip
-$stage = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
-Expand-Archive $package.FullName -DestinationPath $stage
-$dir = Join-Path $stage NOIVARD
+if ($env:GITHUB_ACTIONS -ne 'true' -or !$env:EXPECTED_VERSION) { throw 'Requires Windows CI' }
+$dir = Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser'
 $exe = Join-Path $dir NOIVARD.exe
-$version,$size,$digest = (Get-Content dist/update.txt -Raw).Trim().Split(' ')
-if ((Get-FileHash $exe).Hash -ne $digest -or (Get-Item $exe).Length -ne [long]$size) { throw "Payload mismatch" }
-if (!(Test-Path "$dir/WebView2Loader.dll")) { throw "Missing loader" }
-if ((Get-Item $exe).VersionInfo.ProductVersion -ne $version) { throw "Wrong PE version" }
-# Test the replacement protocol in an isolated scratch directory.
-$helper = Join-Path $dir NOIVARD.next-1.exe
-Copy-Item $exe $helper
-Set-Content -Path $exe -Value 'previous' -NoNewline -Encoding ascii
-$old = (Get-FileHash $exe).Hash.ToLowerInvariant()
-$worker = Start-Process $helper -ArgumentList @('--finish-update', $old) -PassThru
-if (!$worker.WaitForExit(25000)) { throw 'Updater timeout' }
-if ((Get-FileHash $exe).Hash -ne $digest -or (Get-FileHash "$dir/NOIVARD.previous.exe").Hash -ne $old) { throw 'Replacement failed' }
-$env:LOCALAPPDATA = Join-Path $stage Profile
+$setup = (Get-Item dist/NOIVARD-Setup.exe).FullName
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NOIVARDBrowser'
+$profileDir = Join-Path $env:LOCALAPPDATA 'NOIVARD Studio/Browser'
+$profileFile = Join-Path $profileDir profile.txt
+if ((Test-Path $dir) -or (Test-Path $key) -or (Test-Path $profileDir)) { throw 'Not a clean user' }
+function Install-Browser {
+    $task = Start-Process $setup -ArgumentList '/S' -PassThru -Wait
+    if ($task.ExitCode -ne 0) { throw "Installer failed $($task.ExitCode)" }
+    if ((Get-ItemProperty $key).DisplayVersion -ne $env:EXPECTED_VERSION) { throw 'Missing registration' }
+    if ((Get-Item $exe).VersionInfo.ProductVersion -ne $env:EXPECTED_VERSION) { throw 'Wrong PE version' }
+    if (!(Test-Path "$dir/WebView2Loader.dll")) { throw 'Missing loader' }
+    if (!(Test-Path "$dir/Uninstall.exe")) { throw 'No uninstaller' }
+}
+Install-Browser
 $p = Start-Process $exe -PassThru
 try {
     for ($i = 0; $i -lt 80; $i++) {
         Start-Sleep -Milliseconds 150
         $p.Refresh()
         if ($p.HasExited) { throw "Early exit $($p.ExitCode)" }
-        if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -match 'NOIVARD' -and $p.Responding) { break }
+        if ($p.MainWindowTitle -like '* — NOIVARD' -and $p.Responding) { break }
     }
-    if ($p.MainWindowTitle -notmatch 'NOIVARD' -or !$p.Responding) { throw 'Window unavailable' }
+    if ($p.MainWindowTitle -notlike '* — NOIVARD' -or !$p.Responding) { throw 'Window unavailable' }
     if (!$p.CloseMainWindow() -or !$p.WaitForExit(8000) -or $p.ExitCode -ne 0) { throw 'Close failed' }
-    if (!(Test-Path "$env:LOCALAPPDATA/NOIVARD Studio/Browser/profile.txt")) { throw 'Profile missing' }
+    if (!(Test-Path $profileFile)) { throw 'Profile missing' }
 } finally {
     if (!$p.HasExited) { $p.Kill() }
 }
+$before = (Get-FileHash $profileFile).Hash
+Install-Browser
+if ((Get-FileHash $profileFile).Hash -ne $before) { throw 'Reinstall changed profile' }
+$root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $root | Out-Null
+# Serve only the generated document, never the project directory.
+$www = New-Item -ItemType Directory -Path "$root/www"
+Set-Content -Path "$www/index.html" -Encoding utf8 -Value '<!doctype html><title>Initial</title><script>document.title="Ready-"+(20+22)</script>'
+$server = Start-Process python -ArgumentList @('-m','http.server','17836','--bind','127.0.0.1') -WorkingDirectory $www.FullName -PassThru
+try {
+    Start-Sleep -Seconds 2
+    if ($server.HasExited) { throw 'Local test server failed' }
+    $page = Start-Process $exe -ArgumentList 'http://127.0.0.1:17836/' -PassThru
+    try {
+        for ($i=0; $i -lt 100; $i++) {
+            Start-Sleep -Milliseconds 400
+            $page.Refresh()
+            if ($page.HasExited) { throw 'Browser exited early' }
+            if ($page.MainWindowTitle -like 'Ready-42*') { break }
+        }
+        Write-Host "Page title $($page.MainWindowTitle)"
+        if ($page.MainWindowTitle -notlike 'Ready-42*') { throw 'JavaScript navigation failed' }
+        if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) { throw 'Close failed' }
+    } finally {
+        if (!$page.HasExited) { $page.Kill() }
+    }
+} finally {
+    if (!$server.HasExited) { $server.Kill() }
+}
+$task = Start-Process "$dir/Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+if ($task.ExitCode -ne 0 -or (Test-Path $exe) -or (Test-Path $key)) { throw 'Uninstall failed' }
+if (!(Test-Path $profileFile)) { throw 'Uninstall removed profile' }

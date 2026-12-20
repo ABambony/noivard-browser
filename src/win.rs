@@ -1,6 +1,8 @@
 // Minimal Win32 bindings for 64-bit Windows. Native controls are confined to this UI thread.
 #![allow(non_snake_case)]
 use super::*;
+#[path = "graphics.rs"]
+mod graphics;
 use crate::web::Engine;
 use std::{
     cell::{Cell, RefCell},
@@ -140,6 +142,7 @@ extern "system" {
     fn SetWindowTextW(h: H, t: W) -> i32;
     fn GetWindowTextW(h: H, s: *mut u16, n: i32) -> i32;
     fn SendMessageW(h: H, m: u32, w: H, l: H) -> H;
+    fn GetForegroundWindow() -> H;
     fn GetFocus() -> H;
     fn SetFocus(h: H) -> H;
     fn SetCapture(h: H) -> H;
@@ -233,7 +236,7 @@ pub enum Event {
 thread_local! {
  static QUEUE:RefCell<VecDeque<Event>>=Default::default();static HOST:Cell<H>=const{Cell::new(0)};
  static SCALE:Cell<i32>=const{Cell::new(96)}; static DRAG:Cell<R>=const{Cell::new([0;4])};
- static SCENE:RefCell<Option<Scene>>=const{RefCell::new(None)};static ED:Cell<[H;2]>=const{Cell::new([0;2])};
+ static SCENE:RefCell<Option<Scene>>=const{RefCell::new(None)};static ED:Cell<[H;3]>=const{Cell::new([0;3])};
  static FONTS:RefCell<HashMap<(i32,i32),H>>=RefCell::new(HashMap::new());
  static FULL:Cell<bool>=const{Cell::new(false)};static IGNORE:Cell<bool>=const{Cell::new(false)};
 }
@@ -298,6 +301,7 @@ unsafe fn paint(h: H) {
         SetBkMode(d, 1);
         for item in &s.list {
             match item {
+                Item::Image(r, name) => graphics::draw(d, name, r.map(px)),
                 Item::Box([x, y, w, b], rad, col) => {
                     SetDCBrushColor(d, rgb(*col));
                     let rr = px(*rad * 2);
@@ -435,6 +439,9 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
                 GetStockObject(0)
             });
         }
+        0x111 if matches!(w >> 16, 0x100 | 0x200) && ED.with(Cell::get)[1] == l => {
+            signal(Event::Resize)
+        }
         0x111 if (w >> 16) == 0x300 && !IGNORE.with(Cell::get) && ED.with(Cell::get)[1] == l => {
             signal(Event::Change)
         }
@@ -455,6 +462,7 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
     let shift = GetKeyState(16) < 0;
     let act = if GetKeyState(17) < 0 {
         match k {
+            65 if shift => Act::Panel(TABS),
             46 if shift => Act::Panel(PRIV),
             76 => return Some(Event::Loc),
             84 if shift => Act::Do(3),
@@ -510,11 +518,20 @@ pub unsafe fn pump(keys: bool) -> bool {
         && matches!(m.m, 0x100 | 0x104)
         && (ED.with(Cell::get).contains(&m.hw) || HOST.with(Cell::get) == m.hw)
     {
+        if m.w == 9
+            && GetKeyState(17) >= 0
+            && ED.with(Cell::get)[1..].contains(&m.hw)
+            && SCENE.with(|s| s.borrow().as_ref().is_some_and(|s| s.pin_name.is_some()))
+        {
+            let ed = ED.with(Cell::get);
+            focus(ed[if m.hw == ed[1] { 2 } else { 1 }]);
+            return true;
+        }
         if m.w == 13 {
             signal(Event::Enter(m.hw));
             return true;
         }
-        if m.w == 65 && GetKeyState(17) < 0 {
+        if m.w == 65 && GetKeyState(17) < 0 && GetKeyState(16) >= 0 {
             SendMessageW(m.hw, 0xb1, 0, -1);
             return true;
         }
@@ -625,14 +642,16 @@ fn now(a: &mut App) {
 }
 struct Frame {
     h: H,
-    ed: [H; 2],
+    ed: [H; 3],
     web: Engine,
     previous: Rect,
     wasmax: bool,
     field_mode: usize,
     lasturl: String,
     checking: Option<update::Check>,
-    pending: Option<update::Pending>,
+    download: Option<update::Download>,
+    declined: String,
+    manual: bool,
     next_check: Instant,
     dragging: Option<usize>,
 }
@@ -655,10 +674,24 @@ impl Frame {
             a.first = a.at + 1 - cap
         }
         a.blocked = web::count();
+        a.finder_focus = GetFocus() == self.ed[1] || (activate && a.home());
         let scene = render(a, w, h);
         a.scroll = a.scroll.min(scene.maxscroll);
         DRAG.with(|d| d.set(scene.drag));
-        let regions = [scene.input, scene.field];
+        let regions = [scene.input, scene.field, scene.pin_name];
+        if a.page == Some(ADD) && self.field_mode != ADD {
+            let pin = a.edit_pin.and_then(|i| a.prefs.pins.get(i));
+            set(
+                self.ed[1],
+                if a.from == Some(GENERAL) {
+                    &a.prefs.home
+                } else {
+                    pin.map_or("", |l| l.url.as_str())
+                },
+            );
+            set(self.ed[2], pin.map_or("", |l| l.label.as_str()));
+            self.field_mode = ADD;
+        }
         SCENE.with(|s| s.replace(Some(scene)));
         for (i, reg) in regions.into_iter().enumerate() {
             let e = self.ed[i];
@@ -666,10 +699,12 @@ impl Frame {
                 let mode = if i == 0 { 100 } else { a.page.unwrap_or(101) };
                 let cue = if i == 0 {
                     "Поиск или адрес сайта".into()
+                } else if i == 2 {
+                    "Название (необязательно)".into()
                 } else if mode == ADD {
                     "example.org".into()
                 } else if mode == 101 {
-                    format!("Поиск в {} или адрес сайта", ENGINES[a.prefs.v[0]])
+                    format!("Найти в {} или ввести адрес", ENGINES[a.prefs.v[0]])
                 } else {
                     "Фильтр по названию или адресу".into()
                 };
@@ -682,7 +717,21 @@ impl Frame {
                     self.lasturl = a.tab().link.url.clone()
                 }
                 SendMessageW(e, 0x1501, 1, wide(&cue).as_ptr() as H);
-                SendMessageW(e, 0x30, font(if i == 0 { 13 } else { 14 }, 400), 0);
+                SendMessageW(
+                    e,
+                    0x30,
+                    font(
+                        if i == 0 {
+                            13
+                        } else if mode == 101 {
+                            16
+                        } else {
+                            14
+                        },
+                        400,
+                    ),
+                    0,
+                );
                 SetWindowPos(e, 0, px(x), px(y), px(ww), px(hh), 0x54);
                 InvalidateRect(e, std::ptr::null(), 1);
             } else {
@@ -780,29 +829,57 @@ impl Frame {
             a.note(&format!("Выгружено вкладок: {n}"))
         }
     }
-    fn check(&mut self, a: &mut App) {
+
+    fn check(&mut self, a: &mut App, manual: bool) {
         if a.private {
             a.status = "Доступно в обычном окне".into();
             return;
         }
-        if self.checking.is_some() || self.pending.is_some() {
+        if self.checking.is_some() || self.download.is_some() {
             return;
         }
-        self.next_check = Instant::now() + Duration::from_secs(21600);
+        self.manual = manual;
+        self.next_check = Instant::now() + Duration::from_secs(300);
         self.checking = Some(update::check());
-        a.status = "Идёт проверка…".into();
+        a.status = "Идёт проверка…".into()
     }
-    fn poll(&mut self, a: &mut App) -> bool {
+    unsafe fn poll(&mut self, a: &mut App) -> bool {
+        if self.download.as_ref().is_some_and(|j| j.is_finished()) {
+            a.status = match self.download.take().unwrap().join() {
+                Ok(Ok(pkg)) => match pkg.launch() {
+                    Ok(()) => "Открыт мастер установки".into(),
+                    Err(_) => "Не удалось запустить установщик".into(),
+                },
+                Ok(Err(e)) => e.into(),
+                Err(_) => "Ошибка скачивания".into(),
+            };
+            a.note(&a.status.clone());
+            let _ = fs::write(a.dir.join("last-update.txt"), &a.status);
+            return true;
+        }
         if self.checking.as_ref().is_some_and(|j| j.is_finished()) {
+            if !self.manual && (a.full || IsIconic(self.h) != 0 || GetForegroundWindow() != self.h)
+            {
+                return false;
+            }
             a.status = match self.checking.take().unwrap().join() {
-                Ok(Ok(Some(file))) => {
-                    let status = format!("{} • при выходе", file.tag);
-                    self.pending = Some(file);
-                    a.note("Обновление установится при закрытии браузера");
-                    status
+                Ok(Ok(Some(release))) => {
+                    let status = format!("Доступна версия {}", release.tag);
+                    if self.manual || self.declined != release.tag {
+                        self.declined = release.tag.clone();
+                        let s=format!("Доступна версия NOIVARD {}.\n\nСкачать и открыть мастер установки ({:.1} МБ)? Перед установкой закройте все окна NOIVARD.\n\nЕсли отложите, обновление останется в разделе «О браузере».",release.tag,release.size_mb());
+                        if confirm(self.h, &s) {
+                            self.download = Some(update::download(release));
+                            "Загрузка установщика…".into()
+                        } else {
+                            status
+                        }
+                    } else {
+                        status
+                    }
                 }
                 Ok(Ok(None)) => "Установлена последняя версия".into(),
-                Ok(Err(err)) => err.into(),
+                Ok(Err(e)) => e.into(),
                 Err(_) => "Не удалось проверить".into(),
             };
             let _ = fs::write(a.dir.join("last-update.txt"), &a.status);
@@ -810,11 +887,11 @@ impl Frame {
         }
         if !a.private
             && a.prefs.v[29] > 0
-            && self.pending.is_none()
+            && self.download.is_none()
             && self.checking.is_none()
             && Instant::now() >= self.next_check
         {
-            self.check(a);
+            self.check(a, false);
             return true;
         }
         false
@@ -827,6 +904,7 @@ impl Frame {
             ("Приватное окно\tCtrl+Shift+N", Act::Do(2)),
             ("Вернуть вкладку\tCtrl+Shift+T", Act::Do(3)),
             ("", Act::Do(99)),
+            ("Поиск по вкладкам\tCtrl+Shift+A", Act::Panel(TABS)),
             ("История\tCtrl+H", Act::Panel(HIST)),
             ("Загрузки\tCtrl+J", Act::Do(6)),
             ("Закладки\tCtrl+B", Act::Panel(BOOK)),
@@ -1005,7 +1083,7 @@ impl Frame {
                     a.note("Настройки сброшены")
                 }
             }
-            20 => self.check(a),
+            20 => self.check(a, true),
             21 => self.browser_menu(a),
             22 => signal(Event::Open(
                 "https://github.com/ABambony/noivard-browser".into(),
@@ -1028,7 +1106,22 @@ impl Frame {
                         .split('.')
                         .next()
                         .unwrap();
-                    a.prefs.pins.push(Link::new(name, &url));
+                    let label = text(self.ed[2]);
+                    let link = Link::new(
+                        if label.trim().is_empty() {
+                            name
+                        } else {
+                            label.trim()
+                        },
+                        &url,
+                    );
+                    if let Some(i) = a.edit_pin.take() {
+                        if let Some(pin) = a.prefs.pins.get_mut(i) {
+                            *pin = link
+                        }
+                    } else if a.prefs.pins.len() < 10 {
+                        a.prefs.pins.push(link)
+                    }
                     a.page = None
                 }
                 set(self.ed[1], "");
@@ -1180,10 +1273,10 @@ impl Frame {
                 if i == 29 {
                     if v == 0 {
                         self.checking.take();
-                        self.pending.take();
+                        self.download.take();
                         a.status = "Проверить вручную".into()
                     } else {
-                        self.check(a)
+                        self.check(a, true)
                     }
                 }
                 if i == 19 {
@@ -1342,6 +1435,10 @@ impl Frame {
                     if let Some(act) = act {
                         if m == 0x201 {
                             if let Act::Tab(i) = act {
+                                if a.page == Some(TABS) {
+                                    signal(Event::Key(act));
+                                    continue;
+                                }
                                 if let Some(t) = a.tabs.get(i) {
                                     self.dragging = Some(t.id);
                                     SetCapture(self.h);
@@ -1415,11 +1512,26 @@ impl Frame {
                             }
                             Act::Open(p, i) => {
                                 let selection = if m == 0x204 {
-                                    menu(self.h, &["Открыть в новой вкладке", "Удалить"])
+                                    if p == ADD {
+                                        menu(
+                                            self.h,
+                                            &[
+                                                "Открыть в новой вкладке",
+                                                "Удалить",
+                                                "Изменить ярлык",
+                                            ],
+                                        )
+                                    } else {
+                                        menu(self.h, &["Открыть в новой вкладке", "Удалить"])
+                                    }
                                 } else {
                                     0
                                 };
-                                if selection == 1 {
+                                if selection == 2 && p == ADD {
+                                    a.open_panel(ADD);
+                                    a.edit_pin = Some(i);
+                                    focus = true;
+                                } else if selection == 1 {
                                     signal(Event::Key(Act::Del(p, i)))
                                 } else if selection == 0 {
                                     let list = if p == BOOK {
@@ -1473,7 +1585,12 @@ impl Frame {
                     focus = true
                 }
                 Event::Enter(e) => {
-                    if e == self.ed[1] && a.page == Some(ADD) {
+                    if e == self.ed[1] && a.page == Some(TABS) {
+                        if let Some((i, _)) = a.matching_tabs().nth(a.scroll) {
+                            signal(Event::Key(Act::Tab(i)))
+                        }
+                        continue;
+                    } else if (e == self.ed[1] || e == self.ed[2]) && a.page == Some(ADD) {
                         self.op(a, 19);
                         save = true;
                         focus = true
@@ -1488,7 +1605,7 @@ impl Frame {
                     }
                 }
                 Event::Change => {
-                    if !matches!(a.page, Some(BOOK | HIST)) {
+                    if !matches!(a.page, Some(BOOK | HIST | TABS)) {
                         continue;
                     }
                     a.filter = text(self.ed[1]).to_lowercase();
@@ -1563,7 +1680,13 @@ impl SHBrowse {
     }
 }
 pub unsafe fn start() {
-    if update::helper() {
+    if !installed() {
+        MessageBoxW(
+            0,
+            wide("Установите браузер через NOIVARD-Setup.exe.").as_ptr(),
+            wide("NOIVARD Browser").as_ptr(),
+            16,
+        );
         return;
     }
     let since = Instant::now();
@@ -1607,7 +1730,7 @@ pub unsafe fn start() {
     let w = px(1190).min(m.r - m.l);
     let b = px(770).min(m.b - m.t);
     SetWindowPos(h, 0, (m.l + m.r - w) / 2, (m.t + m.b - b) / 2, w, b, 0x24);
-    let mut ed = [0; 2];
+    let mut ed = [0; 3];
     for (i, e) in ed.iter_mut().enumerate() {
         *e = CreateWindowExW(
             0,
@@ -1623,7 +1746,7 @@ pub unsafe fn start() {
             inst,
             0,
         );
-        SendMessageW(*e, 0xc5, 32767, 0);
+        SendMessageW(*e, 0xc5, if i == 2 { 30 } else { 32767 }, 0);
     }
     ED.with(|v| v.set(ed));
     let private = std::env::args_os().any(|arg| arg == "--private");
@@ -1637,9 +1760,16 @@ pub unsafe fn start() {
         PathBuf::from(root).join("NOIVARD Studio").join("Browser")
     };
     let _ = fs::create_dir_all(&dir);
-    let mut prefs = fs::read_to_string(dir.join("profile.txt"))
-        .map(|s| Prefs::decode(&s))
-        .unwrap_or_default();
+    let Ok(mut prefs) = Prefs::load(&dir) else {
+        MessageBoxW(
+            h,
+            wide("Не удалось прочитать профиль. Проверьте файлы и доступ к папке NOIVARD.")
+                .as_ptr(),
+            wide("NOIVARD").as_ptr(),
+            16,
+        );
+        return;
+    };
     if private {
         prefs.history.clear();
         prefs.session.clear();
@@ -1669,7 +1799,9 @@ pub unsafe fn start() {
         field_mode: 1000,
         lasturl: String::new(),
         checking: None,
-        pending: None,
+        download: None,
+        declined: String::new(),
+        manual: false,
         next_check: Instant::now() + Duration::from_secs(5),
         dragging: None,
     };
@@ -1682,21 +1814,54 @@ pub unsafe fn start() {
         f.wake(&mut a);
         f.show(&mut a, true)
     }
-    if !private && update::cleanup() {
-        a.note("Обновление не установлено. Закройте другие окна");
-        a.status = "Повторить проверку".into();
+    if !private {
+        update::cleanup()
     }
     f.run(&mut a);
-    if let Some(pkg) = f.pending.take() {
-        if pkg.apply().is_err() {
-            MessageBoxW(
-                h,
-                wide("Не удалось установить обновление. Текущая версия сохранена.").as_ptr(),
-                wide("NOIVARD").as_ptr(),
-                16,
-            );
-        }
-    }
     drop(f);
     DestroyWindow(h);
+}
+fn installed() -> bool {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: H,
+            sub: W,
+            name: W,
+            flags: u32,
+            kind: *mut u32,
+            out: *mut u16,
+            len: *mut u32,
+        ) -> i32;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let dir = PathBuf::from(local)
+        .join("Programs")
+        .join("NOIVARD Browser");
+    let mut buf = [0u16; 1024];
+    let mut len = 2048;
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\NOIVARDBrowser");
+    let ok = unsafe {
+        RegGetValueW(
+            -2147483647,
+            key.as_ptr(),
+            wide("DisplayVersion").as_ptr(),
+            2,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    ok == 0
+        && unsafe { readw(buf.as_ptr()) } == update::VERSION
+        && dir.join("Uninstall.exe").is_file()
+        && exe
+            .canonicalize()
+            .ok()
+            .is_some_and(|actual| dir.join("NOIVARD.exe").canonicalize().ok() == Some(actual))
 }
