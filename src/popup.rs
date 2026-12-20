@@ -174,6 +174,16 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
         return DefWindowProcW(h, m, w, l);
     }
     let p = &mut *ptr;
+    if matches!(m, 8 | 0x10 | 0x201 | 0x202) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::env::temp_dir().join("noivard-popup-check.txt"))
+        {
+            let _ = writeln!(f, "message {m:x} {w} {l}");
+        }
+    }
     match m {
         0xf | 0x317 | 0x318 => {
             let mut ps: Paint = std::mem::zeroed();
@@ -322,6 +332,16 @@ pub(super) unsafe fn show(owner: H, items: &[&str], selected: Option<usize>, at:
         instance,
         0,
     );
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::env::temp_dir().join("noivard-popup-check.txt"))
+        {
+            let _ = writeln!(f, "created {h}");
+        }
+    }
     if h == 0 {
         return -1;
     }

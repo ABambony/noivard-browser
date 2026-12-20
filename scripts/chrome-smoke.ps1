@@ -30,6 +30,7 @@ function Wait-Popup {
   if($h -ne [IntPtr]::Zero){Start-Sleep -Milliseconds 200;return $h}
   Start-Sleep -Milliseconds 100
  }
+ if(Test-Path "$env:TEMP/noivard-popup-check.txt"){Get-Content "$env:TEMP/noivard-popup-check.txt"|Write-Host}
  $p.Refresh()
  if (!$p.HasExited) { Save-Chrome $p.MainWindowHandle '10-menu-failure' }
  Write-Host "Browser exited $($p.HasExited), title $($p.MainWindowTitle)"
