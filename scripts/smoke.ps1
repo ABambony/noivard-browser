@@ -126,22 +126,22 @@ public class BrowserWindow {
         int panel=Math.Min(820,width-side-58);
         int right=side+(width-side-panel)/2+panel;
         int height=(int)(r.h/scale);
-        int step=Math.Clamp((height-80-99)/14,21,41);
+        int step=Math.Clamp((height-92-99)/14,21,41);
         int x,y;
         switch(button) {
-            case "copy": x=right-panel/6; y=250; break;
-            case "restore": x=right-180; y=270; break;
+            case "copy": x=right-panel/6; y=262; break;
+            case "restore": x=right-180; y=282; break;
             case "vertical": x=22; y=18; break;
-            case "split": x=width-189; y=59; break;
-            case "resize": x=width/2; y=213; break;
-            case "swap": x=width*62/100; y=98; break;
-            case "list": x=width-56; y=59; break;
-            case "pause": case "resume": x=right-100; y=231; break;
-            case "cancel": x=right-25; y=231; break;
-            case "shield": x=width-123; y=59; break;
-            case "reading": x=width-156; y=59; break;
-            case "sets": x=80; y=102+49+16+12*step+step/2; break;
-            case "add-article": case "save-set": x=right-80; y=175; break;
+            case "split": x=width-171; y=67; break;
+            case "resize": x=width/2; y=225; break;
+            case "swap": x=width*62/100; y=110; break;
+            case "list": x=width-63; y=67; break;
+            case "pause": case "resume": x=right-100; y=243; break;
+            case "cancel": x=right-25; y=243; break;
+            case "shield": x=width-219; y=67; break;
+            case "reading": x=width-135; y=67; break;
+            case "sets": x=80; y=114+49+16+12*step+step/2; break;
+            case "add-article": case "save-set": x=right-80; y=187; break;
             default: throw new ArgumentException(button);
         }
         IntPtr point=(IntPtr)(((int)(y*scale)<<16)|(int)(x*scale));

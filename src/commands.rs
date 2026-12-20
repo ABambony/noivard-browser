@@ -128,9 +128,15 @@ impl Frame {
                 if act == Act::CopyAddress {
                     url = original.clone()
                 }
-                let msg = if !clean_link::copy(self.h, &url) {
-                    "Буфер обмена недоступен"
-                } else if &url == original {
+                if !clean_link::copy(self.h, &url) {
+                    a.note("Буфер обмена недоступен");
+                    return;
+                }
+                if act == Act::CopyAddress {
+                    a.motion.copied = Some(a.motion.now);
+                    return;
+                }
+                let msg = if &url == original {
                     "Ссылка скопирована"
                 } else {
                     "Ссылка скопирована без рекламных меток"

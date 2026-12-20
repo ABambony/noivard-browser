@@ -1,4 +1,6 @@
 use super::*;
+#[path = "chrome.rs"]
+pub(crate) mod chrome;
 #[path = "panels.rs"]
 mod panels;
 #[path = "rail.rs"]
@@ -13,6 +15,10 @@ pub const TOP: C = 0x111113;
 pub enum Act {
     Tab(usize),
     Close(usize),
+    Mute(usize),
+    Move(i32),
+    AddressFocus,
+    ClearAddress,
     New,
     Min,
     Max,
@@ -58,6 +64,7 @@ pub enum Item {
     Favicon(R, std::rc::Rc<win::graphics::Picture>),
     Image(R, &'static str),
     Box(R, i32, C),
+    TabFace(R, C),
     Glyph(R, icons::Icon, C),
     Text(R, String, i32, i32, C, bool),
 }
@@ -69,6 +76,9 @@ pub struct Scene {
     pub pin_name: Option<(R, C, C)>,
     pub drag: R,
     pub paint_height: i32,
+    pub header: (usize, i32),
+    pub address: R,
+    pub overlay: bool,
     pub maxscroll: usize,
     pub bar: Option<scroll::Scrollbar>,
 }
@@ -162,7 +172,7 @@ impl Scene {
         self.glyph(x, y, size, path, col)
     }
 }
-fn site_icon(url: &str) -> Option<&'static str> {
+pub(crate) fn site_icon(url: &str) -> Option<&'static str> {
     Some(match host(url)?.trim_start_matches("www.") {
         "youtube.com" => "youtube",
         "mail.google.com" => "gmail",
@@ -346,6 +356,9 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         field: None,
         pin_name: None,
         drag: [0; 4],
+        header: (0, 0),
+        address: [0; 4],
+        overlay: !a.notice.is_empty() && a.page.is_none() && !a.home(),
         paint_height: if a.rail(w) == 0
             && a.pair().is_none()
             && a.page.is_none()
@@ -376,229 +389,18 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             [0x76caff, 0xff773e, ACC, ACC][a.prefs.v[6]],
         )
     };
-    let compact = a.prefs.v[7] > 0;
-    let r = if compact { 28 } else { 38 };
-    let nav = r + if compact { 16 } else { 21 };
     if t == 0 {
         return s;
     }
-    s.rect([0, 0, w, t], 0, bg);
-    s.rect([0, r, w, t - r], 0, base);
     let rail = a.rail(w);
     let colors = [ink, dim, base, field, accent, active, bg];
-    s.icon(
-        [6, 3, 32, r - 4],
-        Act::Set(VERTICAL),
-        a,
-        if rail > 0 { accent } else { dim },
+    chrome::render(&mut s, a, w, h);
+    s.header = (
+        s.list.len(),
+        a.top() - if a.prefs.v[10] == 1 { 30 } else { 0 },
     );
-    let capacity = a.capacity(w, h);
-    if rail == 0 {
-        let visible = capacity.min(a.tabs.len());
-        let start = a.first.min(a.tabs.len() - visible);
-        let tw = ((w - if a.private { 344 } else { 265 }) / visible as i32).min(218);
-        let mut x = 44;
-        for (i, tab) in a.tabs.iter().enumerate().skip(start).take(visible) {
-            if i == a.at {
-                s.rect([x, 4, tw - 2, r + 3], 10, base)
-            }
-            s.hitbox([x, 5, tw - 2, r - 5], Act::Tab(i), a);
-            let dot = if tab.busy {
-                0xe5bb63
-            } else if tab.pinned {
-                0x84aff2
-            } else if !tab.live && !tab.link.url.is_empty() {
-                dim
-            } else {
-                accent
-            };
-            let dy = r / 2 + 2;
-            if tab.link.url.is_empty() && !tab.busy {
-                s.list.push(Item::Image([x + 7, dy - 8, 18, 16], "mark"));
-            } else if tab.muted || tab.playing {
-                s.glyph(
-                    x + 15,
-                    dy,
-                    18,
-                    if tab.muted {
-                        icons::MUTED
-                    } else {
-                        icons::AUDIO
-                    },
-                    dot,
-                )
-            } else if let Some(item) = s.site_image(a, &tab.link.url, [x + 7, dy - 8, 16, 16]) {
-                s.list.push(item)
-            } else {
-                s.rect(
-                    [x + 8, dy - 8, 16, 16],
-                    4,
-                    if i == a.at { field } else { base },
-                );
-                s.text(
-                    [x + 8, dy - 9, 16, 17],
-                    &host(&tab.link.url)
-                        .unwrap_or("·")
-                        .trim_start_matches("www.")
-                        .chars()
-                        .take(1)
-                        .collect::<String>()
-                        .to_uppercase(),
-                    11,
-                    400,
-                    dot,
-                    true,
-                )
-            }
-            let label = if i == a.at && a.page.is_some() {
-                if a.page == Some(ADD) && a.from == Some(GENERAL) {
-                    "Домашний сайт"
-                } else {
-                    PAGES[a.page.unwrap()]
-                }
-            } else {
-                &tab.link.label
-            };
-            s.text(
-                [x + 30, 4, tw - 59, r - 4],
-                label,
-                13,
-                400,
-                if i == a.at { ink } else { dim },
-                false,
-            );
-            s.icon([x + tw - 29, r / 2 - 9, 22, 22], Act::Close(i), a, dim);
-            x += tw;
-        }
-        s.icon([x + 2, 4, 30, r - 5], Act::New, a, ink);
-        s.icon([x + 34, 4, 28, r - 5], Act::Panel(TABS), a, dim);
-        s.drag = [x + 64, 0, w - 130 - x - 64, r];
-    } else {
-        s.drag = [47, 0, w - 285, r];
-        s.list.push(Item::Image([52, r / 2 - 8, 18, 16], "mark"));
-        s.text([79, 0, 118, r], "NOIVARD", 14, 600, ink, false);
-        s.text(
-            [197, 0, w - 460, r],
-            &a.tab().link.label,
-            12,
-            400,
-            dim,
-            true,
-        );
-        s.icon([w - 266, 3, 30, r - 5], Act::Panel(TABS), a, dim);
-    }
-    if a.private {
-        s.text([w - 227, 1, 90, r], "Приватно", 12, 600, accent, true)
-    }
-    for (j, act) in [Act::Min, Act::Max, Act::Exit].into_iter().enumerate() {
-        s.icon([w - 126 + 42 * j as i32, 0, 42, r - 1], act, a, ink)
-    }
-    for (i, act) in [Act::Back, Act::Forward, Act::Reload, Act::Home]
-        .into_iter()
-        .enumerate()
-    {
-        if i == 3 && a.prefs.v[38] == 0 {
-            continue;
-        }
-        s.icon(
-            [8 + 33 * i as i32, nav - 15, 31, 30],
-            act,
-            a,
-            if a.home() && i < 3 { dim } else { ink },
-        )
-    }
-    let controls = [
-        (32, Act::Split(None)),
-        (33, Act::Panel(READING)),
-        (34, Act::Do(26)),
-        (35, Act::Panel(BOOK)),
-        (36, Act::Do(6)),
-    ];
-    let shown: Vec<_> = controls
-        .into_iter()
-        .filter(|(i, _)| a.prefs.v[*i] != 0)
-        .collect();
-    let right = w - 39 - 33 * shown.len() as i32;
-    let len = right - 148 - 8;
-    let mut shield_x = None;
-    let mut download_x = None;
-    for (j, (_, act)) in shown.into_iter().enumerate() {
-        let x = right + j as i32 * 33;
-        if act == Act::Do(26) {
-            shield_x = Some(x);
-        }
-        if act == Act::Do(6) {
-            download_x = Some(x);
-        }
-        s.icon(
-            [x, nav - 15, 31, 30],
-            act,
-            a,
-            if act == Act::Split(None) && a.pair().is_some() {
-                accent
-            } else {
-                ink
-            },
-        );
-    }
-    s.icon([w - 39, nav - 15, 31, 30], Act::Do(21), a, ink);
-    let bh = if compact { 25 } else { 33 };
-    s.rect([148, nav - bh / 2, len, bh], 10, field);
-    s.glyph(167, nav, 18, icons::SEARCH, dim);
-    s.input = Some((
-        [
-            184,
-            nav - 8,
-            len - if a.prefs.v[37] > 0 { 74 } else { 42 },
-            18,
-        ],
-        field,
-        ink,
-    ));
-    if a.prefs.v[37] > 0 {
-        s.icon([148 + len - 34, nav - 14, 29, 28], Act::Star, a, ink);
-    }
-    let shield_on = a.prefs.v[15] != 0
-        && !privacy::site(&a.tab().link.url).is_some_and(|name| a.prefs.exceptions.contains(&name));
-    if let Some(x) = shield_x {
-        if shield_on {
-            s.glyph(x + 15, nav, 20, icons::CHECK, accent);
-        }
-    }
-    if a.tab_blocked > 0 && shield_on && shield_x.is_some() {
-        let b = [shield_x.unwrap() + 14, nav - 15, 18, 14];
-        s.rect(b, 7, if light { 0x176a54 } else { 0x9ce4c6 });
-        s.text(
-            b,
-            &if a.tab_blocked > 99 {
-                "99+".into()
-            } else {
-                a.tab_blocked.to_string()
-            },
-            10,
-            700,
-            base,
-            true,
-        );
-    }
-    let count = a.downloads.iter().filter(|e| e.active()).count();
-    if count > 0 && download_x.is_some() {
-        let r = [download_x.unwrap() + 16, nav - 15, 17, 15];
-        s.rect(r, 7, if light { 0x205dd0 } else { 0x86d5ff });
-        s.text(
-            r,
-            &if count > 9 {
-                "9+".into()
-            } else {
-                count.to_string()
-            },
-            11,
-            700,
-            base,
-            true,
-        )
-    }
     if a.prefs.v[10] == 1 && !a.full {
+        s.rect([0, t - 30, w, 30], 0, base);
         if a.prefs.stars.is_empty() {
             s.text(
                 [20, t - 31, w - 40, 29],
@@ -1119,6 +921,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         36 => "Список и ход загрузок · Ctrl+J",
                         37 => "Сохранить страницу в закладки · Ctrl+D",
                         38 => "Перейти на стартовую страницу",
+                        39 => "Переходы во вкладках, панели и меню",
                         2 => "Переходы по ссылкам из других приложений",
                         3 => "Действие при закрытии единственной вкладки",
                         4 => "Страница для кнопки «Домой»",
@@ -1238,6 +1041,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
     if let Some(pair) = a.pair() {
         rail::panes(&mut s, a, pair, w, h, colors)
     }
+    #[cfg(not(windows))]
     if !a.suggestions.list.is_empty() {
         let height = a.suggestions.height();
         if s.field.is_some_and(|(r, _, _)| r[1] < t + height) {

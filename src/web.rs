@@ -36,6 +36,8 @@ unsafe fn slot<T: Copy>(p: H, i: usize) -> T {
     std::mem::transmute_copy(&*(*(p as *const *const H)).add(i))
 }
 macro_rules! call{($p:expr,$i:expr $(,$ty:ty=>$v:expr)*)=>{{let p=$p;slot::<unsafe extern "system" fn(H,$($ty),*)->i32>(p,$i)(p,$($v),*)}}}
+#[path = "context.rs"]
+pub(crate) mod context;
 unsafe fn dropref(p: H) {
     if p != 0 {
         slot::<unsafe extern "system" fn(H) -> u32>(p, 2)(p);
@@ -232,7 +234,11 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
     if v == 0 {
         return 0;
     }
-    if h.kind == FocusChangedEventHandler {
+    if h.kind == ContextMenuRequestedEventHandler && a != 0 {
+        context::request(id, a);
+    } else if h.kind == HistoryChangedEventHandler {
+        signal(Event::NavState(id, get(v, 38) != 0, get(v, 39) != 0));
+    } else if h.kind == FocusChangedEventHandler {
         signal(Event::PaneFocus(id));
     } else if h.kind == DocumentTitleChangedEventHandler
         || h.kind == SourceChangedEventHandler
@@ -588,6 +594,7 @@ impl Engine {
         for (idx, kind) in [
             (7, NavigationStartingEventHandler),
             (11, SourceChangedEventHandler),
+            (13, HistoryChangedEventHandler),
             (15, NavigationCompletedEventHandler),
             (23, PermissionRequestedEventHandler),
             (25, ProcessFailedEventHandler),
@@ -598,6 +605,11 @@ impl Engine {
             listen(v, idx, kind, id, self.env)
         }
         call!(v,57,*const u16=>wide("*").as_ptr(),i32=>0);
+        let menus = qi(v, _11);
+        if menus != 0 {
+            listen(menus, 100, ContextMenuRequestedEventHandler, id, 0);
+            dropref(menus);
+        }
         let icons = qi(v, _15);
         if icons != 0 {
             listen(icons, 109, FaviconChangedEventHandler, id, 0);

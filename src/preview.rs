@@ -65,6 +65,7 @@ pub fn preview() {
  Item::Clip([x,y,w,h])=>format!("<defs><clipPath id='rows'><rect x='{x}' y='{y}' width='{w}' height='{h}'/></clipPath></defs><g clip-path='url(#rows)'>"),
  Item::EndClip=>"</g>".into(),
  Item::Image([x,y,w,h],name)=>format!("<image x='{x}' y='{y}' width='{w}' height='{h}' preserveAspectRatio='none' href='assets/{name}.png'/>"),
+ Item::TabFace([x,y,w,h],c)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='11' fill='#{c:06x}'/>"),
  Item::Box([x,y,w,h],r,c)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{r}' fill='#{c:06x}'/>"),
  Item::Text([x,y,w,h],s,z,b,c,m)=>format!("<text x='{}' y='{}' text-anchor='{}' font-family='Arial' font-weight='{b}' font-size='{z}' fill='#{c:06x}'>{}</text>",if m{x+w/2}else{x},y+h/2+z/3,if m{"middle"}else{"start"},s.replace('&',"&amp;").replace('<',"&lt;")),
  Item::Glyph([x,y,w,h],icon,c)=>{
@@ -83,7 +84,8 @@ pub fn preview() {
         } else {
             &app.tab().link.url
         };
-        out+=&format!("<text x='184' y='64' fill='#9797a1' font-family='Arial' font-size='13'>{address}</text>");
+        let [ax,ay,_,ah]=scene.input.unwrap().0;
+        out+=&format!("<text x='{ax}' y='{}' fill='#9797a1' font-family='Arial' font-size='13'>{address}</text>",ay+ah/2+4);
         if let Some(([x, y, _, _], _, _)) = scene.field {
             let cue = match app.page {
                 Some(READING) => "Поиск по списку",

@@ -71,7 +71,7 @@ try {
  [ChromeWindow+Rect]$r=New-Object ChromeWindow+Rect
  [void][ChromeWindow]::GetClientRect($window,[ref]$r)
  $width=[int]($r.w*96/[ChromeWindow]::GetDpiForWindow($window))
- [ChromeWindow]::Click($window,($width-22),59)
+ [ChromeWindow]::Click($window,($width-27),67)
  $popup=Wait-Popup
  Save-Chrome $popup '10-browser-menu'
  # End reaches Exit even on short screens, then three up goes to Settings.
@@ -86,7 +86,7 @@ try {
  $bw=[Math]::Min(820,$width-$side-58)
  $bx=$side+[int](($width-$side-$bw)/2)
  # First settings selector, after heading, description and search.
- [ChromeWindow]::Click($window,($bx+$bw-80),261)
+ [ChromeWindow]::Click($window,($bx+$bw-80),283)
  $popup=Wait-Popup
  Save-Chrome $popup '12-selector'
  [ChromeWindow]::Key($popup,40)
@@ -95,7 +95,7 @@ try {
  [ChromeWindow]::Filter($window,'Кнопка загрузок')
  Start-Sleep -Milliseconds 350
  Save-Chrome $window '12-toolbar-setting'
- [ChromeWindow]::Click($window,($bx+$bw-30),268)
+ [ChromeWindow]::Click($window,($bx+$bw-30),283)
  Start-Sleep -Milliseconds 250
  if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close failed'}
  $prefs=Join-Path $profileDir profile.txt

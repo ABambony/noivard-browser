@@ -12,7 +12,7 @@ pub struct Suggestions {
 }
 impl Suggestions {
     pub fn height(&self) -> i32 {
-        if self.list.is_empty() {
+        if cfg!(windows) || self.list.is_empty() {
             0
         } else {
             12 + self.list.len() as i32 * 46

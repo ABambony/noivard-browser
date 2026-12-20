@@ -164,6 +164,11 @@ fn caption(a: &App, act: Act) -> Option<String> {
             }
             Act::Close(i) if i == a.at => "Закрыть вкладку  ·  Ctrl+W",
             Act::Close(_) => "Закрыть вкладку",
+            Act::Mute(i) if a.tabs.get(i).is_some_and(|t| t.muted) => "Включить звук",
+            Act::Mute(_) => "Выключить звук",
+            Act::ClearAddress => "Очистить строку",
+            Act::Panel(SHIELD) => "Сведения о сайте и защита",
+            Act::Do(23) => "Сбросить масштаб  ·  Ctrl+0",
             Act::New => "Новая вкладка  ·  Ctrl+T",
             Act::Min => "Свернуть окно",
             Act::Max if a.max => "Восстановить размер окна",

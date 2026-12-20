@@ -402,13 +402,19 @@ mod tests {
     use crate::Prefs;
 
     fn profile() -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
+        // Windows may report the same timestamp in concurrent tests.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("noivard-library-{}-{nonce}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "noivard-library-{}-{nonce}-{sequence}",
+            std::process::id()
+        ));
         fs::create_dir(&dir).unwrap();
         dir
     }

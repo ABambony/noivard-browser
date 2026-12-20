@@ -4,6 +4,7 @@ mod clean_link;
 mod downloads;
 mod icons;
 mod library;
+mod motion;
 mod privacy;
 mod profile;
 mod suggestions;
@@ -74,7 +75,7 @@ const PAGES: [&str; 17] = [
 const ENGINES: [&str; 5] = ["Google", "DuckDuckGo", "Bing", "Яндекс", "Brave Search"];
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
 const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
-const OPTS: [(&str, usize, &[&str], usize); 39] = [
+const OPTS: [(&str, usize, &[&str], usize); 40] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
         "При запуске",
@@ -151,6 +152,7 @@ const OPTS: [(&str, usize, &[&str], usize); 39] = [
     ("Кнопка загрузок", LOOK, &[], 1),
     ("Звезда в адресной строке", LOOK, &[], 1),
     ("Кнопка домашней страницы", LOOK, &[], 1),
+    ("Анимация интерфейса", LOOK, &[], 1),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {
@@ -484,6 +486,8 @@ struct Tab {
     live: bool,
     crashed: bool,
     busy: bool,
+    can_back: bool,
+    can_forward: bool,
     pinned: bool,
     muted: bool,
     playing: bool,
@@ -498,6 +502,8 @@ impl Tab {
             live: false,
             crashed: false,
             busy: false,
+            can_back: false,
+            can_forward: false,
             pinned: false,
             muted: false,
             playing: false,
@@ -571,6 +577,8 @@ struct App {
     blocked: u64,
     hover: i32,
     finder_focus: bool,
+    address_focus: bool,
+    motion: motion::Motion,
     dir: PathBuf,
 }
 impl App {
@@ -624,6 +632,8 @@ impl App {
             blocked: 0,
             hover: -1,
             finder_focus: false,
+            address_focus: false,
+            motion: Default::default(),
             dir,
             prefs,
         };
@@ -705,6 +715,13 @@ impl App {
         self.select(at);
         true
     }
+    fn bulk_close_targets(&self, keep: usize, right_only: bool) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (!t.pinned && i != keep && (!right_only || i > keep)).then_some(i))
+            .collect()
+    }
     fn move_tab(&mut self, i: usize, j: usize) {
         if i >= self.tabs.len()
             || j >= self.tabs.len()
@@ -783,9 +800,9 @@ impl App {
             0
         } else {
             if self.prefs.v[7] == 1 {
-                60
+                68
             } else {
-                80
+                92
             }
         }) + if self.prefs.v[10] > 0 && !self.full {
             30

@@ -180,7 +180,7 @@ fn full_screen() {
     assert!(render(&a, 1440, 900).list.is_empty());
     a.full = false;
     a.prefs.v[7] = 1;
-    assert_eq!(a.top(), 60);
+    assert_eq!(a.top(), 68);
 }
 #[test]
 fn resource_layout() {
@@ -210,9 +210,9 @@ fn reorder_keeps_active() {
 #[test]
 fn toolbar() {
     let mut a = new();
-    assert_eq!(a.top(), 80);
+    assert_eq!(a.top(), 92);
     a.prefs.v[10] = 1;
-    assert_eq!(a.top(), 110);
+    assert_eq!(a.top(), 122);
     a.open_panel(FILES);
     let scene = render(&a, 1100, 800);
     for k in [6, 13, 14, 15, 16, 17] {
@@ -763,4 +763,99 @@ fn reopen_respects_pinned_boundary_and_keeps_tab_preferences() {
     assert!(a.reopen());
     assert!(a.tab().pinned);
     assert!(!a.reopen());
+}
+
+#[test]
+fn strip_keeps_active_tab_visible_with_mixed_pins_and_window_sizes() {
+    for private in [true, false] {
+        let mut a = App::new(Prefs::default(), private, PathBuf::new());
+        for i in 1..36 {
+            a.add(Link::new(&i.to_string(), ""), false);
+        }
+        for tab in &mut a.tabs[..8] {
+            tab.pinned = true;
+        }
+        for width in [1920, 660, 900, 1366, 660, 1920] {
+            for compact in 0..=1 {
+                a.prefs.v[7] = compact;
+                for selected in [0, 8, 26, 35, 7, 22, 5] {
+                    a.select(selected);
+                    a.fit_tabs(width, 640);
+                    let tabs = ui::chrome::tabs(&a, width, 640);
+                    assert!(tabs.iter().any(|&(i, _)| i == a.at));
+                    let mut end = 48;
+                    for (i, [x, y, w, h]) in tabs {
+                        assert!(x >= end && y + h <= a.top());
+                        assert!(if a.tabs[i].pinned { w == 44 } else { w >= 102 });
+                        end = x + w;
+                    }
+                    let scene = render(&a, width, 640);
+                    let plus = scene.hits.iter().find(|(_, op)| *op == Act::New).unwrap().0;
+                    assert!(
+                        plus[0] >= end
+                            && plus[0] + plus[2] <= width - 172 - if private { 92 } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+}
+#[test]
+fn address_edit_leaves_room_for_actions_at_minimum_width() {
+    let mut a = new();
+    a.tabs[0].link = Link::new("Example", "https://example.org");
+    a.tabs[0].zoom = 150;
+    for compact in 0..=1 {
+        a.prefs.v[7] = compact;
+        for editing in [true, false] {
+            a.address_focus = editing;
+            for width in [660, 744, 900, 1200] {
+                let s = render(&a, width, 650);
+                let ([x, y, w, h], _, _) = s.input.unwrap();
+                assert!(w >= 100);
+                for &([bx, by, bw, bh], act) in &s.hits {
+                    if act == Act::AddressFocus {
+                        continue;
+                    }
+                    assert!(
+                        x + w <= bx || x >= bx + bw || y + h <= by || y >= by + bh,
+                        "{act:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+#[test]
+fn bulk_close_always_keeps_pins_and_context_tab() {
+    let mut a = new();
+    for _ in 0..5 {
+        a.add(Link::new("Example", "https://example.org"), false);
+    }
+    a.tabs[0].pinned = true;
+    a.tabs[1].pinned = true;
+    assert_eq!(a.bulk_close_targets(3, false), vec![2, 4, 5]);
+    assert_eq!(a.bulk_close_targets(3, true), vec![4, 5]);
+    assert_eq!(a.bulk_close_targets(0, true), vec![2, 3, 4, 5]);
+    assert!(a.bulk_close_targets(5, true).is_empty());
+}
+#[test]
+fn tab_motion_retargets_and_respects_reduced_motion() {
+    let mut a = new();
+    a.add(Link::new("Second", ""), false);
+    a.sync_motion(1024, 640, true);
+    let tabs = ui::chrome::tabs(&a, 1024, 640);
+    let (first, second) = (tabs[0].1, tabs[1].1);
+    a.select(1);
+    a.sync_motion(1024, 640, true);
+    assert_eq!(a.motion.selection(second), first);
+    a.motion.now += 0.1;
+    let mid = a.motion.selection(second);
+    assert!(mid[0] > first[0] && mid[0] < second[0]);
+    a.motion.now += 1.;
+    assert_eq!(a.motion.selection(second), second);
+    a.select(0);
+    a.sync_motion(1024, 640, false);
+    assert_eq!(a.motion.selection(first), first);
+    assert!(!a.motion.running());
 }

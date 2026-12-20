@@ -6,7 +6,9 @@ mod commands;
 #[path = "graphics.rs"]
 pub(super) mod graphics;
 #[path = "popup.rs"]
-mod popup;
+pub(crate) mod popup;
+#[path = "surface.rs"]
+mod surface;
 #[path = "tips.rs"]
 mod tips;
 use crate::web::Engine;
@@ -54,6 +56,13 @@ struct Wc {
     bg: H,
     menu: W,
     name: W,
+}
+#[repr(C)]
+struct Track {
+    size: u32,
+    flags: u32,
+    window: H,
+    time: u32,
 }
 #[repr(C)]
 struct Paint {
@@ -139,6 +148,8 @@ extern "system" {
     fn IsIconic(h: H) -> i32;
     fn SetProcessDpiAwarenessContext(c: H) -> i32;
     fn GetDpiForWindow(h: H) -> u32;
+    fn SystemParametersInfoW(action: u32, param: u32, value: *mut i32, flags: u32) -> i32;
+    fn TrackMouseEvent(event: *mut Track) -> i32;
     fn GetDpiForSystem() -> u32;
     fn MonitorFromWindow(h: H, f: u32) -> H;
     fn GetMonitorInfoW(h: H, p: *mut Monitor) -> i32;
@@ -147,6 +158,8 @@ extern "system" {
     fn KillTimer(h: H, id: usize) -> i32;
     fn SetTimer(h: H, id: usize, time: u32, f: H) -> usize;
     fn SetWindowTextW(h: H, t: W) -> i32;
+    fn GetWindowTextLengthW(h: H) -> i32;
+    fn FillRect(dc: H, r: *const Rect, brush: H) -> i32;
     fn GetWindowTextW(h: H, s: *mut u16, n: i32) -> i32;
     fn SendMessageW(h: H, m: u32, w: H, l: H) -> H;
     fn GetForegroundWindow() -> H;
@@ -227,6 +240,12 @@ pub enum Event {
     SaveAs(usize, H, H, String, bool),
     Resize,
     Tick,
+    Animate,
+    NavState(usize, bool, bool),
+    TabStripMenu,
+    EditMenu(H),
+    PageMenu(usize, web::context::Request),
+    OpenAddressTab,
     Move,
     Click(i32, i32, u32),
     Wheel(i32),
@@ -253,7 +272,17 @@ thread_local! {
  static FULL:Cell<bool>=const{Cell::new(false)};static IGNORE:Cell<bool>=const{Cell::new(false)};
 }
 pub fn signal(e: Event) {
-    QUEUE.with(|q| q.borrow_mut().push_back(e));
+    let posted = QUEUE.with(|q| {
+        let mut queue = q.borrow_mut();
+        if matches!(e, Event::Animate) && queue.iter().any(|v| matches!(v, Event::Animate)) {
+            return false;
+        }
+        queue.push_back(e);
+        true
+    });
+    if !posted {
+        return;
+    }
     unsafe {
         PostMessageW(HOST.with(Cell::get), 0x8001, 0, 0);
     }
@@ -299,6 +328,11 @@ unsafe fn draw_items(d: H, items: &[Item]) {
             Item::EndClip => {
                 RestoreDC(d, -1);
             }
+            Item::TabFace([x, y, w, h], col) => graphics::tab_face(
+                d,
+                [px(*x), px(*y), px(x + w) - px(*x), px(y + h) - px(*y)],
+                *col,
+            ),
             Item::Glyph(r, path, col) => graphics::glyph(d, r.map(px), path, *col),
             Item::Favicon(r, pic) => pic.draw(d, r.map(px)),
             Item::Image(r, name) => graphics::draw(d, name, r.map(px)),
@@ -353,10 +387,14 @@ unsafe fn paint(h: H) {
         // A collapsed rail and the split divider extend to the bottom even
         // when the toolbar is the only other area painted by the host.
         r.b = r.b.min(px(s.paint_height) + 2);
+        let top_only = ps.r.b <= px(s.header.1) && s.header.0 > 0 && !s.overlay;
+        if top_only {
+            r.b = px(s.header.1);
+        }
         let d = CreateCompatibleDC(screen);
         let bitmap = CreateCompatibleBitmap(screen, r.r, r.b);
         let old = SelectObject(d, bitmap);
-        draw_items(d, &s.list);
+        surface::draw(d, s, r.r, top_only);
         BitBlt(screen, 0, 0, r.r, r.b, d, 0, 0, 0xcc0020);
         SelectObject(d, old);
         DeleteObject(bitmap);
@@ -456,7 +494,9 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
         0x317 | 0x318 => {
             SCENE.with(|s| {
                 if let Some(s) = s.borrow().as_ref() {
-                    draw_items(w, &s.list);
+                    let mut rc = Rect::default();
+                    GetClientRect(h, &mut rc);
+                    surface::draw(w, s, rc.r, false);
                 }
             });
             return 0;
@@ -464,6 +504,7 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
         0x111 if (w >> 16) == 0x300 && !IGNORE.with(Cell::get) && ED.with(Cell::get)[0] == l => {
             signal(Event::Address)
         }
+        0x111 if (w >> 16) == 0x100 && ED.with(Cell::get)[0] == l => signal(Event::Resize),
         0x111 if (w >> 16) == 0x200 && ED.with(Cell::get)[0] == l => signal(Event::Blur),
         0x111 if matches!(w >> 16, 0x100 | 0x200) && ED.with(Cell::get)[1] == l => {
             signal(Event::Resize)
@@ -475,11 +516,23 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
         2 => PostQuitMessage(0),
         5 => signal(Event::Resize),
         3 => signal(Event::Move),
+        0xa5 if w == 2 => signal(Event::TabStripMenu),
+        0x113 if w == 3 => signal(Event::Animate),
         0x113 if w == 2 => signal(Event::ScrollFrame),
         0x113 => signal(Event::Tick),
         0x201 | 0x204 | 0x207 => signal(Event::Click(dp(x), dp(y), m)),
         0x202 | 0x215 => signal(Event::Release),
-        0x200 => signal(Event::Mouse(dp(x), dp(y))),
+        0x200 => {
+            let mut track = Track {
+                size: size_of::<Track>() as u32,
+                flags: 2,
+                window: h,
+                time: 0,
+            };
+            TrackMouseEvent(&mut track);
+            signal(Event::Mouse(dp(x), dp(y)));
+        }
+        0x2a3 => signal(Event::Mouse(-1, -1)),
         0x20a => signal(Event::Wheel(-((w >> 16) as i16 as i32))),
         _ => return DefWindowProcW(h, m, w, l),
     }
@@ -492,11 +545,13 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
             65 if shift => Act::Panel(TABS),
             46 if shift => Act::Panel(PRIV),
             76 if shift => Act::SaveArticle,
-            76 => return Some(Event::Loc),
+            76 | 75 => return Some(Event::Loc),
             84 if shift => Act::Do(3),
             84 => Act::New,
             87 => Act::Close(usize::MAX),
             78 => Act::Do(if shift { 2 } else { 1 }),
+            33 if shift => Act::Move(-1),
+            34 if shift => Act::Move(1),
             33 => Act::Tab(usize::MAX - 1),
             34 => Act::Tab(usize::MAX),
             9 => Act::Tab(if shift { usize::MAX - 1 } else { usize::MAX }),
@@ -529,6 +584,7 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
         }
     } else {
         match k {
+            117 => return Some(Event::Loc),
             119 => Act::Split(None),
             120 => Act::Set(VERTICAL),
             116 => Act::Reload,
@@ -545,6 +601,28 @@ pub unsafe fn pump(keys: bool) -> bool {
     if GetMessageW(&mut m, 0, 0, 0) <= 0 {
         PostQuitMessage(0);
         return false;
+    }
+    if keys && ED.with(Cell::get).contains(&m.hw) {
+        if m.m == 0x204
+            || m.m == 0x205
+            || m.m == 0x7b
+            || (m.m == 0x100 && (m.w == 93 || (m.w == 121 && GetKeyState(16) < 0)))
+        {
+            if m.m != 0x204 {
+                signal(Event::EditMenu(m.hw));
+            }
+            return true;
+        }
+        if m.hw == ED.with(Cell::get)[0] {
+            if m.m == 0x201 && GetFocus() != m.hw {
+                focus(m.hw);
+                return true;
+            }
+            if matches!(m.m, 0x100 | 0x104) && m.w == 13 && GetKeyState(18) < 0 {
+                signal(Event::OpenAddressTab);
+                return true;
+            }
+        }
     }
     if keys
         && matches!(m.m, 0x100 | 0x104)
@@ -751,8 +829,39 @@ struct Frame {
     manual: bool,
     next_check: Instant,
     dragging: Option<usize>,
+    dropdown: Option<popup::Dropdown>,
+    animating: bool,
+    system_motion: bool,
 }
 impl Frame {
+    unsafe fn animation_clock(&mut self, a: &App) {
+        let run = a.motion.running() && IsIconic(self.h) == 0;
+        if run && !self.animating {
+            self.animating = SetTimer(self.h, 3, 15, 0) != 0;
+        } else if !run && self.animating {
+            KillTimer(self.h, 3);
+            self.animating = false;
+        }
+    }
+    unsafe fn animate(&mut self, a: &mut App) {
+        a.motion.clock();
+        self.animation_clock(a);
+        let mut rc = Rect::default();
+        GetClientRect(self.h, &mut rc);
+        if rc.r < 10 || rc.b < 10 || IsIconic(self.h) != 0 {
+            return;
+        }
+        let scene = render(a, dp(rc.r), dp(rc.b));
+        rc.b = px(scene.header.1);
+        DRAG.with(|d| d.set(scene.drag));
+        if !self.animating {
+            self.tips.sync(a, &scene);
+        }
+        SCENE.with(|s| s.replace(Some(scene)));
+        if rc.b > 0 {
+            InvalidateRect(self.h, &rc, 0);
+        }
+    }
     unsafe fn show(&mut self, a: &mut App, activate: bool) {
         popup::LIGHT.with(|v| v.set(a.prefs.v[5] != 0));
         if IsIconic(self.h) != 0 {
@@ -764,7 +873,6 @@ impl Frame {
             return;
         }
         let (w, h) = (dp(r.r), dp(r.b));
-        let cap = a.capacity(w, h);
         if a.rail(w) > 0 {
             a.rail_start = a.rail_offset(w, h);
             a.rail_anchor = a.tab().id
@@ -775,18 +883,21 @@ impl Frame {
         } else {
             a.report.clear()
         }
-        if a.at < a.first {
-            a.first = a.at
+        if a.rail(w) == 0 {
+            a.fit_tabs(w, h);
         }
-        if a.at >= a.first + cap {
-            a.first = a.at + 1 - cap
-        }
+        a.address_focus = GetFocus() == self.ed[0];
+        let enabled = a.prefs.v[39] != 0 && self.system_motion;
+        popup::ANIMATE.with(|v| v.set(enabled));
+        a.sync_motion(w, h, enabled);
+        self.animation_clock(a);
         a.blocked = web::count();
         a.finder_focus = GetFocus() == self.ed[1] || (activate && a.home());
         let scene = render(a, w, h);
         self.tips.sync(a, &scene);
         a.scroll = a.scroll.min(scene.maxscroll);
         DRAG.with(|d| d.set(scene.drag));
+        popup::Dropdown::sync(&mut self.dropdown, self.h, a, scene.address);
         let regions = [scene.input, scene.field, scene.pin_name];
         if a.page == Some(ADD) && self.field_mode != ADD {
             let pin = a.edit_pin.and_then(|i| a.prefs.pins.get(i));
@@ -834,7 +945,7 @@ impl Frame {
                 if i == 0 && (activate || GetFocus() != e) {
                     set(e, &a.tab().link.url);
                 }
-                SendMessageW(e, 0x1501, 1, wide(&cue).as_ptr() as H);
+                CUES.with(|c| c.borrow_mut()[i] = cue);
                 SendMessageW(
                     e,
                     0x30,
@@ -1083,6 +1194,229 @@ impl Frame {
         }
         false
     }
+    unsafe fn tab_menu(&mut self, a: &mut App, i: usize) {
+        use popup::Entry;
+        let tab = &a.tabs[i];
+        let id = tab.id;
+        let site = web(&tab.link.url);
+        let mut rows = vec![];
+        for (command, label, enabled) in [
+            (0, "Новая вкладка справа", true),
+            (1, "Дублировать", true),
+            (2, "Обновить", site),
+            (3, "Копировать адрес", site),
+            (-1, "", false),
+            (
+                4,
+                if tab.pinned {
+                    "Открепить вкладку"
+                } else {
+                    "Закрепить вкладку"
+                },
+                true,
+            ),
+            (
+                5,
+                if tab.muted {
+                    "Включить звук"
+                } else {
+                    "Выключить звук"
+                },
+                site,
+            ),
+            (6, "Открыть рядом", site && a.tab().live),
+            (
+                7,
+                "Переместить влево",
+                i > 0 && a.tabs[i - 1].pinned == tab.pinned,
+            ),
+            (
+                8,
+                "Переместить вправо",
+                a.tabs.get(i + 1).is_some_and(|v| v.pinned == tab.pinned),
+            ),
+            (-1, "", false),
+            (9, "Закрыть вкладку", true),
+            (
+                10,
+                "Закрыть остальные",
+                a.tabs.iter().any(|t| t.id != id && !t.pinned),
+            ),
+            (
+                11,
+                "Закрыть вкладки справа",
+                a.tabs.iter().skip(i + 1).any(|t| !t.pinned),
+            ),
+            (12, "Вернуть вкладку\tCtrl+Shift+T", !a.closed.is_empty()),
+        ] {
+            let mut entry = Entry::new(label, command);
+            entry.enabled = enabled;
+            rows.push(entry);
+        }
+        let mut pt = Point::default();
+        GetCursorPos(&mut pt);
+        match popup::tree(self.h, &rows, pt) {
+            k @ 0..=1 => {
+                let link = if k == 1 {
+                    tab.link.clone()
+                } else {
+                    Link::new("Новая вкладка", "")
+                };
+                let zoom = tab.zoom;
+                let muted = tab.muted;
+                a.add(link, true);
+                if k == 1 {
+                    a.tabs[a.at].zoom = zoom;
+                    a.tabs[a.at].muted = muted;
+                }
+                let dest = (i + 1).max(a.tabs.iter().take_while(|t| t.pinned).count());
+                a.move_tab(a.at, dest);
+                self.wake(a);
+                self.show(a, true);
+            }
+            2 => {
+                if tab.live {
+                    self.web.action(id, 31);
+                } else {
+                    a.tabs[i].crashed = false;
+                    signal(Event::Key(Act::Tab(i)));
+                }
+            }
+            3 => {
+                let ok = clean_link::copy(self.h, &tab.link.url);
+                a.note(if ok {
+                    "Адрес скопирован"
+                } else {
+                    "Буфер обмена недоступен"
+                });
+            }
+            4 => {
+                let current = a.tab().id;
+                a.tabs[i].pinned = !a.tabs[i].pinned;
+                a.tabs.sort_by_key(|t| !t.pinned);
+                a.at = a.tabs.iter().position(|t| t.id == current).unwrap();
+            }
+            5 => signal(Event::Key(Act::Mute(i))),
+            6 => signal(Event::Key(Act::Split(if i == a.at {
+                None
+            } else {
+                Some(i)
+            }))),
+            7 => a.move_tab(i, i.saturating_sub(1)),
+            8 => a.move_tab(i, i + 1),
+            9 => signal(Event::Key(Act::Close(i))),
+            k @ 10..=11 => {
+                let closing = a.bulk_close_targets(i, k == 11);
+                let active = a.tab().id;
+                if !closing.is_empty()
+                    && confirm(
+                        self.h,
+                        if self.transfers.is_empty() {
+                            "Закрыть выбранные вкладки? Закреплённые останутся открыты."
+                        } else {
+                            "Загрузки в закрытых вкладках могут прерваться. Продолжить?"
+                        },
+                    )
+                {
+                    for j in closing.into_iter().rev() {
+                        let t = a.tabs.remove(j);
+                        self.web.remove(t.id);
+                        a.remember_closed(j, t);
+                    }
+                    a.split = a
+                        .split
+                        .filter(|pair| pair.iter().all(|id| a.tabs.iter().any(|t| t.id == *id)));
+                    let index = a
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == active)
+                        .or_else(|| a.tabs.iter().position(|t| t.id == id))
+                        .unwrap_or(0);
+                    a.select(index);
+                    self.wake_layout(a);
+                }
+            }
+            12 => signal(Event::Key(Act::Do(3))),
+            _ => {}
+        }
+    }
+    unsafe fn edit_menu(&self, a: &App, e: H) {
+        let address = e == self.ed[0];
+        if GetFocus() != e {
+            focus(e);
+        }
+        let mut items = vec![
+            "Отменить\tCtrl+Z",
+            "",
+            "Вырезать\tCtrl+X",
+            "Копировать\tCtrl+C",
+            "Вставить\tCtrl+V",
+            "Выделить всё\tCtrl+A",
+        ];
+        if address {
+            items.extend([
+                "",
+                "Вставить и перейти",
+                "Открыть в новой вкладке\tAlt+Enter",
+            ]);
+            if web(&a.tab().link.url) {
+                items.push("Копировать ссылку без меток\tCtrl+Shift+C");
+            }
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn IsClipboardFormatAvailable(format: u32) -> i32;
+        }
+        let mut start = 0u32;
+        let mut end = 0u32;
+        SendMessageW(e, 0xb0, &mut start as *mut _ as H, &mut end as *mut _ as H);
+        let nonempty = !text(e).is_empty();
+        let paste = IsClipboardFormatAvailable(13) != 0;
+        let entries: Vec<_> = items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut entry = popup::Entry::new(v, i as i32);
+                entry.enabled &= match i {
+                    0 => SendMessageW(e, 0xc6, 0, 0) != 0,
+                    2 | 3 => start != end,
+                    4 | 7 => paste,
+                    5 | 8 => nonempty,
+                    _ => true,
+                };
+                entry
+            })
+            .collect();
+        let mut at = Point::default();
+        GetCursorPos(&mut at);
+        let result = popup::tree(self.h, &entries, at);
+        match result {
+            0 | 2..=4 => {
+                SendMessageW(
+                    e,
+                    match result {
+                        0 => 0x304,
+                        2 => 0x300,
+                        3 => 0x301,
+                        _ => 0x302,
+                    },
+                    0,
+                    0,
+                );
+            }
+            5 => focus(e),
+            7 => {
+                if IsClipboardFormatAvailable(13) != 0 {
+                    focus(e);
+                    SendMessageW(e, 0x302, 0, 0);
+                    signal(Event::Enter(e));
+                }
+            }
+            8 => signal(Event::OpenAddressTab),
+            9 => signal(Event::Key(Act::CopyClean)),
+            _ => {}
+        }
+    }
     unsafe fn browser_menu(&mut self, a: &mut App) {
         popup::LIGHT.with(|v| v.set(a.prefs.v[5] != 0));
         let zoom = format!("Масштаб  {}%\tCtrl+0", a.tab().zoom);
@@ -1124,8 +1458,42 @@ impl Frame {
             ("О NOIVARD и обновления", Act::Panel(ABOUT)),
             ("Выход", Act::Exit),
         ];
-        let names: Vec<_> = opts.iter().map(|o| o.0).collect();
-        let choice = menu(self.h, &names);
+        use popup::Entry;
+        let row = |i: usize| Entry::new(opts[i].0, i as i32);
+        let group = |label: &str, ids: &[usize]| {
+            let mut parent = Entry::new(label, -1);
+            parent.children = ids.iter().map(|&i| row(i)).collect();
+            parent
+        };
+        let mut entries = vec![
+            row(0),
+            row(1),
+            row(2),
+            row(3),
+            row(4),
+            group("Вкладки и наборы", &[9, 5, 6, 7, 8]),
+            row(13),
+            row(14),
+            row(15),
+            row(11),
+            row(4),
+            group(&format!("Масштаб   {}%", a.tab().zoom), &[18, 19, 20, 21]),
+            group("Действия со страницей", &[10, 12, 16, 22, 23]),
+            row(4),
+            row(25),
+            row(26),
+            row(27),
+            row(28),
+        ];
+        entries[3].enabled = !a.closed.is_empty();
+        let mut rect = Rect::default();
+        GetClientRect(self.h, &mut rect);
+        let mut at = Point {
+            x: rect.r - px(15),
+            y: px(a.top() - 4 - if a.prefs.v[10] > 0 { 30 } else { 0 }),
+        };
+        ClientToScreen(self.h, &mut at);
+        let choice = popup::tree(self.h, &entries, at);
         if let Some((_, act)) = opts.get(choice as usize) {
             signal(Event::Key(*act))
         }
@@ -1501,6 +1869,20 @@ impl Frame {
             }
             Act::RailScroll(d) => a.rail_start = a.rail_start.saturating_add_signed(d as isize),
             Act::Divider => (),
+            Act::AddressFocus => focus(self.ed[0]),
+            Act::ClearAddress => {
+                set(self.ed[0], "");
+                focus(self.ed[0]);
+            }
+            Act::Mute(i) => {
+                if let Some(t) = a.tabs.get_mut(i) {
+                    t.muted = !t.muted;
+                }
+            }
+            Act::Move(d) => {
+                let at = a.at;
+                a.move_tab(at, at.saturating_add_signed(d as isize));
+            }
             Act::SwitchEngine => {
                 let k = choose(h, &ENGINES, Some((usize::MAX, a.prefs.v[0])));
                 if k >= 0 {
@@ -1731,6 +2113,76 @@ impl Frame {
                 self.stop_scroll();
             }
             match e {
+                Event::Animate => {
+                    self.animate(a);
+                    continue;
+                }
+                Event::NavState(id, back, fwd) => {
+                    if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id && t.live) {
+                        t.can_back = back;
+                        t.can_forward = fwd;
+                    }
+                }
+                Event::TabStripMenu => {
+                    match menu(
+                        self.h,
+                        &[
+                            "Новая вкладка\tCtrl+T",
+                            "Вернуть вкладку\tCtrl+Shift+T",
+                            "Поиск по вкладкам\tCtrl+Shift+A",
+                            "Сохранить набор вкладок\tCtrl+Shift+D",
+                            "",
+                            "Вертикальные вкладки\tF9",
+                            "Оформление",
+                        ],
+                    ) {
+                        0 => signal(Event::Key(Act::New)),
+                        1 => signal(Event::Key(Act::Do(3))),
+                        2 => signal(Event::Key(Act::Panel(TABS))),
+                        3 => signal(Event::Key(Act::SaveSet)),
+                        5 => signal(Event::Key(Act::Set(VERTICAL))),
+                        6 => signal(Event::Key(Act::Panel(LOOK))),
+                        _ => {}
+                    }
+                    continue;
+                }
+                Event::PageMenu(id, request) => {
+                    if a.page.is_none()
+                        && a.pane(id).is_some()
+                        && a.tabs.iter().any(|t| t.id == id && t.live)
+                    {
+                        let mut rect = Rect::default();
+                        GetClientRect(self.h, &mut rect);
+                        rect.t = px(a.top() + a.suggestions.height());
+                        let area = pane_bounds(a, id, rect);
+                        let mut pos = Point {
+                            x: area.l + request.location[0],
+                            y: area.t + request.location[1],
+                        };
+                        ClientToScreen(self.h, &mut pos);
+                        let cmd = popup::tree(self.h, &request.entries, pos);
+                        request.choose(cmd);
+                    }
+                    continue;
+                }
+                Event::EditMenu(e) => {
+                    a.suggestions = Default::default();
+                    self.dropdown = None;
+                    self.edit_menu(a, e);
+                    continue;
+                }
+                Event::OpenAddressTab => {
+                    let target = a
+                        .suggestions
+                        .selected
+                        .and_then(|i| a.suggestions.list.get(i))
+                        .map(|s| s.link.url.clone())
+                        .or_else(|| dest(&text(self.ed[0]), a.prefs.v[0]));
+                    if let Some(url) = target {
+                        signal(Event::Open(url, true));
+                    }
+                    continue;
+                }
                 Event::PaneFocus(id) => {
                     if id == a.tab().id || !a.pair().is_some_and(|pair| pair.contains(&id)) {
                         continue;
@@ -1746,7 +2198,9 @@ impl Frame {
                 }
                 Event::Move => {
                     self.web.move_window();
-                    continue;
+                    if self.dropdown.is_none() {
+                        continue;
+                    }
                 }
                 Event::Note(n) => a.note(n),
                 Event::Crashed(id, all) => {
@@ -1791,6 +2245,7 @@ impl Frame {
                     }
                 }
                 Event::Open(u, select) => {
+                    a.suggestions = Default::default();
                     a.add(Link::new(host(&u).unwrap_or("Сайт"), &u), select);
                     if select {
                         self.wake(a);
@@ -1852,6 +2307,9 @@ impl Frame {
                     }
                 }
                 Event::Key(act) => {
+                    a.motion.clock();
+                    a.motion.press(act);
+                    self.dropdown = None;
                     if !matches!(act, Act::Suggest(_)) {
                         a.suggestions = Default::default()
                     }
@@ -1860,7 +2318,9 @@ impl Frame {
                     }
                     focus = !matches!(
                         act,
-                        Act::Transfer(..)
+                        Act::AddressFocus
+                            | Act::ClearAddress
+                            | Act::Transfer(..)
                             | Act::Set(_)
                             | Act::Del(..)
                             | Act::Mark(..)
@@ -1873,7 +2333,9 @@ impl Frame {
                     );
                     save = !matches!(
                         act,
-                        Act::Transfer(..)
+                        Act::AddressFocus
+                            | Act::ClearAddress
+                            | Act::Transfer(..)
                             | Act::RailScroll(_)
                             | Act::CopyClean
                             | Act::CopyAddress
@@ -1916,14 +2378,24 @@ impl Frame {
                         continue;
                     }
                     if let Some(id) = self.dragging {
-                        let dest = SCENE.with(|s| {
-                            s.borrow().as_ref().and_then(|s| {
-                                s.hits.iter().find_map(|(r, act)| match act {
-                                    Act::Tab(i) if inside(*r, x, y) => Some(*i),
-                                    _ => None,
+                        // Drop against the final slots. An animating neighbour
+                        // can otherwise send the same drag back and forth.
+                        let mut rect = Rect::default();
+                        GetClientRect(self.h, &mut rect);
+                        let dest = if a.rail(dp(rect.r)) == 0 {
+                            ui::chrome::tabs(a, dp(rect.r), dp(rect.b))
+                                .into_iter()
+                                .find_map(|(i, r)| inside(r, x, y).then_some(i))
+                        } else {
+                            SCENE.with(|s| {
+                                s.borrow().as_ref().and_then(|s| {
+                                    s.hits.iter().find_map(|(r, act)| match act {
+                                        Act::Tab(i) if inside(*r, x, y) => Some(*i),
+                                        _ => None,
+                                    })
                                 })
                             })
-                        });
+                        };
                         if let (Some(i), Some(j)) = (a.tabs.iter().position(|t| t.id == id), dest) {
                             if i != j {
                                 a.move_tab(i, j);
@@ -1937,6 +2409,17 @@ impl Frame {
                         continue;
                     }
                     a.hover = idx;
+                    a.motion.clock();
+                    let hot = SCENE.with(|s| {
+                        s.borrow().as_ref().and_then(|s| {
+                            s.hits
+                                .get(idx as usize)
+                                .filter(|(r, _)| r[1] < s.header.1)
+                                .map(|item| item.1)
+                        })
+                    });
+                    a.motion.hover(hot);
+                    self.animation_clock(a);
                     let mut rect = Rect::default();
                     GetClientRect(self.h, &mut rect);
                     if rect.r < 10 || rect.b < 10 {
@@ -2068,83 +2551,17 @@ impl Frame {
                             continue;
                         }
                         match act {
-                            Act::Tab(i) if i < a.tabs.len() => {
+                            Act::CopyAddress => signal(Event::Key(Act::CopyClean)),
+                            Act::AddressFocus | Act::ClearAddress => {
+                                signal(Event::EditMenu(self.ed[0]))
+                            }
+                            Act::Tab(i) | Act::Close(i) | Act::Mute(i) if i < a.tabs.len() => {
                                 if m == 0x207 {
                                     signal(Event::Key(Act::Close(i)));
                                     continue;
                                 }
-                                match menu(
-                                    self.h,
-                                    &[
-                                        if a.tabs[i].pinned {
-                                            "Открепить"
-                                        } else {
-                                            "Закрепить"
-                                        },
-                                        if a.tabs[i].muted {
-                                            "Включить звук"
-                                        } else {
-                                            "Выключить звук"
-                                        },
-                                        "Дублировать",
-                                        "Переместить влево",
-                                        "Переместить вправо",
-                                        "Закрыть остальные",
-                                        "Закрыть",
-                                        "Открыть рядом с текущей вкладкой",
-                                        "Вертикальные вкладки\tF9",
-                                    ],
-                                ) {
-                                    0 => {
-                                        let current = a.tab().id;
-                                        a.tabs[i].pinned = !a.tabs[i].pinned;
-                                        a.tabs.sort_by_key(|t| !t.pinned);
-                                        a.at = a.tabs.iter().position(|t| t.id == current).unwrap();
-                                    }
-                                    1 => a.tabs[i].muted = !a.tabs[i].muted,
-                                    2 => {
-                                        a.add(a.tabs[i].link.clone(), true);
-                                        self.wake(a);
-                                        focus = true;
-                                    }
-                                    d @ 3..=4 => {
-                                        let j = if d == 3 {
-                                            i.saturating_sub(1)
-                                        } else {
-                                            (i + 1).min(a.tabs.len() - 1)
-                                        };
-                                        a.move_tab(i, j);
-                                    }
-                                    5 => {
-                                        if confirm(
-                                            self.h,
-                                            if self.transfers.is_empty() {
-                                                "Закрыть остальные вкладки?"
-                                            } else {
-                                                "Загрузки могут прерваться. Закрыть остальные вкладки?"
-                                            },
-                                        ) {
-                                            let t = a.tabs.remove(i);
-                                            for (j, closed) in std::mem::take(&mut a.tabs)
-                                                .into_iter()
-                                                .enumerate()
-                                                .rev()
-                                            {
-                                                self.web.remove(closed.id);
-                                                a.remember_closed(j + usize::from(j >= i), closed);
-                                            }
-                                            a.split = None;
-                                            a.tabs.push(t);
-                                            a.select(0);
-                                            self.wake(a)
-                                        }
-                                    }
-                                    6 => signal(Event::Key(Act::Close(i))),
-                                    7 => signal(Event::Key(Act::Split(Some(i)))),
-                                    8 => signal(Event::Key(Act::Set(VERTICAL))),
-                                    _ => {}
-                                }
-                                save = true
+                                self.tab_menu(a, i);
+                                save = true;
                             }
                             Act::Panel(READING) => signal(Event::Key(Act::SaveArticle)),
                             Act::Do(26) => {
@@ -2205,6 +2622,12 @@ impl Frame {
                     }
                 }
                 Event::Tick => {
+                    if a.motion.copied.is_some_and(|v| a.motion.now - v > 1.5) {
+                        a.motion.copied = None;
+                        self.animate(a);
+                    } else {
+                        a.motion.clock();
+                    }
                     let changed = self.poll(a)
                         | self.poll_transfers(a)
                         | (a.tab_blocked != web::blocked(a.tab().id));
@@ -2235,7 +2658,7 @@ impl Frame {
                     a.suggest(&text(self.ed[0]));
                 }
                 Event::Blur => {
-                    if a.suggestions.list.is_empty() {
+                    if GetFocus() == self.ed[0] {
                         continue;
                     }
                     a.suggestions = Default::default();
@@ -2247,6 +2670,11 @@ impl Frame {
                     a.suggestions.step(dir);
                 }
                 Event::Esc => {
+                    if !a.suggestions.list.is_empty() {
+                        a.suggestions = Default::default();
+                        self.show(a, false);
+                        continue;
+                    }
                     a.suggestions = Default::default();
                     if a.full {
                         self.fullscreen(a)
@@ -2323,6 +2751,55 @@ impl Frame {
             self.show(a, focus);
         }
     }
+}
+#[link(name = "comctl32")]
+extern "system" {
+    fn SetWindowSubclass(
+        h: H,
+        proc: unsafe extern "system" fn(H, u32, H, H, usize, usize) -> H,
+        id: usize,
+        data: usize,
+    ) -> i32;
+    fn DefSubclassProc(h: H, m: u32, w: H, l: H) -> H;
+}
+thread_local! {static CUES:RefCell<[String;3]>=Default::default();}
+// Native cue banners have a fixed low-contrast colour in dark mode. Keep
+// all actual editing, IME, selection and accessibility on the EDIT control.
+unsafe extern "system" fn edit_proc(h: H, m: u32, w: H, l: H, i: usize, _data: usize) -> H {
+    if matches!(m, 0xf | 0x318) && GetWindowTextLengthW(h) == 0 {
+        let reg = SCENE.with(|s| {
+            s.borrow()
+                .as_ref()
+                .and_then(|s| [s.input, s.field, s.pin_name][i])
+        });
+        if let Some((_, bg, fg)) = reg {
+            let mut ps: Paint = std::mem::zeroed();
+            let dc = if m == 0xf { BeginPaint(h, &mut ps) } else { w };
+            if dc != 0 {
+                let mut r = Rect::default();
+                GetClientRect(h, &mut r);
+                let state = SaveDC(dc);
+                SetDCBrushColor(dc, rgb(bg));
+                FillRect(dc, &r, GetStockObject(18));
+                SelectObject(dc, SendMessageW(h, 0x31, 0, 0));
+                CUES.with(|c| {
+                    graphics::label(
+                        dc,
+                        [px(2), 0, r.r - px(3), r.b],
+                        &c.borrow()[i],
+                        crate::motion::mix(bg, fg, 0.65),
+                        false,
+                    )
+                });
+                RestoreDC(dc, state);
+            }
+            if m == 0xf {
+                EndPaint(h, &ps);
+            }
+            return 0;
+        }
+    }
+    DefSubclassProc(h, m, w, l)
 }
 unsafe fn focus_edit(h: H) {
     focus(h)
@@ -2440,6 +2917,7 @@ pub unsafe fn start() {
             inst,
             0,
         );
+        SetWindowSubclass(*e, edit_proc, i, 0);
         SendMessageW(*e, 0xc5, if i == 2 { 30 } else { 32767 }, 0);
     }
     ED.with(|v| v.set(ed));
@@ -2507,6 +2985,13 @@ pub unsafe fn start() {
         manual: false,
         next_check: Instant::now() + Duration::from_secs(5),
         dragging: None,
+        dropdown: None,
+        animating: false,
+        system_motion: {
+            let mut on = 1;
+            SystemParametersInfoW(0x1042, 0, &mut on, 0);
+            on != 0
+        },
     };
     f.show(&mut a, false);
     ShowWindow(h, 5);

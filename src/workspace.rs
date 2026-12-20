@@ -32,11 +32,28 @@ impl App {
             218
         }
     }
+    pub fn fit_tabs(&mut self, w: i32, h: i32) {
+        self.first = self.first.min(self.at);
+        // When moving right keep as many earlier tabs on screen as will fit.
+        if self.at >= self.first + self.capacity(w, h) {
+            self.first = self.at.saturating_add(1).saturating_sub(
+                ((w - if self.private { 378 } else { 286 }).max(104) / 104) as usize,
+            );
+        }
+        let end = self.first + self.capacity(w, h);
+        while self.first > 0 {
+            self.first -= 1;
+            if self.first + self.capacity(w, h) < end {
+                self.first += 1;
+                break;
+            }
+        }
+    }
     pub fn capacity(&self, w: i32, h: i32) -> usize {
         if self.rail(w) != 0 {
             ((h - self.top() - 194) / 38).max(1) as usize
         } else {
-            ((w - if self.private { 345 } else { 266 }) / 112).max(1) as usize
+            ui::chrome::capacity(self, w)
         }
     }
     pub fn rail_offset(&self, w: i32, h: i32) -> usize {

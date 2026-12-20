@@ -4,7 +4,11 @@ pub(super) fn shift_home(s: &mut Scene, dx: i32, (list, hits): (usize, usize)) {
     for item in &mut s.list[list..] {
         let r = match item {
             Item::Clip(_) | Item::EndClip => continue,
-            Item::Image(r, _) | Item::Glyph(r, ..) | Item::Box(r, ..) | Item::Text(r, ..) => r,
+            Item::TabFace(r, _)
+            | Item::Image(r, _)
+            | Item::Glyph(r, ..)
+            | Item::Box(r, ..)
+            | Item::Text(r, ..) => r,
             #[cfg(windows)]
             Item::Favicon(r, ..) => r,
         };
@@ -58,6 +62,7 @@ pub(super) fn render(
         }
         let col = if i == a.at { ink } else { dim };
         if tab.muted || tab.playing {
+            s.hits.push(([15, y + 5, 24, 24], Act::Mute(i)));
             s.glyph(
                 27,
                 y + 17,
@@ -120,19 +125,18 @@ pub(super) fn render(
     }
     if cap < a.tabs.len() && !thin {
         let y = y - 27;
-        for (i, d) in [-1, 1].into_iter().enumerate() {
-            let b = [width - 78 + i as i32 * 34, y, 30, 24];
-            s.hitbox(b, Act::RailScroll(d), a);
-            s.text(b, if d < 0 { "↑" } else { "↓" }, 15, 500, dim, true)
-        }
-        s.text(
-            [18, y, width - 100, 24],
-            &format!("{}–{} / {}", start + 1, start + cap, a.tabs.len()),
-            12,
-            400,
+        s.rect([18, y + 9, width - 36, 3], 2, field);
+        let travel = width - 36;
+        s.rect(
+            [
+                18 + travel * start as i32 / a.tabs.len() as i32,
+                y + 9,
+                (travel * cap as i32 / a.tabs.len() as i32).max(4),
+                3,
+            ],
+            2,
             dim,
-            false,
-        )
+        );
     }
     for (j, (p, icon, title)) in [
         (READING, icons::READING, "Список чтения"),
