@@ -1,10 +1,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
+mod clean_link;
 mod downloads;
 mod icons;
+mod library;
 mod privacy;
 mod profile;
 mod suggestions;
+mod workspace;
 #[cfg(test)]
 use privacy::block;
 mod ui;
@@ -44,7 +47,12 @@ const ADD: usize = 10;
 const TABS: usize = 11;
 const DOWNLOADS: usize = 12;
 
-const PAGES: [&str; 13] = [
+const READING: usize = 13;
+const SETS: usize = 14;
+const SHIELD: usize = 15;
+const RULES: usize = 16;
+const VERTICAL: usize = 31;
+const PAGES: [&str; 17] = [
     "Основные",
     "Оформление",
     "Производительность",
@@ -58,11 +66,15 @@ const PAGES: [&str; 13] = [
     "Новый ярлык",
     "Поиск по вкладкам",
     "Загрузки",
+    "Список чтения",
+    "Наборы вкладок",
+    "Защита сайта",
+    "Свой фильтр",
 ];
-const ENGINES: [&str; 4] = ["Google", "DuckDuckGo", "Bing", "Яндекс"];
+const ENGINES: [&str; 5] = ["Google", "DuckDuckGo", "Bing", "Яндекс", "Brave Search"];
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
 const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
-const OPTS: [(&str, usize, &[&str], usize); 31] = [
+const OPTS: [(&str, usize, &[&str], usize); 32] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
         "При запуске",
@@ -131,6 +143,7 @@ const OPTS: [(&str, usize, &[&str], usize); 31] = [
         &["Отключена", "Базовая", "Сбалансированная", "Строгая"],
         2,
     ),
+    ("Вертикальные вкладки", LOOK, &[], 0),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {
@@ -226,6 +239,7 @@ fn dest(s: &str, engine: usize) -> Option<String> {
         "https://duckduckgo.com/?q=",
         "https://www.bing.com/search?q=",
         "https://yandex.com/search/?text=",
+        "https://search.brave.com/search?q=",
     ][engine]
         .to_owned();
     for b in s.bytes() {
@@ -278,6 +292,7 @@ fn within(host: &str, name: &str) -> bool {
 #[derive(Clone, PartialEq)]
 struct Prefs {
     v: [usize; OPTS.len()],
+    blocked_domains: std::collections::BTreeSet<String>,
     exceptions: std::collections::BTreeSet<String>,
     pins: Vec<Link>,
     stars: Vec<Link>,
@@ -291,6 +306,7 @@ struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            blocked_domains: Default::default(),
             exceptions: Default::default(),
             v: std::array::from_fn(|i| OPTS[i].3),
             pins: [
@@ -342,6 +358,9 @@ impl Prefs {
         for (i, n) in self.v.iter().enumerate() {
             s += &format!("O\t{i}\t{n}\n")
         }
+        for name in &self.blocked_domains {
+            s += &format!("R\t{name}\n")
+        }
         for name in &self.exceptions {
             s += &format!("X\t{name}\n")
         }
@@ -377,6 +396,11 @@ impl Prefs {
             let val = a.next().unwrap_or("");
             match kind {
                 "H" if web(k) => p.home = k.into(),
+                "R" if p.blocked_domains.len() < privacy::MAX_RULES => {
+                    if let Some(name) = privacy::domain_rule(k) {
+                        p.blocked_domains.insert(name);
+                    }
+                }
                 "X" if !k.is_empty()
                     && privacy::site(&format!("https://{k}")).as_deref() == Some(k) =>
                 {
@@ -474,6 +498,14 @@ fn valid_icon(png: &[u8]) -> bool {
             .all(|v| (1..=512).contains(&u32::from_be_bytes(v.try_into().unwrap())))
 }
 struct App {
+    library: library::Library,
+    split: Option<[usize; 2]>,
+    ratio: i32,
+    rail_start: usize,
+    rail_collapsed: bool,
+    rail_anchor: usize,
+    report: Vec<privacy::BlockedHost>,
+    tab_blocked: u64,
     #[cfg(windows)]
     favicons: std::collections::HashMap<String, std::rc::Rc<win::graphics::Picture>>,
     suggestions: suggestions::Suggestions,
@@ -520,6 +552,14 @@ impl App {
     }
     fn new(prefs: Prefs, private: bool, dir: PathBuf) -> Self {
         let mut a = Self {
+            library: library::Library::open(&dir, private),
+            split: None,
+            ratio: 50,
+            rail_start: 0,
+            rail_collapsed: false,
+            rail_anchor: 0,
+            report: vec![],
+            tab_blocked: 0,
             baseline: prefs.clone(),
             #[cfg(windows)]
             favicons: Default::default(),
@@ -660,6 +700,11 @@ impl App {
         })
     }
     fn open_panel(&mut self, i: usize) {
+        if matches!(i, READING | SETS) {
+            if let Err(msg) = self.library.refresh() {
+                self.note(msg)
+            }
+        }
         // Read disk only when opening the list so other windows see removals too.
         if i == DOWNLOADS && !self.private && !self.dir.as_os_str().is_empty() {
             self.downloads.retain(|e| e.state != downloads::State::Done);

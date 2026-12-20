@@ -54,6 +54,13 @@ impl Prefs {
                 *v = other.v[i]
             }
         }
+        for added in self.blocked_domains.difference(&old.blocked_domains) {
+            other.blocked_domains.insert(added.clone());
+        }
+        for removed in old.blocked_domains.difference(&self.blocked_domains) {
+            other.blocked_domains.remove(removed);
+        }
+        self.blocked_domains = other.blocked_domains;
         for added in self.exceptions.difference(&old.exceptions) {
             other.exceptions.insert(added.clone());
         }

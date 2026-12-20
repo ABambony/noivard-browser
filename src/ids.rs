@@ -27,3 +27,4 @@ pub const ProcessFailedEventHandler: u128 = 0x79e0aea4990b42d9aa1d0fcc2e5bc7f1;
 pub const _15: u128 = 0x517b2d1d7dae4a66a4f410352ffb9518;
 pub const FaviconChangedEventHandler: u128 = 0x2913da94833d4de08dca900fc524a1a4;
 pub const GetFaviconCompletedHandler: u128 = 0xa25083297da849d78c05fa125e4aee8d;
+pub const FocusChangedEventHandler: u128 = 0x05ea24bd6452492690144b82b498135d;

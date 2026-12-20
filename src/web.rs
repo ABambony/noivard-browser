@@ -82,13 +82,27 @@ unsafe fn strval(p: H, i: usize) -> String {
 thread_local! {
  static READY:Cell<Option<H>>=const{Cell::new(None)};
  static POLICY:Cell<[usize;OPTS.len()]>=const{Cell::new([0;OPTS.len()])};
- static EXCEPTIONS:RefCell<std::collections::BTreeSet<String>>=Default::default();
- static BLOCKED:RefCell<HashMap<usize,u64>>=Default::default();
+ static RULES:RefCell<privacy::Rules>=Default::default();
+ static BLOCKED:RefCell<HashMap<usize,privacy::Counters>>=Default::default();
  static ORIGINS:RefCell<HashMap<usize,String>>=RefCell::new(HashMap::new());
  static COUNT:Cell<u64>=const{Cell::new(0)};
 }
 pub fn blocked(id: usize) -> u64 {
-    BLOCKED.with(|m| m.borrow().get(&id).copied().unwrap_or(0))
+    BLOCKED.with(|m| m.borrow().get(&id).map_or(0, |stats| stats.total))
+}
+pub fn report(id: usize) -> Vec<privacy::BlockedHost> {
+    BLOCKED.with(|m| {
+        m.borrow()
+            .get(&id)
+            .map(privacy::Counters::report)
+            .unwrap_or_default()
+    })
+}
+fn origin(id: usize, url: &str) {
+    ORIGINS.with(|o| {
+        o.borrow_mut()
+            .insert(id, privacy::site(url).unwrap_or_default())
+    });
 }
 pub fn count() -> u64 {
     COUNT.with(Cell::get)
@@ -218,14 +232,16 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
     if v == 0 {
         return 0;
     }
-    if h.kind == DocumentTitleChangedEventHandler
+    if h.kind == FocusChangedEventHandler {
+        signal(Event::PaneFocus(id));
+    } else if h.kind == DocumentTitleChangedEventHandler
         || h.kind == SourceChangedEventHandler
         || h.kind == NavigationCompletedEventHandler
     {
         let u = strval(v, 4);
         let title = strval(v, 48);
         if web(&u) {
-            ORIGINS.with(|q| q.borrow_mut().insert(id, u.clone()));
+            origin(id, &u);
             signal(Event::Update(
                 id,
                 Link::new(
@@ -271,7 +287,7 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
                 call!(a,8,i32=>1);
             } else {
                 BLOCKED.with(|m| m.borrow_mut().remove(&id));
-                ORIGINS.with(|m| m.borrow_mut().insert(id, url));
+                origin(id, &url);
                 signal(Event::Busy(id, true))
             }
         } else if h.kind == NewWindowRequestedEventHandler {
@@ -301,24 +317,24 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
         } else if h.kind == WebResourceRequestedEventHandler {
             let k = get(a, 7);
             if k > 1 && (cfg[15] != 0 || cfg[21] == 0) {
-                let mut deny = k == 3 && cfg[21] == 0;
-                if !deny && cfg[15] != 0 {
+                let hide_image = k == 3 && cfg[21] == 0;
+                let mut denied_host = None;
+                if !hide_image && cfg[15] != 0 {
                     let req = obj(a, 3);
                     if req != 0 {
-                        let u = strval(req, 3);
+                        let url = strval(req, 3);
                         dropref(req);
-                        deny = ORIGINS.with(|o| {
-                            EXCEPTIONS.with(|e| {
-                                privacy::filtered(
-                                    &u,
-                                    o.borrow().get(&id).map(String::as_str).unwrap_or(""),
-                                    &e.borrow(),
+                        denied_host = ORIGINS.with(|origins| {
+                            RULES.with(|rules| {
+                                rules.borrow().blocked_host(
+                                    &url,
+                                    origins.borrow().get(&id).map_or("", String::as_str),
                                 )
                             })
                         });
                     }
                 }
-                if deny {
+                if hide_image || denied_host.is_some() {
                     let mut r = 0;
                     call!(h.env,4,H=>0,i32=>403,*const u16=>wide("Blocked").as_ptr(),*const u16=>wide("Cache-Control: no-store").as_ptr(),*mut H=>&mut r);
                     if r != 0 {
@@ -327,10 +343,10 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
                         if hr < 0 {
                             return 0;
                         }
-                        if cfg[15] != 0 && !(k == 3 && cfg[21] == 0) {
-                            BLOCKED.with(|m| *m.borrow_mut().entry(id).or_default() += 1);
+                        if let Some(host) = denied_host {
+                            BLOCKED.with(|m| m.borrow_mut().entry(id).or_default().record(host, k));
                         }
-                        COUNT.with(|q| q.set(q.get() + 1));
+                        COUNT.with(|q| q.set(q.get().saturating_add(1)));
                     }
                 }
             }
@@ -567,6 +583,7 @@ impl Engine {
             dropref(c);
             return false;
         }
+        listen(c, 15, FocusChangedEventHandler, id, 0);
         listen(c, 19, AcceleratorKeyPressedEventHandler, id, self.env);
         for (idx, kind) in [
             (7, NavigationStartingEventHandler),
@@ -626,7 +643,11 @@ impl Engine {
     pub unsafe fn apply(&self, a: &App) {
         let cfg = a.prefs.v;
         POLICY.with(|q| q.set(cfg));
-        EXCEPTIONS.with(|e| e.borrow_mut().clone_from(&a.prefs.exceptions));
+        RULES.with(|r| {
+            let mut rules = r.borrow_mut();
+            rules.exceptions.clone_from(&a.prefs.exceptions);
+            rules.blocked.clone_from(&a.prefs.blocked_domains);
+        });
         if self.profile != 0 && !self.tracking(cfg[30]) {
             signal(Event::Note(
                 "Обновите WebView2 для настройки защиты от слежки",
@@ -675,7 +696,7 @@ impl Engine {
         let Some(p) = self.pages.get(&id) else {
             return false;
         };
-        ORIGINS.with(|o| o.borrow_mut().insert(id, url.into()));
+        origin(id, url);
         call!(p.v,5,*const u16=>wide(url).as_ptr()) >= 0
     }
     pub fn remove(&mut self, id: usize) {
@@ -696,7 +717,7 @@ impl Engine {
             let Some(p) = self.pages.get_mut(&t.id) else {
                 continue;
             };
-            let show = a.page.is_none() && a.tab().id == t.id && t.live;
+            let show = a.page.is_none() && a.pane(t.id).is_some() && t.live;
             if show != p.shown {
                 call!(p.c,4,i32=>show as i32);
                 p.shown = show
@@ -721,12 +742,13 @@ impl Engine {
                 call!(p.audio,84,i32=>(t.muted||(t.id!=a.tab().id&&a.prefs.v[28]==1))as i32);
             }
             if show {
-                call!(p.c,6,Rect=>r);
+                let bounds = win::pane_bounds(a, t.id, r);
+                call!(p.c,6,Rect=>bounds);
                 if p.zoom != t.zoom {
                     call!(p.c,8,f64=>t.zoom as f64/100.);
                     p.zoom = t.zoom
                 }
-                if focus {
+                if focus && t.id == a.tab().id {
                     call!(p.c,12,i32=>0);
                 }
             }

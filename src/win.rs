@@ -1,6 +1,8 @@
 // Minimal Win32 bindings for 64-bit Windows. Native controls are confined to this UI thread.
 #![allow(non_snake_case)]
 use super::*;
+#[path = "commands.rs"]
+mod commands;
 #[path = "graphics.rs"]
 pub(super) mod graphics;
 use crate::web::Engine;
@@ -216,6 +218,7 @@ pub enum Event {
     Busy(usize, bool),
     Crashed(usize, bool),
     Sound(usize, bool),
+    PaneFocus(usize),
     Open(String, bool),
     SaveAs(usize, H, H, String, bool),
     Resize,
@@ -290,6 +293,10 @@ unsafe fn paint(h: H) {
         GetClientRect(h, &mut r);
         if !s.hits.iter().any(|(_, a)| *a == Act::Do(29))
             && s.field.is_none()
+            && !s
+                .hits
+                .iter()
+                .any(|(_, a)| matches!(a, Act::Divider | Act::Collapse))
             && !s.hits.iter().any(|(_, a)| matches!(a, Act::Suggest(_)))
             && s.list.len() < 100
             && s.hits.iter().all(|(_, a)| !matches!(a, Act::Dismiss))
@@ -462,6 +469,7 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
         match k {
             65 if shift => Act::Panel(TABS),
             46 if shift => Act::Panel(PRIV),
+            76 if shift => Act::SaveArticle,
             76 => return Some(Event::Loc),
             84 if shift => Act::Do(3),
             84 => Act::New,
@@ -472,6 +480,8 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
             9 => Act::Tab(if shift { usize::MAX - 1 } else { usize::MAX }),
             57 => Act::Tab(usize::MAX - 2),
             49..=56 => Act::Tab(k as usize - 49),
+            68 if shift => Act::SaveSet,
+            67 if shift => Act::CopyClean,
             68 => Act::Star,
             72 => Act::Panel(HIST),
             66 if shift => Act::Set(10),
@@ -497,6 +507,8 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
         }
     } else {
         match k {
+            119 => Act::Split(None),
+            120 => Act::Set(VERTICAL),
             116 => Act::Reload,
             122 => Act::Do(5),
             123 => return Some(Event::Tools),
@@ -693,7 +705,21 @@ fn now(a: &mut App) {
         ][t[1] as usize]
     );
 }
+pub(super) fn pane_bounds(a: &App, id: usize, mut r: Rect) -> Rect {
+    let w = dp(r.r);
+    r.l = px(a.rail(w));
+    if let Some(pair) = a.pair() {
+        r.t += px(workspace::BAR);
+        if id == pair[0] {
+            r.r = px(a.divider(w) - workspace::GAP / 2)
+        } else {
+            r.l = px(a.divider(w) + workspace::GAP / 2)
+        }
+    }
+    r
+}
 struct Frame {
+    dividing: bool,
     h: H,
     ed: [H; 3],
     transfers: HashMap<u64, web::Operation>,
@@ -719,7 +745,17 @@ impl Frame {
             return;
         }
         let (w, h) = (dp(r.r), dp(r.b));
-        let cap = ((w - if a.private { 306 } else { 227 }) / 112).max(1) as usize;
+        let cap = a.capacity(w, h);
+        if a.rail(w) > 0 {
+            a.rail_start = a.rail_offset(w, h);
+            a.rail_anchor = a.tab().id
+        }
+        a.tab_blocked = web::blocked(a.tab().id);
+        if a.page == Some(SHIELD) {
+            a.report = web::report(a.tab().id)
+        } else {
+            a.report.clear()
+        }
         if a.at < a.first {
             a.first = a.at
         }
@@ -758,6 +794,12 @@ impl Frame {
                     "Название (необязательно)".into()
                 } else if mode == ADD {
                     "example.org".into()
+                } else if mode == SETS {
+                    "Название набора".into()
+                } else if mode == READING {
+                    "Поиск по списку".into()
+                } else if mode == RULES {
+                    "Домен или URL".into()
                 } else if mode == DOWNLOADS {
                     "Поиск по имени файла".into()
                 } else if mode == 101 {
@@ -831,6 +873,18 @@ impl Frame {
                     ""
                 }
             )
+        } else if let Some(p @ (READING | SETS | RULES | SHIELD)) = a.page {
+            format!(
+                "{} — NOIVARD{}",
+                PAGES[p],
+                if a.private {
+                    " • Приватно"
+                } else {
+                    ""
+                }
+            )
+        } else if a.pair().is_some() && !a.private {
+            format!("{} · Две страницы — NOIVARD", a.tab().link.label)
         } else if a.private {
             "NOIVARD • Приватно".into()
         } else {
@@ -899,6 +953,7 @@ impl Frame {
         let mut n = 0;
         for (i, t) in a.tabs.iter_mut().enumerate() {
             if i != a.at
+                && !a.split.is_some_and(|pair| pair.contains(&t.id))
                 && t.live
                 && !t.pinned
                 && !t.busy
@@ -990,7 +1045,14 @@ impl Frame {
             ("Приватное окно\tCtrl+Shift+N", Act::Do(2)),
             ("Вернуть вкладку\tCtrl+Shift+T", Act::Do(3)),
             ("", Act::Do(99)),
+            ("Две страницы рядом\tF8", Act::Split(None)),
+            ("Вертикальные вкладки\tF9", Act::Set(VERTICAL)),
+            ("Сохранить набор вкладок\tCtrl+Shift+D", Act::SaveSet),
+            ("Наборы вкладок", Act::Panel(SETS)),
             ("Поиск по вкладкам\tCtrl+Shift+A", Act::Panel(TABS)),
+            ("Читать позже\tCtrl+Shift+L", Act::SaveArticle),
+            ("Список чтения", Act::Panel(READING)),
+            ("Копировать ссылку без меток\tCtrl+Shift+C", Act::CopyClean),
             ("История\tCtrl+H", Act::Panel(HIST)),
             ("Загрузки\tCtrl+J", Act::Do(6)),
             ("Закладки\tCtrl+B", Act::Panel(BOOK)),
@@ -1155,6 +1217,7 @@ impl Frame {
                 ) {
                     let p = Prefs::default();
                     a.prefs.exceptions.clear();
+                    a.prefs.blocked_domains.clear();
                     a.prefs.v = p.v;
                     a.prefs.pins = p.pins;
                     a.prefs.home = p.home;
@@ -1167,37 +1230,13 @@ impl Frame {
                 }
             }
             26 => {
-                let Some(site) = privacy::site(&a.tab().link.url) else {
-                    a.open_panel(PRIV);
-                    return;
-                };
-                let title = format!("{}  ·  Заблокировано: {}", site, web::blocked(id));
-                let off = a.prefs.exceptions.contains(&site);
-                let toggle = if a.prefs.v[15] == 0 {
-                    "Включить фильтр рекламы"
-                } else if off {
-                    "Включить фильтр на этом сайте"
+                if a.page == Some(SHIELD) {
+                    a.page = None
                 } else {
-                    "Выключить фильтр на этом сайте"
-                };
-                match menu(h, &[&title, "", toggle, "Настройки защиты"]) {
-                    2 => {
-                        if off || a.prefs.v[15] == 0 {
-                            a.prefs.v[15] = 1;
-                            a.prefs.exceptions.remove(&site);
-                        } else {
-                            a.prefs.exceptions.insert(site);
-                        }
-                        self.web.apply(a);
-                        if confirm(h, "Перезагрузить страницу для применения фильтра?")
-                        {
-                            self.web.action(id, 31);
-                        }
-                    }
-                    3 => a.open_panel(PRIV),
-                    _ => {}
+                    a.open_panel(SHIELD)
                 }
             }
+            32 => a.open_panel(RULES),
             27 => {
                 let sites: Vec<_> = a.prefs.exceptions.iter().cloned().collect();
                 if sites.is_empty() {
@@ -1379,12 +1418,50 @@ impl Frame {
         if a.full
             && matches!(
                 act,
-                Act::New | Act::Close(_) | Act::Do(6) | Act::Panel(_) | Act::Home | Act::Tab(_)
+                Act::New
+                    | Act::Close(_)
+                    | Act::Do(6 | 26 | 32)
+                    | Act::Panel(_)
+                    | Act::Home
+                    | Act::Tab(_)
+                    | Act::Split(_)
+                    | Act::Set(VERTICAL)
             )
         {
             self.fullscreen(a)
         }
         match act {
+            Act::SaveArticle
+            | Act::Mark(..)
+            | Act::RemoveArticle(_)
+            | Act::Article(_)
+            | Act::SaveSet
+            | Act::RemoveSet(_)
+            | Act::RestoreSet(_) => self.library_action(a, act),
+            Act::ToggleShield
+            | Act::AddRule
+            | Act::RemoveRule(_)
+            | Act::CopyClean
+            | Act::CopyAddress => self.protection(a, act),
+            Act::Split(target) => self.split_pages(a, target),
+            Act::Swap => {
+                if let Some(pair) = &mut a.split {
+                    pair.swap(0, 1);
+                    a.ratio = 100 - a.ratio
+                }
+            }
+            Act::Collapse => {
+                a.rail_collapsed = !a.rail_collapsed;
+                a.rail_anchor = 0
+            }
+            Act::RailScroll(d) => a.rail_start = a.rail_start.saturating_add_signed(d as isize),
+            Act::Divider => (),
+            Act::SwitchEngine => {
+                let k = choose(h, &ENGINES, Some((usize::MAX, a.prefs.v[0])));
+                if k >= 0 {
+                    a.prefs.v[0] = k as usize
+                }
+            }
             Act::Suggest(i) => {
                 let choices = std::mem::take(&mut a.suggestions);
                 if let Some(choice) = choices.list.get(i) {
@@ -1451,6 +1528,9 @@ impl Frame {
                         return false;
                     }
                     let t = a.tabs.remove(i);
+                    if a.split.is_some_and(|pair| pair.contains(&t.id)) {
+                        a.split = None
+                    }
                     self.web.remove(t.id);
                     if web(&t.link.url) {
                         a.closed.push(t.link);
@@ -1581,6 +1661,14 @@ impl Frame {
             let mut focus = false;
             let mut save = false;
             match e {
+                Event::PaneFocus(id) => {
+                    if id == a.tab().id || !a.pair().is_some_and(|pair| pair.contains(&id)) {
+                        continue;
+                    }
+                    if let Some(i) = a.tabs.iter().position(|t| t.id == id) {
+                        a.select(i)
+                    }
+                }
                 Event::Resize => {
                     a.max = IsZoomed(self.h) != 0;
                 }
@@ -1591,6 +1679,11 @@ impl Frame {
                 Event::Note(n) => a.note(n),
                 Event::Crashed(id, all) => {
                     let pages = a.fail_pages(id, all);
+                    if a.split
+                        .is_some_and(|pair| pages.iter().any(|t| pair.contains(t)))
+                    {
+                        a.split = None
+                    }
                     for page in pages {
                         self.web.remove(page)
                     }
@@ -1695,7 +1788,17 @@ impl Frame {
                     }
                     focus = !matches!(
                         act,
-                        Act::Transfer(..) | Act::Scroll(_) | Act::Set(_) | Act::Del(..)
+                        Act::Transfer(..)
+                            | Act::Scroll(_)
+                            | Act::Set(_)
+                            | Act::Del(..)
+                            | Act::Mark(..)
+                            | Act::RemoveArticle(_)
+                            | Act::RemoveSet(_)
+                            | Act::RemoveRule(_)
+                            | Act::RailScroll(_)
+                            | Act::CopyClean
+                            | Act::CopyAddress
                     );
                     save = !matches!(
                         act,
@@ -1708,6 +1811,11 @@ impl Frame {
                     );
                 }
                 Event::Release => {
+                    if self.dividing {
+                        self.dividing = false;
+                        ReleaseCapture();
+                        continue;
+                    }
                     if self.dragging.take().is_some() {
                         ReleaseCapture();
                         a.save()
@@ -1715,6 +1823,13 @@ impl Frame {
                     continue;
                 }
                 Event::Mouse(x, y) => {
+                    if self.dividing {
+                        let mut rect = Rect::default();
+                        GetClientRect(self.h, &mut rect);
+                        a.set_divider(x, dp(rect.r));
+                        self.show(a, false);
+                        continue;
+                    }
                     if let Some(id) = self.dragging {
                         let dest = SCENE.with(|s| {
                             s.borrow().as_ref().and_then(|s| {
@@ -1755,7 +1870,9 @@ impl Frame {
                         let mut rc = Rect::default();
                         GetCursorPos(&mut pt);
                         GetWindowRect(self.h, &mut rc);
-                        if dp(pt.y - rc.t) < 40 {
+                        if dp(pt.x - rc.l) < a.rail(dp(rc.r - rc.l)) && dp(pt.y - rc.t) > a.top() {
+                            signal(Event::Key(Act::RailScroll(d * 2)));
+                        } else if dp(pt.y - rc.t) < 40 {
                             signal(Event::Key(Act::Tab(if d < 0 {
                                 usize::MAX - 1
                             } else {
@@ -1773,8 +1890,17 @@ impl Frame {
                     });
                     if let Some(act) = act {
                         if m == 0x201 {
+                            if act == Act::Divider {
+                                self.dividing = true;
+                                SetCapture(self.h);
+                                continue;
+                            }
                             if let Act::Tab(i) = act {
-                                if a.page == Some(TABS) {
+                                if a.page == Some(TABS)
+                                    || (a.pair().is_some()
+                                        && y >= a.top()
+                                        && y < a.top() + workspace::BAR)
+                                {
                                     signal(Event::Key(act));
                                     continue;
                                 }
@@ -1810,6 +1936,8 @@ impl Frame {
                                         "Переместить вправо",
                                         "Закрыть остальные",
                                         "Закрыть",
+                                        "Открыть рядом с текущей вкладкой",
+                                        "Вертикальные вкладки\tF9",
                                     ],
                                 ) {
                                     0 => {
@@ -1845,16 +1973,21 @@ impl Frame {
                                             for t in a.tabs.drain(..) {
                                                 self.web.remove(t.id)
                                             }
+                                            a.split = None;
                                             a.tabs.push(t);
                                             a.select(0);
                                             self.wake(a)
                                         }
                                     }
                                     6 => signal(Event::Key(Act::Close(i))),
+                                    7 => signal(Event::Key(Act::Split(Some(i)))),
+                                    8 => signal(Event::Key(Act::Set(VERTICAL))),
                                     _ => {}
                                 }
                                 save = true
                             }
+                            Act::Panel(READING) => signal(Event::Key(Act::SaveArticle)),
+                            Act::Do(26) => signal(Event::Key(Act::CopyClean)),
                             Act::Open(p, i) => {
                                 let selection = if m == 0x204 {
                                     if p == ADD {
@@ -1898,7 +2031,9 @@ impl Frame {
                     }
                 }
                 Event::Tick => {
-                    let changed = self.poll(a) | self.poll_transfers(a);
+                    let changed = self.poll(a)
+                        | self.poll_transfers(a)
+                        | (a.tab_blocked != web::blocked(a.tab().id));
                     let prev = a.time.clone();
                     now(a);
                     self.unload(a, false);
@@ -1956,6 +2091,14 @@ impl Frame {
                             continue;
                         }
                     }
+                    if e == self.ed[1] && matches!(a.page, Some(SETS | RULES)) {
+                        signal(Event::Key(if a.page == Some(SETS) {
+                            Act::SaveSet
+                        } else {
+                            Act::AddRule
+                        }));
+                        continue;
+                    }
                     if e == self.ed[1] && a.page == Some(TABS) {
                         if let Some((i, _)) = a.matching_tabs().nth(a.scroll) {
                             signal(Event::Key(Act::Tab(i)))
@@ -1978,7 +2121,7 @@ impl Frame {
                 Event::Change => {
                     if !matches!(
                         a.page,
-                        Some(GENERAL..=ABOUT | BOOK | HIST | TABS | DOWNLOADS)
+                        Some(GENERAL..=ABOUT | BOOK | HIST | TABS | DOWNLOADS | READING)
                     ) {
                         continue;
                     }
@@ -2167,6 +2310,7 @@ pub unsafe fn start() {
     }
     now(&mut a);
     let mut f = Frame {
+        dividing: false,
         h,
         ed,
         web: Engine::new(h),

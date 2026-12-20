@@ -45,8 +45,8 @@ $server = Start-Process python -ArgumentList ('"' + (Resolve-Path ./scripts/slow
 try {
     Start-Sleep -Seconds 2
     if ($server.HasExited) { throw 'Local test server failed' }
-    function Test-Page([string]$expected) {
-        $page = Start-Process $exe -ArgumentList 'http://127.0.0.1:17836/' -PassThru
+    function Test-Page([string]$expected, [string]$url='http://127.0.0.1:17836/') {
+        $page = Start-Process $exe -ArgumentList $url -PassThru
         try {
             for ($i=0; $i -lt 100; $i++) {
                 Start-Sleep -Milliseconds 400
@@ -125,10 +125,29 @@ public class BrowserWindow {
         int side=width<830?184:216;
         int panel=Math.Min(820,width-side-58);
         int right=side+(width-side-panel)/2+panel;
-        int x=button=="list"?width-56:right-(button=="cancel"?25:100);
-        int y=button=="list"?59:231;
+        int height=(int)(r.h/scale);
+        int step=Math.Clamp((height-80-91)/14,21,35);
+        int x,y;
+        switch(button) {
+            case "vertical": x=22; y=18; break;
+            case "split": x=width-189; y=59; break;
+            case "resize": x=width/2; y=213; break;
+            case "swap": x=width*62/100; y=98; break;
+            case "list": x=width-56; y=59; break;
+            case "pause": case "resume": x=right-100; y=231; break;
+            case "cancel": x=right-25; y=231; break;
+            case "shield": x=width-123; y=59; break;
+            case "reading": x=width-156; y=59; break;
+            case "sets": x=80; y=102+49+5*step+step/2; break;
+            case "add-article": case "save-set": x=right-80; y=175; break;
+            default: throw new ArgumentException(button);
+        }
         IntPtr point=(IntPtr)(((int)(y*scale)<<16)|(int)(x*scale));
         PostMessage(h,0x201,(IntPtr)1,point);
+        if(button=="resize"){
+            point=(IntPtr)(((int)(y*scale)<<16)|(int)(width*0.625*scale));
+            PostMessage(h,0x200,(IntPtr)1,point);
+        }
         PostMessage(h,0x202,IntPtr.Zero,point);
     }
 }
@@ -139,12 +158,99 @@ public class BrowserWindow {
             $page.Refresh()
             if ($page.HasExited) {throw 'Browser exited unexpectedly'}
             if ($page.MainWindowTitle -like $pattern) {
-                Write-Host "Download UI $($page.MainWindowTitle)"
+                Write-Host "Window title $($page.MainWindowTitle)"
                 return
             }
         }
         throw "Expected $pattern, got $($page.MainWindowTitle)"
     }
+    # Use two different hosts on one loopback server. Give each request its own
+    # URL so a cached script cannot mask changes to the filter or exceptions.
+    Set-Content "$www/probe.js" -Encoding utf8 -Value 'window.probe = "Allowed";'
+    foreach ($case in 'default','rule','exception') {
+        $html = '<!doctype html><title>Loading</title><script src="http://localhost:17836/probe.js?CASE"></script><script>document.title=window.probe || "Blocked"</script>'
+        Set-Content "$www/$case.html" -Encoding utf8 -Value $html.Replace('CASE',$case)
+    }
+    $baseUrl = 'http://127.0.0.1:17836'
+    Test-Page 'Allowed' "$baseUrl/default.html"
+    $prefs = [IO.File]::ReadAllText($profileFile)
+    $withRule = $prefs + "R`tlocalhost`n"
+    [IO.File]::WriteAllText($profileFile,$withRule)
+    $libraryFile = Join-Path $profileDir 'library.json'
+    function Wait-LibraryEntry([string]$collection) {
+        for ($i=0; $i -lt 50; $i++) {
+            Start-Sleep -Milliseconds 150
+            if (!(Test-Path $libraryFile)) {continue}
+            $library = [IO.File]::ReadAllText($libraryFile) | ConvertFrom-Json
+            if ($library.$collection.Count -eq 1) {return}
+        }
+        throw "Missing saved entry in $collection"
+    }
+    $url = "$baseUrl/rule.html"
+    $page = Start-Process $exe -ArgumentList $url -PassThru
+    try {
+        Wait-Title $page 'Blocked — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'shield')
+        Wait-Title $page 'Защита сайта — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'reading')
+        Wait-Title $page 'Список чтения — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'add-article')
+        Wait-LibraryEntry 'reading'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'sets')
+        Wait-Title $page 'Наборы вкладок — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'save-set')
+        Wait-LibraryEntry 'sets'
+        if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close after saving tabs failed'}
+    } finally {
+        if (!$page.HasExited) { $page.Kill() }
+    }
+    [IO.File]::WriteAllText($profileFile,$withRule + "X`t127.0.0.1`n")
+    Test-Page 'Allowed' "$baseUrl/exception.html"
+    [IO.File]::WriteAllText($profileFile,$prefs)
+    $library = [IO.File]::ReadAllText($libraryFile) | ConvertFrom-Json
+    $article = $library.reading[0]
+    $saved = $library.sets[0]
+    if ($article.url -ne $url -or $article.read -ne $false -or $article.label -ne 'Blocked') {throw 'Invalid saved article'}
+    if ($saved.name -ne 'Blocked' -or $saved.selected -ne 0 -or $saved.tabs.Count -ne 1 -or $saved.tabs[0].url -ne $url) {throw 'Invalid saved tab set'}
+    Write-Host 'Custom filter, per-site exception, reading list and tab set persistence passed'
+    # A local page reports its actual CSS viewport size through the window title.
+    Set-Content "$www/width.html" -Encoding utf8 -Value '<!doctype html><script>window.onresize = () => document.title = "Width-" + innerWidth; window.onresize()</script>'
+    [IO.File]::WriteAllText($profileFile,$prefs.Replace("O`t27`t1`n","O`t27`t0`n"))
+    function Wait-Width($page, $low, $high, [bool]$dual) {
+        for ($i=0; $i -lt 65; $i++) {
+            Start-Sleep -Milliseconds 200
+            $page.Refresh()
+            if ($page.HasExited) {throw 'Window closed during layout test'}
+            if ($page.MainWindowTitle -match '^Width-([0-9]+)' -and ($page.MainWindowTitle.Contains('Две страницы') -eq $dual)) {
+                $width = [int]$Matches[1]
+                if ($width -ge $low -and $width -le $high) {
+                    Write-Host "Viewport verified $($page.MainWindowTitle)"
+                    return $width
+                }
+            }
+        }
+        throw "Layout failed, expected $low to $high, got $($page.MainWindowTitle)"
+    }
+    $page = Start-Process $exe -ArgumentList "$baseUrl/width.html" -PassThru
+    try {
+        $windowWidth = Wait-Width $page 600 2400 $false
+        [BrowserWindow]::Click($page.MainWindowHandle, 'vertical')
+        Wait-Width $page 400 ($windowWidth-40) $false | Out-Null
+        [BrowserWindow]::Click($page.MainWindowHandle, 'vertical')
+        Wait-Width $page ($windowWidth-4) ($windowWidth+4) $false | Out-Null
+        [BrowserWindow]::Click($page.MainWindowHandle, 'split')
+        $half = Wait-Width $page ($windowWidth*0.46) ($windowWidth*0.54) $true
+        [BrowserWindow]::Click($page.MainWindowHandle, 'resize')
+        Wait-Width $page 205 ($half-25) $true | Out-Null
+        [BrowserWindow]::Click($page.MainWindowHandle, 'swap')
+        Wait-Width $page ($half+25) $windowWidth $true | Out-Null
+        [BrowserWindow]::Click($page.MainWindowHandle, 'split')
+        Wait-Width $page ($windowWidth-4) ($windowWidth+4) $false | Out-Null
+        if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close after split failed'}
+    } finally {
+        if (!$page.HasExited) { $page.Kill() }
+    }
+    [IO.File]::WriteAllText($profileFile,$prefs)
     foreach ($name in 'slow','cancel') {
         $html = '<title>Transfer</title><a id="save" href="NAME.txt" download>test</a><script>document.getElementById("save").click()</script>'
         Set-Content "$www/$name.html" -Value $html.Replace('NAME',$name)
