@@ -30,7 +30,10 @@ function Wait-Popup {
   if($h -ne [IntPtr]::Zero){Start-Sleep -Milliseconds 200;return $h}
   Start-Sleep -Milliseconds 100
  }
- throw 'Custom menu did not open'
+ $p.Refresh()
+ if (!$p.HasExited) { Save-Chrome $p.MainWindowHandle '10-menu-failure' }
+ Write-Host "Browser exited $($p.HasExited), title $($p.MainWindowTitle)"
+ throw 'Custom menu did not open' 
 }
 function Save-Chrome($window,$name) {
  [ChromeWindow+Rect]$r=New-Object ChromeWindow+Rect
@@ -55,7 +58,9 @@ function Open-Browser {
 }
 $p=Open-Browser
 try {
+ Start-Sleep -Milliseconds 800
  $window=$p.MainWindowHandle
+ Save-Chrome $window '10-before-menu' 
  [ChromeWindow+Rect]$r=New-Object ChromeWindow+Rect
  [void][ChromeWindow]::GetClientRect($window,[ref]$r)
  $width=[int]($r.w*96/[ChromeWindow]::GetDpiForWindow($window))
