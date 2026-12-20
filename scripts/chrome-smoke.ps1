@@ -1,0 +1,97 @@
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Requires disposable Windows CI user' }
+$dir = Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser'
+$profileDir = Join-Path $env:LOCALAPPDATA 'NOIVARD Studio/Browser'
+if ((Test-Path $dir) -or (Test-Path $profileDir)) { throw 'Requires clean installation' }
+$task=Start-Process (Resolve-Path dist/NOIVARD-Setup.exe) -ArgumentList '/S' -Wait -PassThru
+if ($task.ExitCode -ne 0) { throw 'Setup failed' }
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class ChromeWindow {
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
+ [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
+ [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+ [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h,out Rect r);
+ [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+ [StructLayout(LayoutKind.Sequential)] public struct Rect {public int x,y,w,h;}
+ public static void Click(IntPtr h,int x,int y) {
+  double s=GetDpiForWindow(h)/96.0;
+  IntPtr p=(IntPtr)(((int)(y*s)<<16)|(int)(x*s));
+  PostMessage(h,0x201,(IntPtr)1,p);PostMessage(h,0x202,IntPtr.Zero,p);
+ }
+ public static void Key(IntPtr h,int key){PostMessage(h,0x100,(IntPtr)key,IntPtr.Zero);}
+}
+'@
+function Wait-Popup {
+ for($i=0;$i -lt 60;$i++){
+  $h=[ChromeWindow]::FindWindow('NOIVARDPopup',$null)
+  if($h -ne [IntPtr]::Zero){Start-Sleep -Milliseconds 200;return $h}
+  Start-Sleep -Milliseconds 100
+ }
+ throw 'Custom menu did not open'
+}
+function Save-Chrome($window,$name) {
+ [ChromeWindow+Rect]$r=New-Object ChromeWindow+Rect
+ if(![ChromeWindow]::GetClientRect($window,[ref]$r)){throw 'No rectangle'}
+ $image=[Drawing.Bitmap]::new($r.w,$r.h,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
+ $g=[Drawing.Graphics]::FromImage($image)
+ try {
+  $dc=$g.GetHdc()
+  try {if(![ChromeWindow]::PrintWindow($window,$dc,3)){throw 'Capture failed'}}
+  finally {$g.ReleaseHdc($dc)}
+  $image.Save((Join-Path (Resolve-Path dist/setup-screenshots) "$name.png"))
+ } finally {$g.Dispose();$image.Dispose()}
+}
+function Open-Browser {
+ $p=Start-Process "$dir/NOIVARD.exe" -PassThru
+ for($i=0;$i -lt 80;$i++){
+  $p.Refresh()
+  if($p.MainWindowTitle -like '* — NOIVARD'){return $p}
+  Start-Sleep -Milliseconds 150
+ }
+ throw 'Browser window not found'
+}
+$p=Open-Browser
+try {
+ $window=$p.MainWindowHandle
+ [ChromeWindow+Rect]$r=New-Object ChromeWindow+Rect
+ [void][ChromeWindow]::GetClientRect($window,[ref]$r)
+ $width=[int]($r.w*96/[ChromeWindow]::GetDpiForWindow($window))
+ [ChromeWindow]::Click($window,($width-22),59)
+ $popup=Wait-Popup
+ Save-Chrome $popup '10-browser-menu'
+ # End reaches Exit even on short screens, then three up goes to Settings.
+ [ChromeWindow]::Key($popup,35)
+ 1..3 | ForEach-Object {[ChromeWindow]::Key($popup,38)}
+ [ChromeWindow]::Key($popup,13)
+ Start-Sleep -Milliseconds 500
+ $p.Refresh()
+ if($p.MainWindowTitle -notlike 'Основные*'){throw "Menu navigation failed $($p.MainWindowTitle)"}
+ Save-Chrome $window '11-settings'
+ $side=if($width -lt 830){184}else{216}
+ $bw=[Math]::Min(820,$width-$side-58)
+ $bx=$side+[int](($width-$side-$bw)/2)
+ # First settings selector, after heading, description and search.
+ [ChromeWindow]::Click($window,($bx+$bw-80),261)
+ $popup=Wait-Popup
+ Save-Chrome $popup '12-selector'
+ [ChromeWindow]::Key($popup,40)
+ [ChromeWindow]::Key($popup,13)
+ Start-Sleep -Milliseconds 250
+ if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close failed'}
+ $prefs=Join-Path $profileDir profile.txt
+ if(![IO.File]::ReadAllText($prefs).Contains("O`t0`t1`n")){throw 'Selector did not apply search engine'}
+ $text=[IO.File]::ReadAllText($prefs)
+ foreach($i in 32..38){$text=$text.Replace("O`t$i`t1`n","O`t$i`t0`n")}
+ [IO.File]::WriteAllText($prefs,$text)
+ $p=Open-Browser
+ Start-Sleep -Milliseconds 400
+ Save-Chrome $p.MainWindowHandle '13-hidden-buttons'
+ if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close after visibility check failed'}
+} finally {if(!$p.HasExited){$p.Kill()}}
+$task=Start-Process "$dir/Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+if($task.ExitCode -ne 0){throw 'Uninstall failed'}
+Rename-Item $profileDir ('chrome-smoke-'+[guid]::NewGuid())
+Write-Host 'Custom menu keyboard navigation, settings selector and hidden toolbar persistence passed'

@@ -56,6 +56,8 @@ jobs:
         env:
           EXPECTED_VERSION: ${{ needs.build.outputs.version }}
         run: ./scripts/setup-smoke.ps1
+      - name: Check browser menus and toolbar preferences
+        run: ./scripts/chrome-smoke.ps1
       - name: Save installer screens for visual review
         if: always()
         uses: actions/upload-artifact@v4

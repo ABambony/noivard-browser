@@ -5,6 +5,8 @@ use super::*;
 mod commands;
 #[path = "graphics.rs"]
 pub(super) mod graphics;
+#[path = "popup.rs"]
+mod popup;
 #[path = "tips.rs"]
 mod tips;
 use crate::web::Engine;
@@ -158,10 +160,6 @@ extern "system" {
     fn InvalidateRect(h: H, r: *const Rect, erase: i32) -> i32;
     fn UpdateWindow(h: H) -> i32;
     fn DrawTextW(dc: H, s: W, len: i32, r: *mut Rect, fmt: u32) -> i32;
-    fn CreatePopupMenu() -> H;
-    fn AppendMenuW(m: H, f: u32, id: usize, t: W) -> i32;
-    fn TrackPopupMenu(m: H, f: u32, x: i32, y: i32, n: i32, h: H, r: H) -> i32;
-    fn DestroyMenu(m: H) -> i32;
     fn ClientToScreen(h: H, p: *mut Point) -> i32;
     fn GetCursorPos(p: *mut Point) -> i32;
 }
@@ -282,6 +280,44 @@ unsafe fn font(size: i32, weight: i32) -> H {
         })
     })
 }
+unsafe fn draw_items(d: H, items: &[Item]) {
+    SelectObject(d, GetStockObject(8));
+    SelectObject(d, GetStockObject(18));
+    SetBkMode(d, 1);
+    for item in items {
+        match item {
+            Item::Glyph(r, path, col) => graphics::glyph(d, r.map(px), path, *col),
+            Item::Favicon(r, pic) => pic.draw(d, r.map(px)),
+            Item::Image(r, name) => graphics::draw(d, name, r.map(px)),
+            Item::Box([x, y, w, b], rad, col) => {
+                SetDCBrushColor(d, rgb(*col));
+                let rr = px(*rad * 2);
+                if rr == 0 {
+                    Rectangle(d, px(*x), px(*y), px(x + w) + 1, px(y + b) + 1);
+                } else {
+                    RoundRect(d, px(*x), px(*y), px(x + w), px(y + b), rr, rr);
+                }
+            }
+            Item::Text([x, y, w, b], v, z, wt, col, center) => {
+                SelectObject(d, font(*z, *wt));
+                SetTextColor(d, rgb(*col));
+                let mut area = Rect {
+                    l: px(*x),
+                    t: px(*y),
+                    r: px(x + w),
+                    b: px(y + b),
+                };
+                DrawTextW(
+                    d,
+                    wide(v).as_ptr(),
+                    -1,
+                    &mut area,
+                    0x8824 | u32::from(*center),
+                );
+            }
+        }
+    }
+}
 unsafe fn paint(h: H) {
     let mut ps: Paint = std::mem::zeroed();
     let screen = BeginPaint(h, &mut ps);
@@ -299,42 +335,7 @@ unsafe fn paint(h: H) {
         let d = CreateCompatibleDC(screen);
         let bitmap = CreateCompatibleBitmap(screen, r.r, r.b);
         let old = SelectObject(d, bitmap);
-        SelectObject(d, GetStockObject(8));
-        SelectObject(d, GetStockObject(18));
-        SetBkMode(d, 1);
-        for item in &s.list {
-            match item {
-                Item::Glyph(r, path, col) => graphics::glyph(d, r.map(px), path, *col),
-                Item::Favicon(r, pic) => pic.draw(d, r.map(px)),
-                Item::Image(r, name) => graphics::draw(d, name, r.map(px)),
-                Item::Box([x, y, w, b], rad, col) => {
-                    SetDCBrushColor(d, rgb(*col));
-                    let rr = px(*rad * 2);
-                    if rr == 0 {
-                        Rectangle(d, px(*x), px(*y), px(x + w) + 1, px(y + b) + 1);
-                    } else {
-                        RoundRect(d, px(*x), px(*y), px(x + w), px(y + b), rr, rr);
-                    }
-                }
-                Item::Text([x, y, w, b], v, z, wt, col, center) => {
-                    SelectObject(d, font(*z, *wt));
-                    SetTextColor(d, rgb(*col));
-                    let mut area = Rect {
-                        l: px(*x),
-                        t: px(*y),
-                        r: px(x + w),
-                        b: px(y + b),
-                    };
-                    DrawTextW(
-                        d,
-                        wide(v).as_ptr(),
-                        -1,
-                        &mut area,
-                        0x8824 | u32::from(*center),
-                    );
-                }
-            }
-        }
+        draw_items(d, &s.list);
         BitBlt(screen, 0, 0, r.r, r.b, d, 0, 0, 0xcc0020);
         SelectObject(d, old);
         DeleteObject(bitmap);
@@ -430,6 +431,14 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
                 }
                 GetStockObject(0)
             });
+        }
+        0x317 | 0x318 => {
+            SCENE.with(|s| {
+                if let Some(s) = s.borrow().as_ref() {
+                    draw_items(w, &s.list);
+                }
+            });
+            return 0;
         }
         0x111 if (w >> 16) == 0x300 && !IGNORE.with(Cell::get) && ED.with(Cell::get)[0] == l => {
             signal(Event::Address)
@@ -625,21 +634,6 @@ unsafe fn menu(h: H, items: &[&str]) -> i32 {
     choose(h, items, None)
 }
 unsafe fn choose(h: H, items: &[&str], selection: Option<(usize, usize)>) -> i32 {
-    let m = CreatePopupMenu();
-    for (i, n) in items.iter().enumerate() {
-        AppendMenuW(
-            m,
-            if n.is_empty() {
-                0x800
-            } else if selection.is_some_and(|(_, v)| v == i) {
-                8
-            } else {
-                0
-            },
-            i + 1,
-            wide(n).as_ptr(),
-        );
-    }
     let mut p = Point::default();
     GetCursorPos(&mut p);
     if let Some((index, _)) = selection {
@@ -659,9 +653,7 @@ unsafe fn choose(h: H, items: &[&str], selection: Option<(usize, usize)>) -> i32
             ClientToScreen(h, &mut p);
         }
     }
-    let i = TrackPopupMenu(m, 0x102, p.x, p.y, 0, h, 0);
-    DestroyMenu(m);
-    i - 1
+    popup::show(h, items, selection.map(|v| v.1), p)
 }
 fn now(a: &mut App) {
     let mut t = [0; 8];
@@ -1031,6 +1023,7 @@ impl Frame {
         false
     }
     unsafe fn browser_menu(&mut self, a: &mut App) {
+        popup::LIGHT.with(|v| v.set(a.prefs.v[5] != 0));
         let zoom = format!("Масштаб  {}%\tCtrl+0", a.tab().zoom);
         let opts = [
             ("Новая вкладка\tCtrl+T", Act::New),
@@ -1604,6 +1597,7 @@ impl Frame {
             }
             Act::Scroll(v) => a.scroll = a.scroll.saturating_add_signed(v as isize),
             Act::Set(i) => {
+                popup::LIGHT.with(|v| v.set(a.prefs.v[5] != 0));
                 let opts = OPTS[i].2;
                 let v = if opts.is_empty() {
                     1 - a.prefs.v[i]

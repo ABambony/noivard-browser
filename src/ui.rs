@@ -492,6 +492,9 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         .into_iter()
         .enumerate()
     {
+        if i == 3 && a.prefs.v[38] == 0 {
+            continue;
+        }
         s.icon(
             [8 + 33 * i as i32, nav - 15, 31, 30],
             act,
@@ -499,38 +502,66 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             if a.home() && i < 3 { dim } else { ink },
         )
     }
-    let len = w - 360;
-    s.icon(
-        [w - 204, nav - 15, 31, 30],
-        Act::Split(None),
-        a,
-        if a.pair().is_some() { accent } else { ink },
-    );
-    s.icon([w - 171, nav - 15, 31, 30], Act::Panel(READING), a, ink);
+    let controls = [
+        (32, Act::Split(None)),
+        (33, Act::Panel(READING)),
+        (34, Act::Do(26)),
+        (35, Act::Panel(BOOK)),
+        (36, Act::Do(6)),
+    ];
+    let shown: Vec<_> = controls
+        .into_iter()
+        .filter(|(i, _)| a.prefs.v[*i] != 0)
+        .collect();
+    let right = w - 39 - 33 * shown.len() as i32;
+    let len = right - 148 - 8;
+    let mut shield_x = None;
+    let mut download_x = None;
+    for (j, (_, act)) in shown.into_iter().enumerate() {
+        let x = right + j as i32 * 33;
+        if act == Act::Do(26) {
+            shield_x = Some(x);
+        }
+        if act == Act::Do(6) {
+            download_x = Some(x);
+        }
+        s.icon(
+            [x, nav - 15, 31, 30],
+            act,
+            a,
+            if act == Act::Split(None) && a.pair().is_some() {
+                accent
+            } else {
+                ink
+            },
+        );
+    }
+    s.icon([w - 39, nav - 15, 31, 30], Act::Do(21), a, ink);
     let bh = if compact { 25 } else { 33 };
     s.rect([148, nav - bh / 2, len, bh], 10, field);
     s.glyph(167, nav, 18, icons::SEARCH, dim);
-    s.input = Some(([184, nav - 8, len - 74, 18], field, ink));
-    s.icon([148 + len - 34, nav - 14, 29, 28], Act::Star, a, ink);
+    s.input = Some((
+        [
+            184,
+            nav - 8,
+            len - if a.prefs.v[37] > 0 { 74 } else { 42 },
+            18,
+        ],
+        field,
+        ink,
+    ));
+    if a.prefs.v[37] > 0 {
+        s.icon([148 + len - 34, nav - 14, 29, 28], Act::Star, a, ink);
+    }
     let shield_on = a.prefs.v[15] != 0
         && !privacy::site(&a.tab().link.url).is_some_and(|name| a.prefs.exceptions.contains(&name));
-    s.icon(
-        [w - 138, nav - 15, 31, 30],
-        Act::Do(26),
-        a,
-        if shield_on { accent } else { dim },
-    );
-    if shield_on {
-        s.glyph(w - 123, nav, 20, icons::CHECK, accent)
+    if let Some(x) = shield_x {
+        if shield_on {
+            s.glyph(x + 15, nav, 20, icons::CHECK, accent);
+        }
     }
-    for (i, act) in [Act::Panel(BOOK), Act::Do(6), Act::Do(21)]
-        .into_iter()
-        .enumerate()
-    {
-        s.icon([w - 105 + 33 * i as i32, nav - 15, 31, 30], act, a, ink)
-    }
-    if a.tab_blocked > 0 && shield_on {
-        let b = [w - 124, nav - 15, 18, 14];
+    if a.tab_blocked > 0 && shield_on && shield_x.is_some() {
+        let b = [shield_x.unwrap() + 14, nav - 15, 18, 14];
         s.rect(b, 7, if light { 0x176a54 } else { 0x9ce4c6 });
         s.text(
             b,
@@ -546,8 +577,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         );
     }
     let count = a.downloads.iter().filter(|e| e.active()).count();
-    if count > 0 {
-        let r = [w - 56, nav - 15, 17, 15];
+    if count > 0 && download_x.is_some() {
+        let r = [download_x.unwrap() + 16, nav - 15, 17, 15];
         s.rect(r, 7, if light { 0x205dd0 } else { 0x86d5ff });
         s.text(
             r,
@@ -743,10 +774,35 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             }
             let mut y = sy + 54;
             if page <= ABOUT {
+                let hint = [
+                    "Поиск, запуск и поведение браузера",
+                    "Тема, новая вкладка и кнопки панели",
+                    "Работа фоновых вкладок и звук",
+                    "История, фильтрация и личные данные",
+                    "Разрешения и отображение сайтов",
+                    "Сохранение файлов и перенос закладок",
+                    "Версия браузера и обновления",
+                ][page];
+                s.text([bx, sy + 42, bw, 23], hint, 13, 400, dim, false);
+                y += 26;
+            }
+            if page <= ABOUT {
                 s.rect([bx, y, bw, 39], 10, if light { 0xd2d8e1 } else { 0x35353c });
                 s.rect([bx + 1, y + 1, bw - 2, 37], 9, field);
                 s.glyph(bx + 21, y + 19, 18, icons::SEARCH, dim);
                 s.field = Some(([bx + 40, y + 9, bw - 56, 22], field, ink));
+                s.text(
+                    [bx + 40, y + 9, bw - 56, 22],
+                    if a.filter.is_empty() {
+                        "Найти настройку…"
+                    } else {
+                        ""
+                    },
+                    13,
+                    400,
+                    dim,
+                    false,
+                );
                 y += 54
             }
             let mut push = |label: &str, value: &str, op: usize| {
@@ -926,7 +982,9 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 }
                 _ => {}
             }
-            let rh = if w < 850 || matches!(page, HIST | BOOK | TABS) {
+            let rh = if page <= ABOUT {
+                64
+            } else if w < 850 || matches!(page, HIST | BOOK | TABS) {
                 54
             } else {
                 50
@@ -951,7 +1009,15 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             }
             for (label, value, act) in rows.iter().skip(a.scroll.min(s.maxscroll)).take(cap) {
                 let b = [bx, y, bw, rh - 1];
-                s.rect(b, 8, base);
+                s.rect(
+                    b,
+                    10,
+                    if page <= ABOUT && s.hits.len() as i32 == a.hover {
+                        active
+                    } else {
+                        base
+                    },
+                );
                 if *act != Act::Do(99) {
                     s.hitbox(b, *act, a)
                 }
@@ -964,7 +1030,48 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     };
                     let x = bx + bw - width - 14;
                     let cy = y + rh / 2;
-                    s.text([bx + 15, y, x - bx - 23, rh], label, 13, 400, ink, false);
+                    s.text(
+                        [bx + 15, y + 5, x - bx - 23, 27],
+                        label,
+                        14,
+                        500,
+                        ink,
+                        false,
+                    );
+                    let hint = match i {
+                        0 => "Для поиска из адресной строки",
+                        1 => "Что открыть после запуска",
+                        5 => "Применяется ко всему интерфейсу",
+                        6 => "Фирменные волны на стартовой странице",
+                        7 => "Высота вкладок и адресной строки",
+                        8 => "На стартовой странице",
+                        9 => "Ярлыки сайтов на новой вкладке",
+                        10 => "Под адресной строкой",
+                        11 => "Освобождает память неактивных страниц",
+                        14 => "Сохранять посещённые страницы локально",
+                        15 => "Блокировать запросы по спискам доменов",
+                        26 => "Выбирать папку перед каждой загрузкой",
+                        29 => "Проверять новые версии на GitHub",
+                        31 => "Размещать список вкладок сбоку",
+                        32 => "Открыть или закрыть пару страниц · F8",
+                        33 => "Сохранённые материалы · Ctrl+Shift+L",
+                        34 => "Отчёт блокировщика для текущего сайта",
+                        35 => "Библиотека закладок · Ctrl+B",
+                        36 => "Список и ход загрузок · Ctrl+J",
+                        37 => "Сохранить страницу в закладки · Ctrl+D",
+                        38 => "Перейти на стартовую страницу",
+                        _ => "Применяется к обычным вкладкам",
+                    };
+                    if w >= 850 {
+                        s.text(
+                            [bx + 15, y + 32, x - bx - 23, 22],
+                            hint,
+                            12,
+                            400,
+                            dim,
+                            false,
+                        );
+                    }
                     if toggle {
                         let on = a.prefs.v[i] > 0;
                         s.rect(
@@ -1044,7 +1151,15 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             if s.maxscroll > 0 {
                 for (j, d) in [-1, 1].iter().enumerate() {
                     let b = [bx + bw - 92 + j as i32 * 47, h - 42, 44, 29];
-                    s.rect(b, 8, base);
+                    s.rect(
+                        b,
+                        10,
+                        if page <= ABOUT && s.hits.len() as i32 == a.hover {
+                            active
+                        } else {
+                            base
+                        },
+                    );
                     s.hitbox(b, Act::Scroll(*d), a);
                     s.text(b, if j == 0 { "↑" } else { "↓" }, 18, 400, ink, true)
                 }

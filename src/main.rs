@@ -74,7 +74,7 @@ const PAGES: [&str; 17] = [
 const ENGINES: [&str; 5] = ["Google", "DuckDuckGo", "Bing", "Яндекс", "Brave Search"];
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
 const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
-const OPTS: [(&str, usize, &[&str], usize); 32] = [
+const OPTS: [(&str, usize, &[&str], usize); 39] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
         "При запуске",
@@ -144,6 +144,13 @@ const OPTS: [(&str, usize, &[&str], usize); 32] = [
         2,
     ),
     ("Вертикальные вкладки", LOOK, &[], 0),
+    ("Кнопка двух страниц рядом", LOOK, &[], 1),
+    ("Кнопка списка чтения", LOOK, &[], 1),
+    ("Кнопка защиты сайта", LOOK, &[], 1),
+    ("Кнопка закладок", LOOK, &[], 1),
+    ("Кнопка загрузок", LOOK, &[], 1),
+    ("Звезда в адресной строке", LOOK, &[], 1),
+    ("Кнопка домашней страницы", LOOK, &[], 1),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {

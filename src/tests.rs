@@ -630,3 +630,34 @@ fn setup_only_supplies_the_first_background() {
     assert_eq!(load("ice"), 3);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn hidden_toolbar_buttons_expand_address_and_keep_shortcut_access() {
+    let mut a = new();
+    let normal = render(&a, 1024, 740).input.unwrap().0[2];
+    for i in 32..=38 {
+        a.prefs.v[i] = 0;
+    }
+    let scene = render(&a, 1024, 740);
+    for act in [
+        Act::Split(None),
+        Act::Panel(READING),
+        Act::Do(26),
+        Act::Panel(BOOK),
+        Act::Do(6),
+        Act::Star,
+        Act::Home,
+    ] {
+        assert!(
+            !scene.hits.iter().any(|(r, v)| r[1] < a.top() && *v == act),
+            "{act:?}"
+        );
+    }
+    assert!(scene.hits.iter().any(|(_, v)| *v == Act::Do(21)));
+    assert!(scene.input.unwrap().0[2] > normal + 150);
+    let p = Prefs::decode(&a.prefs.encode());
+    assert!(p.v[32..=38].iter().all(|&v| v == 0));
+    assert!(Prefs::decode("NOIVARD4\n").v[32..=38]
+        .iter()
+        .all(|&v| v == 1));
+}
