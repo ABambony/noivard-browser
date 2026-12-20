@@ -501,3 +501,112 @@ fn favicon_scope_and_dimensions() {
     assert!(!valid_icon(&png));
     assert!(!valid_icon(&png[..10]));
 }
+
+#[test]
+fn pane_identity_survives_reorder_and_leaving_the_pair() {
+    let mut a = new();
+    a.add(Link::new("Docs", "https://docs.example/"), true);
+    a.add(Link::new("Source", "https://code.example/"), true);
+    a.tabs[1].live = true;
+    a.tabs[2].live = true;
+    let ids = [a.tabs[1].id, a.tabs[2].id];
+    a.split = Some(ids);
+    a.move_tab(1, 0);
+    assert_eq!(a.pane(ids[0]), Some(0));
+    assert_eq!(a.pane(ids[1]), Some(1));
+    a.select(1);
+    assert!(a.pair().is_none());
+    a.select(0);
+    assert_eq!(a.pair(), Some(ids));
+    a.full = true;
+    assert!(a.pair().is_none());
+    a.full = false;
+    a.open_panel(SETS);
+    assert!(a.pair().is_none());
+    a.page = None;
+    a.fail_pages(ids[1], false);
+    assert!(a.pair().is_none());
+}
+
+#[test]
+fn vertical_layout_and_split_controls_fit_small_windows() {
+    let mut a = new();
+    a.prefs.v[VERTICAL] = 1;
+    for i in 0..23 {
+        a.add(Link::new("Test", &format!("https://example.org/{i}")), true);
+        a.tabs[a.at].live = true;
+    }
+    let ids = [a.tabs[a.at - 1].id, a.tab().id];
+    for (w, h) in [(660, 510), (900, 512), (1060, 730), (1440, 900)] {
+        for compact in 0..=1 {
+            a.prefs.v[7] = compact;
+            a.prefs.v[10] = 1;
+            a.split = Some(ids);
+            assert!(a.rail_offset(w, h) + a.capacity(w, h) > a.at);
+            for x in [-1, w / 2, w + 50] {
+                a.set_divider(x, w);
+                assert!(a.divider(w) - a.rail(w) >= 236);
+                assert!(w - a.divider(w) >= 236);
+                let scene = render(&a, w, h);
+                assert_eq!(scene.paint_height, h);
+                for (r, act) in &scene.hits {
+                    assert!(
+                        r[0] >= 0 && r[0] + r[2] <= w && r[1] >= 0 && r[1] + r[3] <= h,
+                        "{act:?} {r:?}"
+                    );
+                    if matches!(
+                        act,
+                        Act::Divider | Act::Swap | Act::Collapse | Act::New | Act::Panel(SETS)
+                    ) {
+                        let i = scene.hit(r[0] + r[2] / 2, r[1] + r[3] / 2);
+                        assert_eq!(scene.hits[i as usize].1, *act)
+                    }
+                }
+            }
+            a.split = None;
+            assert_eq!(render(&a, w, h).paint_height, h);
+            a.select(0);
+            let scene = render(&a, w, h);
+            let (r, _, _) = scene.field.unwrap();
+            assert!(r[0] > a.rail(w) && r[0] + r[2] < w);
+            a.select(a.tabs.len() - 1)
+        }
+    }
+}
+
+#[test]
+fn custom_rules_survive_other_window_edits_and_validate_on_load() {
+    let dir = test_dir("rules");
+    let mut a = App::new(Prefs::default(), false, dir.clone());
+    let mut b = App::new(Prefs::default(), false, dir.clone());
+    a.prefs.blocked_domains.insert("metrics.example".into());
+    a.persist().unwrap();
+    b.prefs.blocked_domains.insert("other.example".into());
+    b.persist().unwrap();
+    a.prefs.blocked_domains.clear();
+    a.persist().unwrap();
+    let p = Prefs::load(&dir).unwrap();
+    assert_eq!(
+        p.blocked_domains.into_iter().collect::<Vec<_>>(),
+        ["other.example"]
+    );
+    let p = Prefs::decode("NOIVARD4\nR\t../\nR\t#bad\nR\tExaMple.Net\n");
+    assert_eq!(
+        p.blocked_domains.into_iter().collect::<Vec<_>>(),
+        ["example.net"]
+    );
+    fs::remove_dir_all(dir).unwrap()
+}
+
+#[test]
+fn brave_search_preserves_existing_provider_indices() {
+    assert_eq!(ENGINES[3], "Яндекс");
+    assert_eq!(
+        dest("rust windows", 4).as_deref(),
+        Some("https://search.brave.com/search?q=rust%20windows")
+    );
+    assert_eq!(
+        dest("noivard.example", 4).as_deref(),
+        Some("https://noivard.example")
+    );
+}

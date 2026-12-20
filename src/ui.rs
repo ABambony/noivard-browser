@@ -65,7 +65,7 @@ pub struct Scene {
     pub field: Option<(R, C, C)>,
     pub pin_name: Option<(R, C, C)>,
     pub drag: R,
-    pub visible: usize,
+    pub paint_height: i32,
     pub maxscroll: usize,
 }
 pub fn inside([x, y, w, h]: R, a: i32, b: i32) -> bool {
@@ -342,7 +342,16 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         field: None,
         pin_name: None,
         drag: [0; 4],
-        visible: 0,
+        paint_height: if a.rail(w) == 0
+            && a.pair().is_none()
+            && a.page.is_none()
+            && !a.home()
+            && !a.tab().crashed
+        {
+            (a.top() + a.suggestions.height()).min(h)
+        } else {
+            h
+        },
         maxscroll: 0,
     };
     let t = a.top();
@@ -381,7 +390,6 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
     let capacity = a.capacity(w, h);
     if rail == 0 {
         let visible = capacity.min(a.tabs.len());
-        s.visible = capacity;
         let start = a.first.min(a.tabs.len() - visible);
         let tw = ((w - if a.private { 344 } else { 265 }) / visible as i32).min(218);
         let mut x = 44;

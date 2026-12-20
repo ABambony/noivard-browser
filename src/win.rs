@@ -293,20 +293,9 @@ unsafe fn paint(h: H) {
         }
         let mut r = Rect::default();
         GetClientRect(h, &mut r);
-        if !s.hits.iter().any(|(_, a)| *a == Act::Do(29))
-            && s.field.is_none()
-            && !s
-                .hits
-                .iter()
-                .any(|(_, a)| matches!(a, Act::Divider | Act::Collapse))
-            && !s.hits.iter().any(|(_, a)| matches!(a, Act::Suggest(_)))
-            && s.list.len() < 100
-            && s.hits.iter().all(|(_, a)| !matches!(a, Act::Dismiss))
-        {
-            if let Some((input, _, _)) = s.input {
-                r.b = r.b.min(px(input[1] + 80));
-            }
-        }
+        // A collapsed rail and the split divider extend to the bottom even
+        // when the toolbar is the only other area painted by the host.
+        r.b = r.b.min(px(s.paint_height) + 2);
         let d = CreateCompatibleDC(screen);
         let bitmap = CreateCompatibleBitmap(screen, r.r, r.b);
         let old = SelectObject(d, bitmap);
@@ -1674,6 +1663,7 @@ impl Frame {
                 }
                 Event::Resize => {
                     a.max = IsZoomed(self.h) != 0;
+                    a.rail_anchor = 0;
                 }
                 Event::Move => {
                     self.web.move_window();
@@ -1806,7 +1796,11 @@ impl Frame {
                     save = !matches!(
                         act,
                         Act::Transfer(..)
-                            | Act::Do(6)
+                            | Act::RailScroll(_)
+                            | Act::CopyClean
+                            | Act::CopyAddress
+                            | Act::Collapse
+                            | Act::Do(6 | 26)
                             | Act::Scroll(_)
                             | Act::Min
                             | Act::Max
@@ -1990,7 +1984,21 @@ impl Frame {
                                 save = true
                             }
                             Act::Panel(READING) => signal(Event::Key(Act::SaveArticle)),
-                            Act::Do(26) => signal(Event::Key(Act::CopyClean)),
+                            Act::Do(26) => {
+                                match menu(
+                                    self.h,
+                                    &[
+                                        "Копировать ссылку без меток",
+                                        "Копировать исходную ссылку",
+                                        "Свой фильтр",
+                                    ],
+                                ) {
+                                    0 => signal(Event::Key(Act::CopyClean)),
+                                    1 => signal(Event::Key(Act::CopyAddress)),
+                                    2 => signal(Event::Key(Act::Panel(RULES))),
+                                    _ => {}
+                                }
+                            }
                             Act::Open(p, i) => {
                                 let selection = if m == 0x204 {
                                     if p == ADD {
