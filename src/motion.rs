@@ -19,6 +19,10 @@ fn lerp(a: R, b: R, k: f32) -> R {
 }
 #[derive(Default)]
 pub struct Motion {
+    home: Option<(usize, bool, usize)>,
+    start_at: f32,
+    reordered: Option<(i32, i32, f32, bool)>,
+    search: (f32, bool, f32),
     enabled: bool,
     width: i32,
     origin: Option<Instant>,
@@ -133,9 +137,47 @@ impl Motion {
     pub fn selected_phase(&self) -> f32 {
         ease(self.phase(self.switched, 0.23))
     }
+    pub fn position(&self, i: i32, slot: impl Fn(i32) -> [i32; 2]) -> [i32; 2] {
+        let dest = slot(i);
+        let Some((from, to, at, dropped)) = self.reordered else {
+            return dest;
+        };
+        let k = ease(self.phase(at, 0.25));
+        if k >= 1. {
+            return dest;
+        }
+        let prev = if i == to {
+            if dropped {
+                return dest;
+            }
+            from
+        } else if from <= i && i < to {
+            i + 1
+        } else if to < i && i <= from {
+            i - 1
+        } else {
+            return dest;
+        };
+        let origin = slot(prev);
+        std::array::from_fn(|j| {
+            (origin[j] as f32 + (dest[j] - origin[j]) as f32 * k).round() as i32
+        })
+    }
+    pub fn reveal(&self, index: usize) -> f32 {
+        ease(self.phase(self.start_at + 0.023 * index.min(10) as f32, 0.34))
+    }
+    pub fn search_focus(&self) -> f32 {
+        let (old, on, at) = self.search;
+        old + (on as u8 as f32 - old) * ease(self.phase(at, 0.22))
+    }
     pub fn running(&self) -> bool {
         self.enabled
-            && (self.loading
+            && ((self.home.is_some()
+                && (self.now - self.start_at < 0.6 || self.now - self.search.2 < 0.24))
+                || self
+                    .reordered
+                    .is_some_and(|(_, _, at, _)| self.now - at < 0.26)
+                || self.loading
                 || self.now - self.started < 0.21
                 || self.now - self.switched < 0.24
                 || self.now - self.hover_time < 0.16
@@ -178,6 +220,13 @@ impl Motion {
     }
 }
 impl App {
+    pub fn move_pin(&mut self, i: usize, j: usize, dropped: bool) {
+        if i != j && i < self.prefs.pins.len() && j < self.prefs.pins.len() {
+            self.prefs.reorder_pin(i, j);
+            self.motion.clock();
+            self.motion.reordered = Some((i as i32, j as i32, self.motion.now, dropped));
+        }
+    }
     pub fn sync_motion(&mut self, w: i32, h: i32, enabled: bool) {
         if self.motion.width != w {
             self.motion.width = w;
@@ -197,5 +246,19 @@ impl App {
             self.tab().busy && self.page.is_none() && !self.full,
             enabled,
         );
+        let home = self
+            .home()
+            .then_some((self.tab().id, self.customize, self.prefs.pins.len()));
+        let m = &mut self.motion;
+        if m.home != home {
+            m.reordered = None;
+            m.home = home;
+            m.start_at = m.now;
+            m.last = None;
+            m.hovered = None;
+        }
+        if m.search.1 != self.finder_focus {
+            m.search = (m.search_focus(), self.finder_focus, m.now);
+        }
     }
 }

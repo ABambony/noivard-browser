@@ -64,6 +64,7 @@ pub fn preview() {
             out+=&match item{
  Item::Clip([x,y,w,h])=>format!("<defs><clipPath id='rows'><rect x='{x}' y='{y}' width='{w}' height='{h}'/></clipPath></defs><g clip-path='url(#rows)'>"),
  Item::EndClip=>"</g>".into(),
+ Item::Backdrop([x,y,w,h],theme,light,..)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' fill='{}'/>", if light{"#edf0fa"}else{["#102539","#2b191a","#191b2b","#161720"][theme]}),
  Item::Image([x,y,w,h],name)=>format!("<image x='{x}' y='{y}' width='{w}' height='{h}' preserveAspectRatio='none' href='assets/{name}.png'/>"),
  Item::TabFace([x,y,w,h],c)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='11' fill='#{c:06x}'/>"),
  Item::Box([x,y,w,h],r,c)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{r}' fill='#{c:06x}'/>"),

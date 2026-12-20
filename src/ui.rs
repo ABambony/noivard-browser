@@ -34,6 +34,10 @@ pub enum Act {
     Del(usize, usize),
     Set(usize),
     Do(usize),
+    Customize,
+    Style(usize, usize),
+    Photo,
+    ResetStart,
     Go,
     Add,
     Transfer(u64, downloads::Command),
@@ -62,6 +66,7 @@ pub enum Item {
     EndClip,
     #[cfg(windows)]
     Favicon(R, std::rc::Rc<win::graphics::Picture>),
+    Backdrop(R, usize, bool, usize, String, usize),
     Image(R, &'static str),
     Box(R, i32, C),
     TabFace(R, C),
@@ -183,171 +188,8 @@ pub(crate) fn site_icon(url: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, accent: C) {
-    let height = h - t;
-    let small = height < 550;
-    let fg = 0xf5f5f8;
-    let sub = 0xbabac4;
-    let theme = ["ice", "ember", "mono", "plain"][a.prefs.v[6]];
-    s.rect([0, t, w, height], 0, 0x111114);
-    if theme != "plain" {
-        s.list.push(Item::Image([0, t, w, height], theme))
-    }
-    if a.prefs.v[8] > 0 {
-        let x = w - if small { 138 } else { 152 };
-        let y = t + if small { 12 } else { 32 };
-        s.text(
-            [x, y, 112, 35],
-            &a.time,
-            if small { 21 } else { 28 },
-            500,
-            fg,
-            true,
-        );
-        s.text([x - 32, y + 35, 176, 19], &a.date, 12, 400, sub, true);
-    }
-    let cy = t + height * if small { 42 } else { 41 } / 100;
-    let logo = if small {
-        246
-    } else {
-        (w * 30 / 100).clamp(300, 386)
-    };
-    s.list.push(Item::Image(
-        [
-            (w - logo) / 2,
-            cy - logo / 3 - if small { 8 } else { 20 },
-            logo,
-            logo / 3,
-        ],
-        "word",
-    ));
-    let sw = (w - 86).min(644);
-    let x = (w - sw) / 2;
-    let sh = if small { 50 } else { 60 };
-    let mid = cy + sh / 2;
-    let tile = 0x262629;
-    s.rect(
-        [x, cy, sw, sh],
-        22,
-        if a.finder_focus { accent } else { 0x46464c },
-    );
-    s.rect([x + 1, cy + 1, sw - 2, sh - 2], 21, tile);
-    s.hitbox([x + 10, mid - 19, 40, 38], Act::SwitchEngine, a);
-    if a.prefs.v[0] == 0 {
-        s.list
-            .push(Item::Image([x + 20, mid - 11, 22, 22], "google"))
-    } else {
-        s.glyph(x + 30, mid, 22, icons::SEARCH, sub);
-    }
-    s.field = Some(([x + 57, mid - 11, sw - 123, 23], tile, fg));
-    let go = [x + sw - 49, mid - 19, 38, 38];
-    s.rect(
-        go,
-        19,
-        if a.hover == s.hits.len() as i32 {
-            0xffffff
-        } else {
-            accent
-        },
-    );
-    s.icon(go, Act::Go, a, 0x141416);
-    if a.prefs.v[9] > 0 {
-        let count = (a.prefs.pins.len() + 1).min(10) as i32;
-        let tw = ((w - 36) / count).min(94);
-        let size = (if small { 44 } else { 54 }).min(tw - 6);
-        for i in 0..count {
-            let cx = w / 2 - count * tw / 2 + tw * i + tw / 2;
-            let y = cy + sh + if small { 18 } else { 34 };
-            let link = a.prefs.pins.get(i as usize);
-            let hover = a.hover == s.hits.len() as i32;
-            s.hits.push((
-                [cx - tw / 2 + 1, y - 5, tw - 2, size + 33],
-                if link.is_some() {
-                    Act::Open(ADD, i as usize)
-                } else {
-                    Act::Add
-                },
-            ));
-            let y = y - if hover { 3 } else { 0 };
-            let x = cx - size / 2;
-            s.rect(
-                [x, y, size, size],
-                16,
-                if hover { accent } else { 0x3b3b41 },
-            );
-            s.rect(
-                [x + 1, y + 1, size - 2, size - 2],
-                15,
-                if hover { 0x38383e } else { tile },
-            );
-            let mid = y + size / 2;
-            if let Some(l) = link {
-                if let Some(item) = s.site_image(a, &l.url, [cx - 13, mid - 13, 26, 26]) {
-                    s.list.push(item)
-                } else {
-                    s.text(
-                        [x, y, size, size],
-                        &l.label.chars().take(1).collect::<String>().to_uppercase(),
-                        20,
-                        600,
-                        fg,
-                        true,
-                    )
-                }
-            } else {
-                s.glyph(cx, mid, 24, icons::PLUS, sub)
-            }
-            s.text(
-                [cx - tw / 2 + 2, y + size + 7, tw - 4, 22],
-                link.map_or("Добавить", |l| l.label.as_str()),
-                12,
-                400,
-                if hover { fg } else { 0xdadade },
-                true,
-            )
-        }
-    }
-    if w >= 610 && a.prefs.v[VERTICAL] == 0 {
-        for (i, (page, icon, label)) in [
-            (READING, icons::READING, "Читать позже"),
-            (SETS, icons::STACK, "Наборы"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = 24 + 132 * i as i32;
-            let y = t + if small { 16 } else { 29 };
-            let b = [x, y, if i == 0 { 126 } else { 100 }, 34];
-            s.rect(b, 16, 0x26262b);
-            s.hitbox(b, Act::Panel(page), a);
-            s.glyph(x + 19, y + 17, 17, icon, fg);
-            s.text([x + 35, y, b[2] - 38, 34], label, 12, 500, fg, false)
-        }
-    }
-    let bottom = h - if small { 32 } else { 42 };
-    s.list.push(Item::Image([26, bottom - 11, 24, 22], "mark"));
-    s.text(
-        [62, bottom - 10, 170, 20],
-        "N O I V A R D   S T U D I O",
-        10,
-        600,
-        0xd6d6dc,
-        false,
-    );
-    let b = [w - 166, bottom - 18, 144, 36];
-    s.rect(b, 18, 0x414146);
-    s.rect([b[0] + 1, b[1] + 1, 142, 34], 17, 0x1c1c20);
-    s.hitbox(b, Act::Panel(LOOK), a);
-    s.glyph(w - 142, bottom, 20, icons::SLIDERS, fg);
-    s.text(
-        [w - 128, bottom - 12, 96, 24],
-        "Оформление",
-        12,
-        400,
-        fg,
-        true,
-    );
-}
+#[path = "start.rs"]
+mod start;
 pub fn render(a: &App, w: i32, h: i32) -> Scene {
     let mut s = Scene {
         list: vec![],
@@ -444,14 +286,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         s.rect(b, 12, accent);
         s.text(b, "Восстановить вкладку", 14, 600, base, true);
     } else if a.home() {
-        home(
-            &mut s,
-            a,
-            w - rail,
-            h,
-            t,
-            [0x76caff, 0xff773e, ACC, ACC][a.prefs.v[6]],
-        );
+        start::home(&mut s, a, w - rail, h, t, rail);
     } else if let Some(page) = a.page {
         let accent = if light {
             0x225ac6
@@ -730,6 +565,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         push("Тестовая сборка", "Отдельный профиль · Без обновлений", 99);
                     } else {
                         push("Проверить обновления", &a.status, 20);
+                        push("Скачать вручную", "Последний релиз на GitHub", 33);
                     }
                     push("NOIVARD Studio", "Репозиторий на GitHub", 22);
                     push("Интерфейс", "Rust + Win32", 99);
@@ -903,7 +739,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         0 => "Для поиска из адресной строки",
                         1 => "Что открыть после запуска",
                         5 => "Применяется ко всему интерфейсу",
-                        6 => "Фирменные волны на стартовой странице",
+                        6 => "Палитра стартовой страницы и панели",
                         7 => "Высота вкладок и адресной строки",
                         8 => "На стартовой странице",
                         9 => "Ярлыки сайтов на новой вкладке",
@@ -921,7 +757,15 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         36 => "Список и ход загрузок · Ctrl+J",
                         37 => "Сохранить страницу в закладки · Ctrl+D",
                         38 => "Перейти на стартовую страницу",
-                        39 => "Переходы во вкладках, панели и меню",
+                        39 => "Переходы во вкладках, на стартовой и в меню",
+                        40 => "Квадратные, круглые или широкие кнопки",
+                        41 => "На небольшом экране размер подстраивается",
+                        42 => "Показывать названия под значками сайтов",
+                        43 => "Показывать NOIVARD над строкой поиска",
+                        44 => "Список чтения и наборы на стартовой",
+                        45 => "Плавные переливы или классический фон",
+                        46 => "Для своего фото на стартовой странице",
+                        47 => "Максимум в одной строке на широком экране",
                         2 => "Переходы по ссылкам из других приложений",
                         3 => "Действие при закрытии единственной вкладки",
                         4 => "Страница для кнопки «Домой»",

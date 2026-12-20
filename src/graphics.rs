@@ -97,17 +97,72 @@ impl Drop for Cache {
     }
 }
 thread_local! {static CACHE:RefCell<Cache>=RefCell::new(unsafe{Cache::new()});}
+// Match the metal wordmark to a light backdrop without duplicating the PNG.
+unsafe fn ink_logo(pic: &Picture, dc: H, [x, y, w, h]: [i32; 4]) {
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdipCreateImageAttributes(out: *mut H) -> i32;
+        fn GdipSetImageAttributesColorMatrix(
+            attrs: H,
+            kind: i32,
+            enabled: i32,
+            colors: *const f32,
+            gray: *const f32,
+            flags: i32,
+        ) -> i32;
+        fn GdipDrawImageRectRectI(
+            g: H,
+            img: H,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            sx: i32,
+            sy: i32,
+            sw: i32,
+            sh: i32,
+            unit: i32,
+            attrs: H,
+            cb: H,
+            data: H,
+        ) -> i32;
+        fn GdipDisposeImageAttributes(attrs: H) -> i32;
+        fn GdipGetImageWidth(img: H, w: *mut u32) -> i32;
+        fn GdipGetImageHeight(img: H, h: *mut u32) -> i32;
+    }
+    let matrix = [
+        -0.83, 0., 0., 0., 0., 0., -0.82, 0., 0., 0., 0., 0., -0.74, 0., 0., 0., 0., 0., 1., 0.,
+        0.91, 0.93, 0.96, 0., 1.,
+    ];
+    let (mut attrs, mut g, mut iw, mut ih) = (0, 0, 0, 0);
+    if GdipCreateImageAttributes(&mut attrs) != 0 {
+        return;
+    }
+    if GdipCreateFromHDC(dc, &mut g) == 0 {
+        GdipGetImageWidth(pic.image, &mut iw);
+        GdipGetImageHeight(pic.image, &mut ih);
+        GdipSetInterpolationMode(g, 7);
+        GdipSetImageAttributesColorMatrix(attrs, 1, 1, matrix.as_ptr(), std::ptr::null(), 0);
+        GdipDrawImageRectRectI(
+            g, pic.image, x, y, w, h, 0, 0, iw as i32, ih as i32, 2, attrs, 0, 0,
+        );
+        GdipDeleteGraphics(g);
+    }
+    GdipDisposeImageAttributes(attrs);
+}
 pub unsafe fn draw(dc: H, name: &'static str, r: [i32; 4]) {
     CACHE.with(|c|{
     let mut cache=c.borrow_mut();
     if cache.token==0{return}
+    let ink=name=="word-ink";
+    let name=if ink{"word"}else{name};
     if !cache.images.contains_key(name){
         macro_rules! pngs {($($key:literal),*)=>{ match name {$($key=>include_bytes!(concat!("../assets/",$key,".png")).as_slice(),)* _=>return} }}
         let bytes=pngs!("mono","ice","ember","mark","word","google","gmail","youtube","reddit","github","chatgpt");
         let Some(pic)=Picture::from_png(bytes) else{return};
         cache.images.insert(name,pic);
     }
-    cache.images[name].draw(dc,r);
+    if ink{ink_logo(&cache.images[name],dc,r);}else{cache.images[name].draw(dc,r);}
  })
 }
 
@@ -328,4 +383,52 @@ pub unsafe fn tab_face(dc: H, [x, y, w, h]: [i32; 4], color: u32) {
         GdipDeleteBrush(brush);
     }
     GdipDeleteGraphics(g);
+}
+
+// Local wallpapers are never fetched from a network path or a URL.
+pub(super) unsafe fn wallpaper(path: &str) -> Option<(Picture, u32, u32)> {
+    use std::io::Read;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdipGetImageWidth(img: H, w: *mut u32) -> i32;
+        fn GdipGetImageHeight(img: H, h: *mut u32) -> i32;
+    }
+    let root = path.get(..3)?;
+    if !root.as_bytes()[0].is_ascii_alphabetic()
+        || !root.ends_with(":\\")
+        || GetDriveTypeW(super::wide(root).as_ptr()) != 3
+    {
+        return None;
+    }
+    const LIMIT: u64 = 24 * 1024 * 1024;
+    let f = std::fs::File::open(path).ok()?;
+    if f.metadata().ok()?.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    f.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT
+        || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[255, 216, 255]))
+    {
+        return None;
+    }
+    if !CACHE.with(|c| c.borrow().token != 0) {
+        return None;
+    }
+    let p = Picture::from_png(&bytes)?;
+    let (mut w, mut h) = (0, 0);
+    if GdipGetImageWidth(p.image, &mut w) != 0
+        || GdipGetImageHeight(p.image, &mut h) != 0
+        || w == 0
+        || h == 0
+        || w as u64 * h as u64 > 40_000_000
+        || w.max(h) > w.min(h) * 16
+    {
+        return None;
+    }
+    Some((p, w, h))
 }

@@ -694,7 +694,10 @@ fn scrollbar_reaches_both_ends_and_clips_partially_visible_rows() {
             }
             if offset >= bar.max {
                 assert_eq!(current.top + current.thumb, y + height);
-                assert!(s.hits.iter().any(|(_, act)| *act == Act::Set(38)));
+                assert!(s
+                    .hits
+                    .iter()
+                    .any(|(_, act)| *act == Act::Set(OPTS.len() - 1)));
             }
         }
     }
@@ -857,5 +860,99 @@ fn tab_motion_retargets_and_respects_reduced_motion() {
     a.select(0);
     a.sync_motion(1024, 640, false);
     assert_eq!(a.motion.selection(first), first);
+    assert!(!a.motion.running());
+}
+
+#[test]
+fn shortcut_customization_survives_roundtrip_and_rejects_invalid_links() {
+    let mut p = Prefs::default();
+    p.v[40] = 2;
+    p.v[41] = 0;
+    p.v[47] = 3;
+    p.wallpaper = r"C:\Pictures\Туман.jpg".into();
+    p.pins.clear();
+    for i in 0..MAX_PINS {
+        p.pin(
+            Link::new(&format!("Pin {i}"), &format!("https://example.org/{i}")),
+            None,
+        )
+        .unwrap();
+    }
+    assert!(p
+        .pin(Link::new("Extra", "https://example.com"), None)
+        .is_err());
+    assert!(p
+        .pin(Link::new("Duplicate", "https://example.org/1"), Some(2))
+        .is_err());
+    assert!(p
+        .pin(Link::new("Invalid", "javascript:alert(1)"), Some(0))
+        .is_err());
+    p.reorder_pin(0, MAX_PINS - 1);
+    p.pin(Link::new("Edited", "https://example.com/"), Some(1))
+        .unwrap();
+    let other = Prefs::decode(&p.encode());
+    assert_eq!(
+        (other.v, other.wallpaper, other.pins),
+        (p.v, p.wallpaper, p.pins)
+    );
+    assert_eq!(
+        Prefs::decode("NOIVARD4\nP\tOld\thttps://example.org/\n").v[42],
+        1
+    );
+}
+#[test]
+fn start_grid_and_customization_fit_even_at_maximum_density() {
+    let mut a = new();
+    a.prefs.pins = vec![Link::new("Test", "https://example.org"); MAX_PINS];
+    a.prefs.v[10] = 1;
+    for (w, h) in [
+        (660, 510),
+        (900, 510),
+        (900, 639),
+        (1366, 768),
+        (1920, 1080),
+    ] {
+        for layout in 0..4 {
+            for size in 0..3 {
+                a.prefs.v[47] = layout;
+                a.prefs.v[41] = size;
+                a.prefs.v[VERTICAL] = size % 2;
+                for custom in [true, false] {
+                    a.customize = custom;
+                    let s = render(&a, w, h);
+                    assert_eq!(s.field.is_some(), !custom);
+                    let mut count = 0;
+                    for &(r, act) in &s.hits {
+                        let [x, y, b, c] = r;
+                        assert!(
+                            x >= 0 && y >= 0 && x + b <= w && y + c <= h,
+                            "{r:?} {act:?}"
+                        );
+                        if matches!(act, Act::Open(ADD, _) | Act::Style(..) | Act::Customize) {
+                            assert_eq!(s.hits[s.hit(x + b / 2, y + c / 2) as usize].1, act);
+                        }
+                        if matches!(act, Act::Open(ADD, _)) {
+                            count += 1;
+                            assert!(y >= s.field.unwrap().0[1] + 23);
+                        }
+                    }
+                    assert_eq!(count, if custom { 0 } else { MAX_PINS });
+                }
+            }
+        }
+    }
+}
+#[test]
+fn start_reveal_reorder_reduced_motion() {
+    let mut a = new();
+    a.sync_motion(1200, 700, true);
+    a.motion.now += 0.15;
+    assert!(a.motion.reveal(0) > a.motion.reveal(8));
+    a.move_pin(0, 2, false);
+    assert_eq!(a.motion.position(2, |j| [100 * j, 0]), [0, 0]);
+    a.motion.now += 0.4;
+    assert_eq!(a.motion.position(2, |j| [100 * j, 0]), [200, 0]);
+    a.sync_motion(1200, 700, false);
+    assert_eq!(a.motion.reveal(17), 1.);
     assert!(!a.motion.running());
 }

@@ -262,7 +262,7 @@ pub enum Event {
     Zoom(i32),
     Tools,
     Mouse(i32, i32),
-    Release,
+    Release(Option<(i32, i32)>),
 }
 thread_local! {
  static QUEUE:RefCell<VecDeque<Event>>=Default::default();static HOST:Cell<H>=const{Cell::new(0)};
@@ -321,6 +321,15 @@ unsafe fn draw_items(d: H, items: &[Item]) {
     SetBkMode(d, 1);
     for item in items {
         match item {
+            Item::Backdrop([x, y, w, h], theme, light, style, path, tint) => surface::backdrop(
+                d,
+                [px(*x), px(*y), px(*w), px(*h)],
+                *theme,
+                *light,
+                *style,
+                path,
+                *tint,
+            ),
             Item::Clip([x, y, w, h]) => {
                 SaveDC(d);
                 IntersectClipRect(d, px(*x), px(*y), px(x + w), px(y + h));
@@ -521,7 +530,8 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
         0x113 if w == 2 => signal(Event::ScrollFrame),
         0x113 => signal(Event::Tick),
         0x201 | 0x204 | 0x207 => signal(Event::Click(dp(x), dp(y), m)),
-        0x202 | 0x215 => signal(Event::Release),
+        0x202 => signal(Event::Release(Some((dp(x), dp(y))))),
+        0x215 => signal(Event::Release(None)),
         0x200 => {
             let mut track = Track {
                 size: size_of::<Track>() as u32,
@@ -829,6 +839,7 @@ struct Frame {
     manual: bool,
     next_check: Instant,
     dragging: Option<usize>,
+    pin_press: Option<(usize, i32, i32)>,
     dropdown: Option<popup::Dropdown>,
     animating: bool,
     system_motion: bool,
@@ -852,7 +863,9 @@ impl Frame {
             return;
         }
         let scene = render(a, dp(rc.r), dp(rc.b));
-        rc.b = px(scene.header.1);
+        if !a.home() {
+            rc.b = px(scene.header.1);
+        }
         DRAG.with(|d| d.set(scene.drag));
         if !self.animating {
             self.tips.sync(a, &scene);
@@ -886,13 +899,17 @@ impl Frame {
         if a.rail(w) == 0 {
             a.fit_tabs(w, h);
         }
+        if !a.home() {
+            a.customize = false;
+            a.pin_drag = None;
+        }
         a.address_focus = GetFocus() == self.ed[0];
         let enabled = a.prefs.v[39] != 0 && self.system_motion;
         popup::ANIMATE.with(|v| v.set(enabled));
+        a.finder_focus = GetFocus() == self.ed[1] || (activate && a.home() && !a.customize);
         a.sync_motion(w, h, enabled);
         self.animation_clock(a);
         a.blocked = web::count();
-        a.finder_focus = GetFocus() == self.ed[1] || (activate && a.home());
         let scene = render(a, w, h);
         self.tips.sync(a, &scene);
         a.scroll = a.scroll.min(scene.maxscroll);
@@ -1135,8 +1152,15 @@ impl Frame {
         if self.checking.is_some() || self.download.is_some() {
             return;
         }
+        if !manual {
+            if let Some(delay) = update::remaining() {
+                self.next_check = Instant::now() + delay;
+                a.status = update::CURRENT.into();
+                return;
+            }
+        }
         self.manual = manual;
-        self.next_check = Instant::now() + Duration::from_secs(300);
+        self.next_check = Instant::now() + update::INTERVAL;
         self.checking = Some(update::check());
         a.status = "Идёт проверка…".into()
     }
@@ -1175,7 +1199,7 @@ impl Frame {
                         status
                     }
                 }
-                Ok(Ok(None)) => "Установлена последняя версия".into(),
+                Ok(Ok(None)) => update::CURRENT.into(),
                 Ok(Err(e)) => e.into(),
                 Err(_) => "Не удалось проверить".into(),
             };
@@ -1205,6 +1229,12 @@ impl Frame {
             (1, "Дублировать", true),
             (2, "Обновить", site),
             (3, "Копировать адрес", site),
+            (
+                13,
+                "На стартовую страницу",
+                site && a.prefs.pins.len() < MAX_PINS
+                    && !a.prefs.pins.iter().any(|l| l.url == tab.link.url),
+            ),
             (-1, "", false),
             (
                 4,
@@ -1281,6 +1311,10 @@ impl Frame {
                     a.tabs[i].crashed = false;
                     signal(Event::Key(Act::Tab(i)));
                 }
+            }
+            13 => {
+                let result = a.prefs.pin(tab.link.clone(), None);
+                a.note(result.err().unwrap_or("Ярлык на стартовой странице"));
             }
             3 => {
                 let ok = clean_link::copy(self.h, &tab.link.url);
@@ -1634,6 +1668,7 @@ impl Frame {
                     a.prefs.blocked_domains.clear();
                     a.prefs.v = p.v;
                     a.prefs.pins = p.pins;
+                    a.prefs.wallpaper.clear();
                     a.prefs.home = p.home;
                     a.prefs.folder.clear();
                     for t in &mut a.tabs {
@@ -1651,6 +1686,9 @@ impl Frame {
                 }
             }
             32 => a.open_panel(RULES),
+            34 => {
+                self.action(a, Act::SwitchEngine);
+            }
             27 => {
                 let sites: Vec<_> = a.prefs.exceptions.iter().cloned().collect();
                 if sites.is_empty() {
@@ -1689,6 +1727,7 @@ impl Frame {
                 }
             }
             20 => self.check(a, true),
+            33 => signal(Event::Open(update::LATEST.into(), true)),
             21 => self.browser_menu(a),
             22 => signal(Event::Open(
                 "https://github.com/ABambony/noivard-browser".into(),
@@ -1720,13 +1759,11 @@ impl Frame {
                         },
                         &url,
                     );
-                    if let Some(i) = a.edit_pin.take() {
-                        if let Some(pin) = a.prefs.pins.get_mut(i) {
-                            *pin = link
-                        }
-                    } else if a.prefs.pins.len() < 10 {
-                        a.prefs.pins.push(link)
+                    if let Err(e) = a.prefs.pin(link, a.edit_pin) {
+                        a.note(e);
+                        return;
                     }
+                    a.edit_pin = None;
                     a.page = None
                 }
                 set(self.ed[1], "");
@@ -2012,6 +2049,31 @@ impl Frame {
                     a.prefs.star(a.tab().link.clone())
                 }
             }
+            Act::Customize => {
+                a.customize = !a.customize;
+            }
+            Act::Style(i, v) => {
+                a.prefs.v[i] = v;
+                if i == 6 {
+                    a.prefs.wallpaper.clear();
+                }
+            }
+            Act::Photo => {
+                if let Some(path) = dialog(h, false, "", "") {
+                    if graphics::wallpaper(&path).is_some() {
+                        a.prefs.wallpaper = path;
+                        surface::forget_wall();
+                    } else {
+                        a.note("Нужен локальный JPG или PNG до 24 МБ");
+                    }
+                }
+            }
+            Act::ResetStart => {
+                for i in [5, 6, 8, 9, 39, 40, 41, 42, 43, 44, 45, 46, 47] {
+                    a.prefs.v[i] = OPTS[i].3;
+                }
+                a.prefs.wallpaper.clear();
+            }
             Act::Go => signal(Event::Enter(self.ed[1])),
             Act::Add => {
                 a.from = None;
@@ -2045,6 +2107,9 @@ impl Frame {
                     v as usize
                 };
                 a.prefs.v[i] = v;
+                if i == 6 {
+                    a.prefs.wallpaper.clear();
+                }
                 if i == 29 {
                     if v == 0 {
                         self.checking.take();
@@ -2346,7 +2411,35 @@ impl Frame {
                             | Act::Panel(_)
                     );
                 }
-                Event::Release => {
+                Event::Release(pos) => {
+                    if let Some((i, _, _)) = self.pin_press.take() {
+                        let dragged = a.pin_drag.take().is_some();
+                        if pos.is_some() {
+                            ReleaseCapture();
+                        }
+                        if let Some((x, y)) = pos.filter(|_| a.home() && !a.customize) {
+                            let target = SCENE.with(|s| {
+                                s.borrow()
+                                    .as_ref()
+                                    .and_then(|s| s.hits.get(s.hit(x, y) as usize).map(|v| v.1))
+                            });
+                            if dragged {
+                                let dest = match target {
+                                    Some(Act::Open(ADD, j)) => j,
+                                    Some(Act::Add) => a.prefs.pins.len().saturating_sub(1),
+                                    _ => i,
+                                };
+                                if i != dest {
+                                    a.move_pin(i, dest, true);
+                                    a.save();
+                                }
+                            } else if target == Some(Act::Open(ADD, i)) {
+                                signal(Event::Key(Act::Open(ADD, i)));
+                            }
+                        }
+                        self.show(a, false);
+                        continue;
+                    }
                     if self.scroll_grab.take().is_some() {
                         ReleaseCapture();
                         continue;
@@ -2364,6 +2457,17 @@ impl Frame {
                     continue;
                 }
                 Event::Mouse(x, y) => {
+                    if let Some((i, sx, sy)) = self.pin_press {
+                        if x >= 0
+                            && y >= 0
+                            && a.home()
+                            && (a.pin_drag.is_some() || (sx - x).abs() + (sy - y).abs() >= 6)
+                        {
+                            a.pin_drag = Some((i, x, y));
+                            self.animate(a);
+                        }
+                        continue;
+                    }
                     if let Some(grab) = self.scroll_grab {
                         if let Some(bar) = SCENE.with(|s| s.borrow().as_ref().and_then(|s| s.bar)) {
                             self.scroll_to(a, bar.offset(y, grab));
@@ -2414,7 +2518,7 @@ impl Frame {
                         s.borrow().as_ref().and_then(|s| {
                             s.hits
                                 .get(idx as usize)
-                                .filter(|(r, _)| r[1] < s.header.1)
+                                .filter(|(r, _)| a.home() || r[1] < s.header.1)
                                 .map(|item| item.1)
                         })
                     });
@@ -2528,6 +2632,17 @@ impl Frame {
                     });
                     if let Some(act) = act {
                         if m == 0x201 {
+                            if let Act::Open(ADD, i) = act {
+                                if GetKeyState(17) < 0 {
+                                    if let Some(l) = a.prefs.pins.get(i) {
+                                        signal(Event::Open(l.url.clone(), GetKeyState(16) < 0));
+                                    }
+                                } else {
+                                    self.pin_press = Some((i, x, y));
+                                    SetCapture(self.h);
+                                }
+                                continue;
+                            }
                             if act == Act::Divider {
                                 self.dividing = true;
                                 SetCapture(self.h);
@@ -2582,21 +2697,76 @@ impl Frame {
                             Act::Open(p, i) => {
                                 let selection = if m == 0x204 {
                                     if p == ADD {
+                                        let items = [
+                                            "Открыть в новой вкладке",
+                                            "Удалить",
+                                            "Изменить ярлык",
+                                            "Копировать адрес",
+                                            "Переместить влево",
+                                            "Переместить вправо",
+                                            "Переместить в начало",
+                                        ];
+                                        let entries: Vec<_> = items
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(n, title)| {
+                                                let mut row = popup::Entry::new(title, n as i32);
+                                                row.enabled = match n {
+                                                    4 | 6 => i > 0,
+                                                    5 => i + 1 < a.prefs.pins.len(),
+                                                    _ => true,
+                                                };
+                                                row
+                                            })
+                                            .collect();
+                                        let mut point = Point::default();
+                                        GetCursorPos(&mut point);
+                                        popup::tree(self.h, &entries, point)
+                                    } else {
                                         menu(
                                             self.h,
                                             &[
                                                 "Открыть в новой вкладке",
                                                 "Удалить",
-                                                "Изменить ярлык",
+                                                "На стартовую страницу",
                                             ],
                                         )
-                                    } else {
-                                        menu(self.h, &["Открыть в новой вкладке", "Удалить"])
                                     }
                                 } else {
                                     0
                                 };
-                                if selection == 2 && p == ADD {
+                                if p != ADD && selection == 2 {
+                                    let list = if p == BOOK {
+                                        &a.prefs.stars
+                                    } else {
+                                        &a.prefs.history
+                                    };
+                                    if let Some(l) = list.get(i).cloned() {
+                                        let result = a.prefs.pin(l, None);
+                                        save = result.is_ok();
+                                        a.note(result.err().unwrap_or("Ярлык добавлен"));
+                                    }
+                                } else if p == ADD && selection == 3 {
+                                    if let Some(l) = a.prefs.pins.get(i) {
+                                        let ok = clean_link::copy(self.h, &l.url);
+                                        a.note(if ok {
+                                            "Адрес скопирован"
+                                        } else {
+                                            "Буфер обмена недоступен"
+                                        });
+                                    }
+                                } else if p == ADD && matches!(selection, 4..=6) {
+                                    a.move_pin(
+                                        i,
+                                        match selection {
+                                            4 => i.saturating_sub(1),
+                                            5 => i + 1,
+                                            _ => 0,
+                                        },
+                                        false,
+                                    );
+                                    save = true;
+                                } else if selection == 2 && p == ADD {
                                     a.open_panel(ADD);
                                     a.edit_pin = Some(i);
                                     focus = true;
@@ -2670,6 +2840,17 @@ impl Frame {
                     a.suggestions.step(dir);
                 }
                 Event::Esc => {
+                    if self.pin_press.take().is_some() {
+                        a.pin_drag = None;
+                        ReleaseCapture();
+                        self.show(a, false);
+                        continue;
+                    }
+                    if a.home() && a.customize {
+                        a.customize = false;
+                        self.show(a, true);
+                        continue;
+                    }
                     if !a.suggestions.list.is_empty() {
                         a.suggestions = Default::default();
                         self.show(a, false);
@@ -2985,6 +3166,7 @@ pub unsafe fn start() {
         manual: false,
         next_check: Instant::now() + Duration::from_secs(5),
         dragging: None,
+        pin_press: None,
         dropdown: None,
         animating: false,
         system_motion: {

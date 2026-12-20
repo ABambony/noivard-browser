@@ -47,7 +47,7 @@ impl Prefs {
         };
         let v: serde_json::Value = serde_json::from_slice(&data)?;
         for (key, list, limit) in [
-            ("pins", &mut p.pins, 10),
+            ("pins", &mut p.pins, super::MAX_PINS),
             ("stars", &mut p.stars, usize::MAX),
             ("history", &mut p.history, 500),
         ] {
@@ -100,6 +100,9 @@ impl Prefs {
         }
         if self.home == old.home {
             self.home = other.home
+        }
+        if self.wallpaper == old.wallpaper {
+            self.wallpaper = other.wallpaper;
         }
         if self.pins == old.pins {
             self.pins = other.pins

@@ -4,7 +4,8 @@ pub(super) fn shift_home(s: &mut Scene, dx: i32, (list, hits): (usize, usize)) {
     for item in &mut s.list[list..] {
         let r = match item {
             Item::Clip(_) | Item::EndClip => continue,
-            Item::TabFace(r, _)
+            Item::Backdrop(r, ..)
+            | Item::TabFace(r, _)
             | Item::Image(r, _)
             | Item::Glyph(r, ..)
             | Item::Box(r, ..)

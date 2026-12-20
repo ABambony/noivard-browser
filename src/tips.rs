@@ -152,6 +152,11 @@ fn caption(a: &App, act: Act) -> Option<String> {
     use downloads::Command;
     Some(
         match act {
+            Act::Open(ADD, i) => {
+                let link = a.prefs.pins.get(i)?;
+                return Some(format!("{}\r\n{}", link.label, host(&link.url)?));
+            }
+            Act::Add => "Добавить ярлык",
             Act::Tab(i) => {
                 let tab = a.tabs.get(i)?;
                 let title = tab.link.label.as_str();
@@ -198,7 +203,8 @@ fn caption(a: &App, act: Act) -> Option<String> {
             Act::Split(_) => "Две страницы рядом  ·  F8",
             Act::Swap => "Поменять страницы местами",
             Act::Divider => "Перетащите, чтобы изменить ширину страниц",
-            Act::SwitchEngine => "Выбрать поисковую систему",
+            Act::Customize => "Настроить новую вкладку",
+            Act::Do(34) | Act::SwitchEngine => "Выбрать поисковую систему",
             Act::Go => "Перейти  ·  Enter",
             Act::SaveArticle => "Читать позже  ·  Ctrl+Shift+L",
             Act::SaveSet => "Сохранить набор вкладок  ·  Ctrl+Shift+D",

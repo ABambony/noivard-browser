@@ -75,7 +75,8 @@ const PAGES: [&str; 17] = [
 const ENGINES: [&str; 5] = ["Google", "DuckDuckGo", "Bing", "Яндекс", "Brave Search"];
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
 const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
-const OPTS: [(&str, usize, &[&str], usize); 40] = [
+const MAX_PINS: usize = 18;
+const OPTS: [(&str, usize, &[&str], usize); 48] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
         "При запуске",
@@ -153,6 +154,19 @@ const OPTS: [(&str, usize, &[&str], usize); 40] = [
     ("Звезда в адресной строке", LOOK, &[], 1),
     ("Кнопка домашней страницы", LOOK, &[], 1),
     ("Анимация интерфейса", LOOK, &[], 1),
+    ("Форма ярлыков", LOOK, &["Квадрат", "Круг", "Плитка"], 0),
+    ("Размер ярлыков", LOOK, &["Мелкие", "Обычные", "Крупные"], 1),
+    ("Подписи ярлыков", LOOK, &[], 1),
+    ("Логотип на стартовой", LOOK, &[], 1),
+    ("Кнопки библиотеки", LOOK, &[], 1),
+    ("Стиль фона", LOOK, &["Сияние", "Волны"], 0),
+    (
+        "Тонировка обоев",
+        LOOK,
+        &["Лёгкая", "Средняя", "Сильная"],
+        1,
+    ),
+    ("Ярлыков в ряду", LOOK, &["Авто", "6", "8", "9"], 0),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {
@@ -303,6 +317,7 @@ struct Prefs {
     v: [usize; OPTS.len()],
     blocked_domains: std::collections::BTreeSet<String>,
     exceptions: std::collections::BTreeSet<String>,
+    wallpaper: String,
     pins: Vec<Link>,
     stars: Vec<Link>,
     history: Vec<Link>,
@@ -320,6 +335,7 @@ impl Default for Prefs {
             blocked_domains: Default::default(),
             exceptions: Default::default(),
             v: std::array::from_fn(|i| OPTS[i].3),
+            wallpaper: String::new(),
             pins: [
                 ("YouTube", "www.youtube.com"),
                 ("Gmail", "mail.google.com"),
@@ -343,6 +359,31 @@ impl Default for Prefs {
     }
 }
 impl Prefs {
+    fn pin(&mut self, link: Link, edit: Option<usize>) -> Result<(), &'static str> {
+        if !web(&link.url) {
+            return Err("Сначала откройте сайт");
+        }
+        if self.pins.iter().enumerate().any(|(j, p)| {
+            Some(j) != edit && p.url.trim_end_matches('/') == link.url.trim_end_matches('/')
+        }) {
+            return Err("Такая ссылка уже есть");
+        }
+        if let Some(i) = edit {
+            *self.pins.get_mut(i).ok_or("Ярлык не найден")? = link;
+        } else if self.pins.len() < MAX_PINS {
+            self.pins.push(link);
+        } else {
+            return Err("Все места заняты");
+        }
+        self.v[9] = 1;
+        Ok(())
+    }
+    fn reorder_pin(&mut self, i: usize, j: usize) {
+        if i != j && i < self.pins.len() && j < self.pins.len() {
+            let link = self.pins.remove(i);
+            self.pins.insert(j, link);
+        }
+    }
     fn visit(&mut self, l: Link) {
         if self.v[14] == 0 || !web(&l.url) {
             return;
@@ -368,6 +409,9 @@ impl Prefs {
             clean(&self.folder),
             self.selected
         );
+        if !self.wallpaper.is_empty() {
+            s += &format!("W\t{}\n", clean(&self.wallpaper));
+        }
         for (i, n) in self.v.iter().enumerate() {
             s += &format!("O\t{i}\t{n}\n")
         }
@@ -425,6 +469,7 @@ impl Prefs {
                 {
                     p.exceptions.insert(k.to_owned());
                 }
+                "W" => p.wallpaper = clean(k),
                 "D" => p.folder = clean(k),
                 "A" => p.selected = k.parse().unwrap_or(0),
                 "Z" => {
@@ -460,7 +505,7 @@ impl Prefs {
                 _ if web(val) => {
                     let l = Link::new(k, val);
                     match kind {
-                        "P" if p.pins.len() < 10 => p.pins.push(l),
+                        "P" if p.pins.len() < MAX_PINS => p.pins.push(l),
                         "B" => p.stars.push(l),
                         "V" if p.history.len() < 500 => p.history.push(l),
                         "T" => {
@@ -578,6 +623,8 @@ struct App {
     hover: i32,
     finder_focus: bool,
     address_focus: bool,
+    customize: bool,
+    pin_drag: Option<(usize, i32, i32)>,
     motion: motion::Motion,
     dir: PathBuf,
 }
@@ -633,6 +680,8 @@ impl App {
             hover: -1,
             finder_focus: false,
             address_focus: false,
+            customize: false,
+            pin_drag: None,
             motion: Default::default(),
             dir,
             prefs,
@@ -736,6 +785,8 @@ impl App {
         self.at = self.tabs.iter().position(|t| t.id == current).unwrap();
     }
     fn select(&mut self, i: usize) {
+        self.customize = false;
+        self.pin_drag = None;
         self.suggestions = Default::default();
         if i >= self.tabs.len() {
             return;
@@ -818,6 +869,8 @@ impl App {
         })
     }
     fn open_panel(&mut self, i: usize) {
+        self.customize = false;
+        self.pin_drag = None;
         if matches!(i, READING | SETS) {
             if let Err(msg) = self.library.refresh() {
                 self.note(msg)
