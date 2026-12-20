@@ -1,0 +1,46 @@
+name: Live update and page load
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['scripts/live.ps1', '.github/workflows/integration.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  old-client:
+    if: github.repository == 'ABambony/noivard-browser'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile an isolated older version for the update test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix
+          rustup toolchain install 1.88.0 --profile minimal --target x86_64-pc-windows-gnu
+          rustup default 1.88.0
+          sed -i -E 's/^version *= *"[0-9.]+"/version = "0.0.0"/' Cargo.toml Cargo.lock
+          bash scripts/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update-fixture
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 1
+  verify:
+    needs: old-client
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: update-fixture
+          path: fixture
+      - name: Update via public GitHub Releases and open local JavaScript page
+        run: ./scripts/live.ps1
