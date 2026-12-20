@@ -21,6 +21,7 @@ struct Popup {
     done: bool,
     width: i32,
     height: i32,
+    row_height: i32,
     light: bool,
 }
 impl Popup {
@@ -28,7 +29,7 @@ impl Popup {
         if self.items[i].is_empty() {
             10
         } else {
-            30
+            self.row_height
         }
     }
     fn visible(&self) -> Vec<(usize, i32, i32)> {
@@ -105,21 +106,51 @@ impl Popup {
                 icons::CHECK
             } else if label.contains("астрой") {
                 icons::SLIDERS
+            } else if label.contains("Поиск") {
+                icons::SEARCH
+            } else if label.contains("две") || label.contains("Две") {
+                icons::SPLIT
+            } else if label.contains("ертикал") {
+                icons::RAIL
             } else if label.contains("агруз") {
                 icons::DOWNLOAD
-            } else if label.contains("кладк") {
-                icons::STACK
+            } else if label.contains("Заклад") || label.contains("заклад") {
+                icons::BOOKMARK
+            } else if label.contains("копир") || label.contains("Копир") {
+                icons::COPY
             } else if label.contains("тени") || label.contains("позже") {
                 icons::READING
             } else if label.contains("Истор") {
                 icons::HISTORY
             } else if label.contains("риват") {
                 icons::LOCK
+            } else if label.contains("Новая") {
+                icons::PLUS
+            } else if label.contains("Новое") {
+                icons::MAX
+            } else if label.contains("Вернуть") {
+                icons::RELOAD
+            } else if label.contains("Увелич") {
+                icons::PLUS
+            } else if label.contains("Уменьш") {
+                icons::MIN
+            } else if label.contains("Масштаб") {
+                icons::SEARCH
+            } else if label.contains("экран") {
+                icons::MAX
+            } else if label.contains("Производ") {
+                icons::SPEED
+            } else if label.contains("NOIVARD") {
+                icons::INFO
+            } else if label.contains("Выход") || label.contains("Удалить") {
+                icons::CLOSE
+            } else if label.contains("Печать") || label.contains("Снимок") {
+                icons::DOCUMENT
             } else {
-                icons::CHEVRON
+                icons::STACK
             };
             out.push(Item::Glyph(
-                [17, y + 7, 16, 16],
+                [17, y + (rh - 16) / 2, 16, 16],
                 icon,
                 if self.selected == Some(i) {
                     0x8acfff
@@ -284,12 +315,11 @@ pub(super) unsafe fn show(owner: H, items: &[&str], selected: Option<usize>, at:
         300
     };
     let width = width.min(dp(work.r - work.l) - 16);
-    let total = items
-        .iter()
-        .map(|s| if s.is_empty() { 10 } else { 30 })
-        .sum::<i32>()
-        + 74;
-    let height = total.min(dp(work.b - work.t) - 16);
+    let available = dp(work.b - work.t) - 16;
+    let separators = items.iter().filter(|s| s.is_empty()).count() as i32;
+    let count = items.len() as i32 - separators;
+    let row_height = ((available - 74 - separators * 10) / count.max(1)).clamp(24, 30);
+    let height = (count * row_height + separators * 10 + 74).min(available);
     let mut p = Popup {
         items: items.iter().map(|v| v.to_string()).collect(),
         selected,
@@ -301,6 +331,7 @@ pub(super) unsafe fn show(owner: H, items: &[&str], selected: Option<usize>, at:
         done: false,
         width,
         height,
+        row_height,
         light: LIGHT.with(|v| v.get()),
     };
     p.keep_visible();

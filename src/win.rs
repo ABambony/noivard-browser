@@ -720,6 +720,7 @@ struct Frame {
 }
 impl Frame {
     unsafe fn show(&mut self, a: &mut App, activate: bool) {
+        popup::LIGHT.with(|v| v.set(a.prefs.v[5] != 0));
         if IsIconic(self.h) != 0 {
             return;
         }
