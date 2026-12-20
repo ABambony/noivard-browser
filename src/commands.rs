@@ -54,20 +54,7 @@ impl Frame {
                 a.library.remove_set(id)
             }
             Act::RestoreSet(id) => library::restore(a, id).map(|_| {
-                self.wake(a);
-                if let Some(ids) = a.split.filter(|pair| pair.contains(&a.tab().id)) {
-                    let other = if ids[0] == a.tab().id { ids[1] } else { ids[0] };
-                    if let Some(i) = a.tabs.iter().position(|t| t.id == other) {
-                        let url = a.tabs[i].link.url.clone();
-                        if self.web.create(other, a) && self.web.navigate(other, &url) {
-                            a.tabs[i].live = true;
-                            a.tabs[i].busy = true;
-                        } else {
-                            a.split = None;
-                            a.note("Вторую страницу можно открыть из вкладок")
-                        }
-                    }
-                }
+                self.wake_layout(a);
             }),
             _ => return,
         };
@@ -115,7 +102,8 @@ impl Frame {
                     .blocked_domains
                     .iter()
                     .position(|h| h == &name)
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    * 68;
                 set(self.ed[1], "");
                 self.web.apply(a);
                 a.note(if a.prefs.v[15] == 0 {

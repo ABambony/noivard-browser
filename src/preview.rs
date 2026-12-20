@@ -62,6 +62,8 @@ pub fn preview() {
         let scene = render(&app, 1280, 790);
         for item in scene.list {
             out+=&match item{
+ Item::Clip([x,y,w,h])=>format!("<defs><clipPath id='rows'><rect x='{x}' y='{y}' width='{w}' height='{h}'/></clipPath></defs><g clip-path='url(#rows)'>"),
+ Item::EndClip=>"</g>".into(),
  Item::Image([x,y,w,h],name)=>format!("<image x='{x}' y='{y}' width='{w}' height='{h}' preserveAspectRatio='none' href='assets/{name}.png'/>"),
  Item::Box([x,y,w,h],r,c)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{r}' fill='#{c:06x}'/>"),
  Item::Text([x,y,w,h],s,z,b,c,m)=>format!("<text x='{}' y='{}' text-anchor='{}' font-family='Arial' font-weight='{b}' font-size='{z}' fill='#{c:06x}'>{}</text>",if m{x+w/2}else{x},y+h/2+z/3,if m{"middle"}else{"start"},s.replace('&',"&amp;").replace('<',"&lt;")),

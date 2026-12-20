@@ -193,3 +193,106 @@ pub unsafe fn glyph(dc: H, [x, y, w, _]: [i32; 4], icon: crate::icons::Icon, col
         GdipDeleteGraphics(g);
     }
 }
+
+// GDI RoundRect stair-steps on small radii. Use the same antialiased paths
+// as the toolbar icons and fall back to GDI when GDI+ is unavailable.
+#[link(name = "gdiplus")]
+extern "system" {
+    fn GdipCreateSolidFill(color: u32, brush: *mut H) -> i32;
+    fn GdipDeleteBrush(brush: H) -> i32;
+    fn GdipAddPathArc(path: H, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
+    fn GdipFillPath(g: H, brush: H, path: H) -> i32;
+}
+pub unsafe fn rounded(dc: H, [x, y, w, h]: [i32; 4], radius: i32, color: u32) -> bool {
+    if !CACHE.with(|c| c.borrow().token != 0) || w <= 0 || h <= 0 {
+        return false;
+    }
+    let (mut g, mut path, mut brush) = (0, 0, 0);
+    if GdipCreateFromHDC(dc, &mut g) != 0 {
+        return false;
+    }
+    GdipSetSmoothingMode(g, 4);
+    GdipSetPixelOffsetMode(g, 4);
+    let mut ok = false;
+    if GdipCreateSolidFill(0xff000000 | color, &mut brush) == 0 {
+        if GdipCreatePath(0, &mut path) == 0 {
+            let d = (2 * radius).min(w).min(h);
+            for (u, v, angle) in [
+                (x, y, 180.),
+                (x + w - d, y, 270.),
+                (x + w - d, y + h - d, 0.),
+                (x, y + h - d, 90.),
+            ] {
+                GdipAddPathArc(path, u as f32, v as f32, d as f32, d as f32, angle, 90.);
+            }
+            GdipClosePathFigure(path);
+            ok = GdipFillPath(g, brush, path) == 0;
+            GdipDeletePath(path);
+        }
+        GdipDeleteBrush(brush);
+    }
+    GdipDeleteGraphics(g);
+    ok
+}
+
+#[link(name = "gdiplus")]
+extern "system" {
+    fn GdipSetTextRenderingHint(g: H, hint: i32) -> i32;
+    fn GdipCreateFontFromDC(dc: H, font: *mut H) -> i32;
+    fn GdipDeleteFont(font: H) -> i32;
+    fn GdipCreateStringFormat(flags: i32, lang: u16, fmt: *mut H) -> i32;
+    fn GdipSetStringFormatTrimming(fmt: H, mode: i32) -> i32;
+    fn GdipSetStringFormatAlign(fmt: H, align: i32) -> i32;
+    fn GdipSetStringFormatLineAlign(fmt: H, align: i32) -> i32;
+    fn GdipDeleteStringFormat(fmt: H) -> i32;
+    fn GdipDrawString(
+        g: H,
+        text: *const u16,
+        len: i32,
+        font: H,
+        rect: *const f32,
+        fmt: H,
+        brush: H,
+    ) -> i32;
+}
+
+// Use fractional glyph placement without subpixel color fringes on our back buffer.
+// The EDIT controls still use native fonts for caret and selection metrics.
+pub unsafe fn label(dc: H, area: [i32; 4], text: &str, color: u32, center: bool) -> bool {
+    if text.is_empty() || area[2] <= 0 || area[3] <= 0 {
+        return true;
+    }
+    if !CACHE.with(|c| c.borrow().token != 0) {
+        return false;
+    }
+    let (mut g, mut font, mut brush, mut fmt) = (0, 0, 0, 0);
+    if GdipCreateFromHDC(dc, &mut g) != 0 {
+        return false;
+    }
+    let mut ok = false;
+    if GdipCreateFontFromDC(dc, &mut font) == 0 {
+        if GdipCreateSolidFill(0xff000000 | color, &mut brush) == 0 {
+            if GdipCreateStringFormat(0x1000, 0, &mut fmt) == 0 {
+                GdipSetTextRenderingHint(g, 4);
+                GdipSetStringFormatTrimming(fmt, 3);
+                GdipSetStringFormatAlign(fmt, center as i32);
+                GdipSetStringFormatLineAlign(fmt, 1);
+                let rect = area.map(|x| x as f32);
+                ok = GdipDrawString(
+                    g,
+                    super::wide(text).as_ptr(),
+                    -1,
+                    font,
+                    rect.as_ptr(),
+                    fmt,
+                    brush,
+                ) == 0;
+                GdipDeleteStringFormat(fmt);
+            }
+            GdipDeleteBrush(brush);
+        }
+        GdipDeleteFont(font);
+    }
+    GdipDeleteGraphics(g);
+    ok
+}

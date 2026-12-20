@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn shift_home(s: &mut Scene, dx: i32, (list, hits): (usize, usize)) {
     for item in &mut s.list[list..] {
         let r = match item {
+            Item::Clip(_) | Item::EndClip => continue,
             Item::Image(r, _) | Item::Glyph(r, ..) | Item::Box(r, ..) | Item::Text(r, ..) => r,
             #[cfg(windows)]
             Item::Favicon(r, ..) => r,

@@ -3,6 +3,8 @@ use super::*;
 mod panels;
 #[path = "rail.rs"]
 mod rail;
+#[path = "scroll.rs"]
+mod scroll;
 pub type R = [i32; 4];
 pub type C = u32;
 pub const ACC: C = 0xdedee6;
@@ -28,7 +30,6 @@ pub enum Act {
     Do(usize),
     Go,
     Add,
-    Scroll(i32),
     Transfer(u64, downloads::Command),
     Suggest(usize),
     SaveArticle,
@@ -51,6 +52,8 @@ pub enum Act {
     RailScroll(i32),
 }
 pub enum Item {
+    Clip(R),
+    EndClip,
     #[cfg(windows)]
     Favicon(R, std::rc::Rc<win::graphics::Picture>),
     Image(R, &'static str),
@@ -67,6 +70,7 @@ pub struct Scene {
     pub drag: R,
     pub paint_height: i32,
     pub maxscroll: usize,
+    pub bar: Option<scroll::Scrollbar>,
 }
 pub fn inside([x, y, w, h]: R, a: i32, b: i32) -> bool {
     a >= x && b >= y && a < x + w && b < y + h
@@ -353,6 +357,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             h
         },
         maxscroll: 0,
+        bar: None,
     };
     let t = a.top();
     let light = a.prefs.v[5] == 1;
@@ -457,7 +462,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             s.text(
                 [x + 30, 4, tw - 59, r - 4],
                 label,
-                12,
+                13,
                 400,
                 if i == a.at { ink } else { dim },
                 false,
@@ -646,9 +651,24 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             [0x76caff, 0xff773e, ACC, ACC][a.prefs.v[6]],
         );
     } else if let Some(page) = a.page {
+        let accent = if light {
+            0x225ac6
+        } else {
+            [0x82d6ff, 0xffac80, 0xaac4ff, 0xaac4ff][a.prefs.v[6]]
+        };
+        let bg = if light { 0xf4f6fa } else { 0x15161a };
+        let base = if light { 0xffffff } else { 0x222429 };
+        let field = if light { 0xffffff } else { 0x1c1e23 };
+        let active = if light { 0xdce8ff } else { 0x303a50 };
+        let line = if light { 0xe1e5ed } else { 0x33363e };
         s.rect([0, t, w, h - t], 0, bg);
         let side = if w < 830 { 184 } else { 216 };
-        s.rect([0, t, side, h - t], 0, base);
+        s.rect(
+            [0, t, side, h - t],
+            0,
+            if light { 0xffffff } else { 0x1c1d22 },
+        );
+        s.rect([side - 1, t, 1, h - t], 0, line);
         let sy = t + 22;
         s.text(
             [54, sy, side - 64, 30],
@@ -663,15 +683,18 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             false,
         );
         s.list.push(Item::Image([21, sy + 2, 27, 24], "mark"));
-        let step = ((h - t - 91) / 14).clamp(21, 35);
+        let step = ((h - t - 99) / 14).clamp(21, 41);
         for (j, p) in [
-            MENU, BOOK, HIST, DOWNLOADS, READING, SETS, SHIELD, GENERAL, LOOK, SMART, PRIV, SITES,
-            FILES, ABOUT,
+            GENERAL, LOOK, SMART, PRIV, SITES, FILES, ABOUT, MENU, BOOK, HIST, DOWNLOADS, READING,
+            SETS, SHIELD,
         ]
         .iter()
         .enumerate()
         {
-            let y = sy + 49 + j as i32 * step;
+            let y = sy + 49 + j as i32 * step + if j >= 7 { 16 } else { 0 };
+            if j == 7 {
+                s.rect([20, y - 9, side - 40, 1], 0, line);
+            }
             let b = [12, y, side - 24, step - 2];
             if page == *p || (page == RULES && *p == SHIELD) {
                 s.rect(b, 8, active)
@@ -713,7 +736,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 } else {
                     PAGES[*p]
                 },
-                13,
+                if side < 200 { 13 } else { 14 },
                 if selected { 600 } else { 400 },
                 if page == *p || (page == RULES && *p == SHIELD) {
                     accent
@@ -725,16 +748,19 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         }
         let bw = (w - side - 58).min(820);
         let bx = side + (w - side - bw) / 2;
+        let searching = page <= ABOUT && !a.filter.is_empty();
         s.text(
             [bx, sy, bw - 42, 38],
-            if page == ADD && a.edit_pin.is_some() {
+            if searching {
+                "Результаты поиска"
+            } else if page == ADD && a.edit_pin.is_some() {
                 "Изменить ярлык"
             } else if page == ADD && a.from == Some(GENERAL) {
                 "Домашний сайт"
             } else {
                 PAGES[page]
             },
-            22,
+            26,
             600,
             ink,
             false,
@@ -751,8 +777,10 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             );
         } else {
             let mut rows: Vec<(String, String, Act)> = vec![];
-            let searching = page <= ABOUT && !a.filter.is_empty();
             for (i, (name, group, opts, _)) in OPTS.iter().enumerate() {
+                if cfg!(feature = "preview") && i == 29 {
+                    continue;
+                }
                 if if searching {
                     name.to_lowercase().contains(&a.filter)
                         || opts.iter().any(|s| s.to_lowercase().contains(&a.filter))
@@ -783,11 +811,23 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     "Сохранение файлов и перенос закладок",
                     "Версия браузера и обновления",
                 ][page];
-                s.text([bx, sy + 42, bw, 23], hint, 13, 400, dim, false);
+                let count = format!("Найдено настроек во всех разделах — {}", rows.len());
+                s.text(
+                    [bx, sy + 42, bw, 23],
+                    if searching { &count } else { hint },
+                    14,
+                    400,
+                    dim,
+                    false,
+                );
                 y += 26;
             }
             if page <= ABOUT {
-                s.rect([bx, y, bw, 39], 10, if light { 0xd2d8e1 } else { 0x35353c });
+                s.rect(
+                    [bx, y, bw, 39],
+                    10,
+                    if a.finder_focus { accent } else { line },
+                );
                 s.rect([bx + 1, y + 1, bw - 2, 37], 9, field);
                 s.glyph(bx + 21, y + 19, 18, icons::SEARCH, dim);
                 s.field = Some(([bx + 40, y + 9, bw - 56, 22], field, ink));
@@ -884,7 +924,11 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         concat!(env!("CARGO_PKG_VERSION"), "  /  Windows x64"),
                         99,
                     );
-                    push("Проверить обновления", &a.status, 20);
+                    if cfg!(feature = "preview") {
+                        push("Тестовая сборка", "Отдельный профиль · Без обновлений", 99);
+                    } else {
+                        push("Проверить обновления", &a.status, 20);
+                    }
                     push("NOIVARD Studio", "Репозиторий на GitHub", 22);
                     push("Интерфейс", "Rust + Win32", 99);
                     push("От запуска кода до отрисовки", &a.timing, 99);
@@ -971,14 +1015,14 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 _ => {}
             }
             let rh = if page <= ABOUT {
-                64
+                70
             } else if w < 850 || matches!(page, HIST | BOOK | TABS) {
                 54
             } else {
                 50
             };
-            let cap = ((h - y - 48) / rh).max(1) as usize;
-            s.maxscroll = rows.len().saturating_sub(cap);
+            let view = s.begin_list(a, [bx, y, bw, h - y - 14], rows.len(), rh as usize);
+            y = view.y;
             if rows.is_empty() {
                 s.text(
                     [bx, y, bw, 45],
@@ -995,34 +1039,61 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     false,
                 )
             }
-            for (label, value, act) in rows.iter().skip(a.scroll.min(s.maxscroll)).take(cap) {
-                let b = [bx, y, bw, rh - if page <= ABOUT { 6 } else { 1 }];
-                s.rect(
-                    b,
-                    10,
-                    if page <= ABOUT && s.hits.len() as i32 == a.hover {
-                        active
+            for (idx, (label, value, act)) in
+                rows.iter().enumerate().skip(view.start).take(view.count)
+            {
+                let b = [bx, y, bw, rh - 1];
+                if page <= ABOUT {
+                    let first = idx == 0;
+                    let last = idx + 1 == rows.len();
+                    let fill = if *act != Act::Do(99) && s.hits.len() as i32 == a.hover {
+                        if light {
+                            0xeff4fc
+                        } else {
+                            0x2c3039
+                        }
                     } else {
                         base
-                    },
-                );
+                    };
+                    s.rect([bx, y, bw, rh], if first || last { 14 } else { 0 }, fill);
+                    if first && !last {
+                        s.rect([bx, y + rh - 16, bw, 16], 0, fill);
+                    }
+                    if last && !first {
+                        s.rect([bx, y, bw, 16], 0, fill);
+                    }
+                    if !last {
+                        s.rect([bx + 18, y + rh - 1, bw - 36, 1], 0, line);
+                    }
+                } else {
+                    s.rect(b, 10, base);
+                }
                 if *act != Act::Do(99) {
-                    s.hitbox(b, *act, a)
+                    if page <= ABOUT {
+                        s.hits.push((b, *act));
+                    } else {
+                        s.hitbox(b, *act, a)
+                    }
                 }
                 if let Act::Set(i) = *act {
                     let toggle = OPTS[i].2.is_empty();
                     let width = if toggle {
-                        38
+                        42
                     } else {
-                        (bw * 39 / 100).clamp(170, 254)
+                        (bw * 36 / 100).clamp(152, 242)
                     };
-                    let x = bx + bw - width - 14;
+                    let x = bx + bw - width - 18;
                     let cy = y + rh / 2;
                     s.text(
-                        [bx + 15, y + 5, x - bx - 23, 27],
+                        [
+                            bx + 18,
+                            if w >= 850 { y + 9 } else { cy - 14 },
+                            x - bx - 26,
+                            28,
+                        ],
                         label,
-                        14,
-                        500,
+                        if w >= 850 { 15 } else { 14 },
+                        600,
                         ink,
                         false,
                     );
@@ -1035,7 +1106,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         8 => "На стартовой странице",
                         9 => "Ярлыки сайтов на новой вкладке",
                         10 => "Под адресной строкой",
-                        11 => "Освобождает память неактивных страниц",
+                        11 => "При выгрузке можно потерять текст в формах",
                         14 => "Сохранять посещённые страницы локально",
                         15 => "Блокировать запросы по спискам доменов",
                         26 => "Выбирать папку перед каждой загрузкой",
@@ -1070,9 +1141,9 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     };
                     if w >= 850 {
                         s.text(
-                            [bx + 15, y + 32, x - bx - 23, 22],
-                            hint,
-                            12,
+                            [bx + 18, y + 35, x - bx - 26, 23],
+                            if searching { PAGES[OPTS[i].1] } else { hint },
+                            13,
                             400,
                             dim,
                             false,
@@ -1081,8 +1152,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     if toggle {
                         let on = a.prefs.v[i] > 0;
                         s.rect(
-                            [x, cy - 10, 38, 20],
-                            10,
+                            [x, cy - 11, 42, 22],
+                            11,
                             if on {
                                 accent
                             } else if light {
@@ -1092,9 +1163,9 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                             },
                         );
                         s.rect(
-                            [x + if on { 21 } else { 3 }, cy - 7, 14, 14],
-                            7,
-                            if on { base } else { 0xffffff },
+                            [x + if on { 23 } else { 3 }, cy - 8, 16, 16],
+                            8,
+                            if on && !light { bg } else { 0xffffff },
                         );
                     } else {
                         s.rect(
@@ -1110,7 +1181,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         s.text(
                             [x + 11, cy - 14, width - 39, 28],
                             value,
-                            13,
+                            14,
                             400,
                             ink,
                             false,
@@ -1154,35 +1225,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 }
                 y += rh;
             }
-            if s.maxscroll > 0 {
-                for (j, d) in [-1, 1].iter().enumerate() {
-                    let b = [bx + bw - 92 + j as i32 * 47, h - 42, 44, 29];
-                    s.rect(
-                        b,
-                        10,
-                        if page <= ABOUT && s.hits.len() as i32 == a.hover {
-                            active
-                        } else {
-                            base
-                        },
-                    );
-                    s.hitbox(b, Act::Scroll(*d), a);
-                    s.text(b, if j == 0 { "↑" } else { "↓" }, 18, 400, ink, true)
-                }
-                s.text(
-                    [bx, h - 42, bw - 110, 30],
-                    &format!(
-                        "{}–{}  /  {}",
-                        a.scroll.min(s.maxscroll) + 1,
-                        (a.scroll.min(s.maxscroll) + cap).min(rows.len()),
-                        rows.len()
-                    ),
-                    12,
-                    400,
-                    dim,
-                    false,
-                )
-            }
+            s.end_list(a, view);
         }
     }
 
@@ -1343,11 +1386,10 @@ fn downloads_panel(
         );
         return;
     }
-    let cap = ((h - 102) / 88).max(1) as usize;
-    s.maxscroll = entries.len().saturating_sub(cap);
-    let start = a.scroll.min(s.maxscroll);
+    let view = s.begin_list(a, [x, y + 54, w, h - 102], entries.len(), 88);
+    let (start, cap) = (view.start, view.count);
     for (i, e) in entries.iter().skip(start).take(cap).enumerate() {
-        let y = y + 54 + i as i32 * 88;
+        let y = view.y + i as i32 * 88;
         let (main, extra) = e.actions();
         let color = match e.state {
             State::Running => highlight,
@@ -1422,6 +1464,7 @@ fn downloads_panel(
         s.hitbox(b, Act::Transfer(e.id, extra), a);
         s.glyph(b[0] + 15, y + 21, 16, icons::CLOSE, dim)
     }
+    s.end_list(a, view);
     let footer = y + h - 43;
     s.text(
         [x, footer, w - 110, 29],
@@ -1441,12 +1484,4 @@ fn downloads_panel(
         dim,
         false,
     );
-    if s.maxscroll > 0 {
-        for (j, d) in [-1, 1].into_iter().enumerate() {
-            let b = [x + w - 92 + j as i32 * 48, footer, 44, 29];
-            s.rect(b, 8, base);
-            s.hitbox(b, Act::Scroll(d), a);
-            s.text(b, if d < 0 { "↑" } else { "↓" }, 17, 500, ink, true)
-        }
-    }
 }

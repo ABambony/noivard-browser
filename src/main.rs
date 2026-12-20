@@ -110,7 +110,7 @@ const OPTS: [(&str, usize, &[&str], usize); 39] = [
         "Выгрузка вкладок через",
         SMART,
         &["Никогда", "2 мин", "5 мин", "15 мин", "30 мин"],
-        3,
+        0,
     ),
     ("Приостанавливать фоновые вкладки", SMART, &[], 1),
     ("Защищать вкладки со звуком", SMART, &[], 1),
@@ -308,6 +308,8 @@ struct Prefs {
     folder: String,
     session: Vec<Link>,
     tab_flags: Vec<(bool, bool)>,
+    tab_zoom: Vec<i32>,
+    layout: Option<([usize; 2], i32)>,
     selected: usize,
 }
 impl Default for Prefs {
@@ -332,6 +334,8 @@ impl Default for Prefs {
             folder: String::new(),
             session: vec![],
             tab_flags: vec![],
+            tab_zoom: vec![],
+            layout: None,
             selected: 0,
         }
     }
@@ -388,6 +392,12 @@ impl Prefs {
                 s += &format!("F\t{i}\t{}\n", *pinned as u8 + 2 * (*muted as u8))
             }
         }
+        for (i, z) in self.tab_zoom.iter().enumerate() {
+            s += &format!("Z\t{i}\t{z}\n");
+        }
+        if let Some(([left, right], ratio)) = self.layout {
+            s += &format!("L\t{left}\t{right}\t{ratio}\n");
+        }
         s
     }
     fn decode(s: &str) -> Self {
@@ -415,6 +425,22 @@ impl Prefs {
                 }
                 "D" => p.folder = clean(k),
                 "A" => p.selected = k.parse().unwrap_or(0),
+                "Z" => {
+                    if let (Ok(i), Ok(z)) = (k.parse::<usize>(), val.parse::<i32>()) {
+                        if let Some(zoom) = p.tab_zoom.get_mut(i) {
+                            *zoom = z.clamp(30, 400);
+                        }
+                    }
+                }
+                "L" => {
+                    if let (Ok(left), Ok(right), Some(ratio)) = (
+                        k.parse::<usize>(),
+                        val.parse::<usize>(),
+                        a.next().and_then(|s| s.parse::<i32>().ok()),
+                    ) {
+                        p.layout = Some(([left, right], ratio.clamp(20, 80)));
+                    }
+                }
                 "F" => {
                     if let (Ok(i), Ok(f)) = (k.parse::<usize>(), val.parse::<u8>()) {
                         if let Some(flags) = p.tab_flags.get_mut(i) {
@@ -437,6 +463,7 @@ impl Prefs {
                         "V" if p.history.len() < 500 => p.history.push(l),
                         "T" => {
                             p.session.push(l);
+                            p.tab_zoom.push(ZOOMS[p.v[19]]);
                             p.tab_flags.push((false, false))
                         }
                         _ => {}
@@ -445,6 +472,9 @@ impl Prefs {
                 _ => {}
             }
         }
+        p.layout = p.layout.filter(|([l, r], _)| {
+            l != r && *l < p.session.len() && *r < p.session.len() && [*l, *r].contains(&p.selected)
+        });
         p
     }
 }
@@ -527,7 +557,7 @@ struct App {
     edit_pin: Option<usize>,
     scroll: usize,
     first: usize,
-    closed: Vec<Link>,
+    closed: Vec<(usize, library::SavedTab)>,
     filter: String,
     notice: String,
     until: Instant,
@@ -600,12 +630,21 @@ impl App {
         if !private && a.prefs.v[1] == 1 {
             for (i, link) in a.prefs.session.clone().into_iter().enumerate() {
                 a.add(link, false);
+                if let Some(&zoom) = a.prefs.tab_zoom.get(i) {
+                    a.tabs[i].zoom = zoom;
+                }
                 if let Some(&(pinned, muted)) = a.prefs.tab_flags.get(i) {
                     a.tabs[i].pinned = pinned;
                     a.tabs[i].muted = muted
                 }
             }
-            a.at = a.prefs.selected.min(a.tabs.len().saturating_sub(1))
+            a.at = a.prefs.selected.min(a.tabs.len().saturating_sub(1));
+            if let Some((pair, ratio)) = a.prefs.layout {
+                if pair.contains(&a.at) && pair.iter().all(|&i| i < a.tabs.len()) {
+                    a.split = Some(pair.map(|i| a.tabs[i].id));
+                    a.ratio = ratio;
+                }
+            }
         }
         if a.tabs.is_empty() {
             let link = if !private && a.prefs.v[1] == 2 {
@@ -625,6 +664,46 @@ impl App {
         if select {
             self.select(self.tabs.len() - 1)
         }
+    }
+    fn remember_closed(&mut self, index: usize, tab: Tab) {
+        if !web(&tab.link.url) {
+            return;
+        }
+        if self.closed.len() >= 24 {
+            self.closed.remove(0);
+        }
+        self.closed.push((
+            index,
+            library::SavedTab {
+                link: tab.link,
+                zoom: tab.zoom,
+                pinned: tab.pinned,
+                muted: tab.muted,
+            },
+        ));
+    }
+    fn reopen(&mut self) -> bool {
+        let Some((index, saved)) = self.closed.pop() else {
+            return false;
+        };
+        let boundary = self.tabs.iter().take_while(|t| t.pinned).count();
+        let at = if saved.pinned {
+            index.min(boundary)
+        } else {
+            index.clamp(boundary, self.tabs.len())
+        };
+        self.next += 1;
+        let mut tab = Tab::new(self.next, saved.zoom);
+        tab.link = saved.link;
+        tab.pinned = saved.pinned;
+        tab.muted = saved.muted;
+        let current = self.at;
+        self.tabs.insert(at, tab);
+        if at <= current {
+            self.at += 1;
+        }
+        self.select(at);
+        true
     }
     fn move_tab(&mut self, i: usize, j: usize) {
         if i >= self.tabs.len()
@@ -662,15 +741,30 @@ impl App {
         }
         self.prefs.session.clear();
         self.prefs.tab_flags.clear();
+        self.prefs.tab_zoom.clear();
+        self.prefs.layout = None;
         self.prefs.selected = 0;
         if self.prefs.v[1] == 1 {
+            let mut sides = [None; 2];
             for (i, t) in self.tabs.iter().enumerate() {
                 if web(&t.link.url) {
+                    if let Some(side) = self
+                        .split
+                        .and_then(|pair| pair.iter().position(|&id| id == t.id))
+                    {
+                        sides[side] = Some(self.prefs.session.len());
+                    }
+                    self.prefs.tab_zoom.push(t.zoom);
                     if i == self.at {
                         self.prefs.selected = self.prefs.session.len()
                     }
                     self.prefs.session.push(t.link.clone());
                     self.prefs.tab_flags.push((t.pinned, t.muted));
+                }
+            }
+            if let [Some(l), Some(r)] = sides {
+                if self.split.is_some_and(|pair| pair.contains(&self.tab().id)) {
+                    self.prefs.layout = Some(([l, r], self.ratio));
                 }
             }
         }

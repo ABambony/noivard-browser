@@ -144,6 +144,7 @@ extern "system" {
     fn GetMonitorInfoW(h: H, p: *mut Monitor) -> i32;
     fn LoadIconW(i: H, id: W) -> H;
     fn LoadCursorW(i: H, id: W) -> H;
+    fn KillTimer(h: H, id: usize) -> i32;
     fn SetTimer(h: H, id: usize, time: u32, f: H) -> usize;
     fn SetWindowTextW(h: H, t: W) -> i32;
     fn GetWindowTextW(h: H, s: *mut u16, n: i32) -> i32;
@@ -165,6 +166,9 @@ extern "system" {
 }
 #[link(name = "gdi32")]
 extern "system" {
+    fn SaveDC(dc: H) -> i32;
+    fn RestoreDC(dc: H, saved: i32) -> i32;
+    fn IntersectClipRect(dc: H, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn CreateCompatibleDC(dc: H) -> H;
     fn CreateCompatibleBitmap(dc: H, w: i32, h: i32) -> H;
     fn DeleteDC(dc: H) -> i32;
@@ -226,6 +230,8 @@ pub enum Event {
     Move,
     Click(i32, i32, u32),
     Wheel(i32),
+    ScrollFrame,
+    ScrollKey(i32),
     Enter(H),
     Esc,
     Change,
@@ -253,7 +259,7 @@ pub fn signal(e: Event) {
     }
 }
 fn px(x: i32) -> i32 {
-    SCALE.with(|s| (x * s.get() + 48) / 96)
+    SCALE.with(|s| (x * s.get() + 48 * x.signum()) / 96)
 }
 fn dp(x: i32) -> i32 {
     SCALE.with(|s| x * 96 / s.get())
@@ -286,6 +292,13 @@ unsafe fn draw_items(d: H, items: &[Item]) {
     SetBkMode(d, 1);
     for item in items {
         match item {
+            Item::Clip([x, y, w, h]) => {
+                SaveDC(d);
+                IntersectClipRect(d, px(*x), px(*y), px(x + w), px(y + h));
+            }
+            Item::EndClip => {
+                RestoreDC(d, -1);
+            }
             Item::Glyph(r, path, col) => graphics::glyph(d, r.map(px), path, *col),
             Item::Favicon(r, pic) => pic.draw(d, r.map(px)),
             Item::Image(r, name) => graphics::draw(d, name, r.map(px)),
@@ -294,12 +307,20 @@ unsafe fn draw_items(d: H, items: &[Item]) {
                 let rr = px(*rad * 2);
                 if rr == 0 {
                     Rectangle(d, px(*x), px(*y), px(x + w) + 1, px(y + b) + 1);
-                } else {
+                } else if !graphics::rounded(
+                    d,
+                    [px(*x), px(*y), px(x + w) - px(*x), px(y + b) - px(*y)],
+                    px(*rad),
+                    *col,
+                ) {
                     RoundRect(d, px(*x), px(*y), px(x + w), px(y + b), rr, rr);
                 }
             }
             Item::Text([x, y, w, b], v, z, wt, col, center) => {
                 SelectObject(d, font(*z, *wt));
+                if graphics::label(d, [px(*x), px(*y), px(*w), px(*b)], v, *col, *center) {
+                    continue;
+                }
                 SetTextColor(d, rgb(*col));
                 let mut area = Rect {
                     l: px(*x),
@@ -454,11 +475,12 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
         2 => PostQuitMessage(0),
         5 => signal(Event::Resize),
         3 => signal(Event::Move),
+        0x113 if w == 2 => signal(Event::ScrollFrame),
         0x113 => signal(Event::Tick),
         0x201 | 0x204 | 0x207 => signal(Event::Click(dp(x), dp(y), m)),
         0x202 | 0x215 => signal(Event::Release),
         0x200 => signal(Event::Mouse(dp(x), dp(y))),
-        0x20a => signal(Event::Wheel(if (w >> 16) as i16 > 0 { -1 } else { 1 })),
+        0x20a => signal(Event::Wheel(-((w >> 16) as i16 as i32))),
         _ => return DefWindowProcW(h, m, w, l),
     }
     0
@@ -528,6 +550,16 @@ pub unsafe fn pump(keys: bool) -> bool {
         && matches!(m.m, 0x100 | 0x104)
         && (ED.with(Cell::get).contains(&m.hw) || HOST.with(Cell::get) == m.hw)
     {
+        if matches!(m.w, 33..=36 | 38 | 40)
+            && GetKeyState(17) >= 0
+            && GetKeyState(18) >= 0
+            && (HOST.with(Cell::get) == m.hw
+                || (matches!(m.w, 33 | 34 | 38 | 40) && ED.with(Cell::get)[1] == m.hw))
+            && SCENE.with(|s| s.borrow().as_ref().is_some_and(|s| s.bar.is_some()))
+        {
+            signal(Event::ScrollKey(m.w as i32));
+            return true;
+        }
         if m.w == 9
             && GetKeyState(17) >= 0
             && ED.with(Cell::get)[1..].contains(&m.hw)
@@ -704,6 +736,8 @@ pub(super) fn pane_bounds(a: &App, id: usize, mut r: Rect) -> Rect {
 struct Frame {
     tips: tips::Tips,
     dividing: bool,
+    scroll_grab: Option<i32>,
+    scroll_target: Option<usize>,
     h: H,
     ed: [H; 3],
     transfers: HashMap<u64, web::Operation>,
@@ -806,7 +840,7 @@ impl Frame {
                     0x30,
                     font(
                         if i == 0 {
-                            13
+                            14
                         } else if mode == 101 {
                             16
                         } else {
@@ -915,6 +949,27 @@ impl Frame {
             }
         }
     }
+    unsafe fn wake_layout(&mut self, a: &mut App) {
+        self.wake(a);
+        let Some(ids) = a.split.filter(|pair| pair.contains(&a.tab().id)) else {
+            return;
+        };
+        let other = if ids[0] == a.tab().id { ids[1] } else { ids[0] };
+        if let Some(i) = a
+            .tabs
+            .iter()
+            .position(|t| t.id == other && !t.live && !t.crashed)
+        {
+            let url = a.tabs[i].link.url.clone();
+            if self.web.create(other, a) && self.web.navigate(other, &url) {
+                a.tabs[i].live = true;
+                a.tabs[i].busy = true;
+            } else {
+                a.split = None;
+                a.note("Вторую страницу можно открыть из вкладок");
+            }
+        }
+    }
     unsafe fn fullscreen(&mut self, a: &mut App) {
         if !a.full {
             self.wasmax = IsZoomed(self.h) != 0;
@@ -958,6 +1013,10 @@ impl Frame {
     }
 
     fn check(&mut self, a: &mut App, manual: bool) {
+        if cfg!(feature = "preview") {
+            a.status = "Тестовая сборка без автообновлений".into();
+            return;
+        }
         if a.private {
             a.status = "Доступно в обычном окне".into();
             return;
@@ -1013,6 +1072,7 @@ impl Frame {
             return true;
         }
         if !a.private
+            && !cfg!(feature = "preview")
             && a.prefs.v[29] > 0
             && self.download.is_none()
             && self.checking.is_none()
@@ -1086,8 +1146,7 @@ impl Frame {
                 a.page = None
             }
             3 => {
-                if let Some(l) = a.closed.pop() {
-                    a.add(l, true);
+                if a.reopen() {
                     self.wake(a)
                 } else {
                     a.note("Нет закрытых вкладок")
@@ -1493,7 +1552,7 @@ impl Frame {
                 } else {
                     i.min(n - 1)
                 });
-                self.wake(a)
+                self.wake_layout(a)
             }
             Act::New => {
                 a.add(Link::new("Новая вкладка", ""), true);
@@ -1518,12 +1577,7 @@ impl Frame {
                         a.split = None
                     }
                     self.web.remove(t.id);
-                    if web(&t.link.url) {
-                        a.closed.push(t.link);
-                        if a.closed.len() > 24 {
-                            a.closed.remove(0);
-                        }
-                    }
+                    a.remember_closed(i, t);
                     if a.tabs.is_empty() {
                         a.add(Link::new("Новая вкладка", ""), true)
                     } else {
@@ -1596,7 +1650,6 @@ impl Frame {
                     }
                 }
             }
-            Act::Scroll(v) => a.scroll = a.scroll.saturating_add_signed(v as isize),
             Act::Set(i) => {
                 popup::LIGHT.with(|v| v.set(a.prefs.v[5] != 0));
                 let opts = OPTS[i].2;
@@ -1636,6 +1689,25 @@ impl Frame {
         }
         true
     }
+    unsafe fn stop_scroll(&mut self) {
+        if self.scroll_target.take().is_some() {
+            KillTimer(self.h, 2);
+        }
+    }
+    unsafe fn scroll_to(&mut self, a: &mut App, offset: usize) {
+        let mut r = Rect::default();
+        GetClientRect(self.h, &mut r);
+        if r.r < 1 || r.b < 1 || a.page.is_none() {
+            return;
+        }
+        a.scroll = offset;
+        a.hover = -1;
+        let scene = render(a, dp(r.r), dp(r.b));
+        a.scroll = offset.min(scene.maxscroll);
+        self.tips.sync(a, &scene);
+        SCENE.with(|s| s.replace(Some(scene)));
+        InvalidateRect(self.h, std::ptr::null(), 0);
+    }
     unsafe fn run(&mut self, a: &mut App) {
         loop {
             let next = QUEUE.with(|q| q.borrow_mut().pop_front());
@@ -1647,13 +1719,25 @@ impl Frame {
             };
             let mut focus = false;
             let mut save = false;
+            if matches!(
+                e,
+                Event::Key(_)
+                    | Event::Esc
+                    | Event::Change
+                    | Event::Resize
+                    | Event::Click(..)
+                    | Event::Enter(_)
+            ) {
+                self.stop_scroll();
+            }
             match e {
                 Event::PaneFocus(id) => {
                     if id == a.tab().id || !a.pair().is_some_and(|pair| pair.contains(&id)) {
                         continue;
                     }
                     if let Some(i) = a.tabs.iter().position(|t| t.id == id) {
-                        a.select(i)
+                        a.select(i);
+                        save = true;
                     }
                 }
                 Event::Resize => {
@@ -1777,7 +1861,6 @@ impl Frame {
                     focus = !matches!(
                         act,
                         Act::Transfer(..)
-                            | Act::Scroll(_)
                             | Act::Set(_)
                             | Act::Del(..)
                             | Act::Mark(..)
@@ -1796,15 +1879,19 @@ impl Frame {
                             | Act::CopyAddress
                             | Act::Collapse
                             | Act::Do(6 | 26)
-                            | Act::Scroll(_)
                             | Act::Min
                             | Act::Max
                             | Act::Panel(_)
                     );
                 }
                 Event::Release => {
+                    if self.scroll_grab.take().is_some() {
+                        ReleaseCapture();
+                        continue;
+                    }
                     if self.dividing {
                         self.dividing = false;
+                        a.save();
                         ReleaseCapture();
                         continue;
                     }
@@ -1815,6 +1902,12 @@ impl Frame {
                     continue;
                 }
                 Event::Mouse(x, y) => {
+                    if let Some(grab) = self.scroll_grab {
+                        if let Some(bar) = SCENE.with(|s| s.borrow().as_ref().and_then(|s| s.bar)) {
+                            self.scroll_to(a, bar.offset(y, grab));
+                        }
+                        continue;
+                    }
                     if self.dividing {
                         let mut rect = Rect::default();
                         GetClientRect(self.h, &mut rect);
@@ -1854,10 +1947,65 @@ impl Frame {
                     InvalidateRect(self.h, std::ptr::null(), 0);
                     continue;
                 }
+                Event::ScrollFrame => {
+                    let Some(target) = self.scroll_target else {
+                        continue;
+                    };
+                    let distance = target as isize - a.scroll as isize;
+                    let next = if distance.abs() <= 3 {
+                        target
+                    } else {
+                        a.scroll.saturating_add_signed(distance * 2 / 5)
+                    };
+                    let previous = a.scroll;
+                    self.scroll_to(a, next);
+                    if a.scroll == target || a.scroll == previous {
+                        self.stop_scroll();
+                    }
+                    continue;
+                }
+                Event::ScrollKey(k) => {
+                    if let Some(bar) = SCENE.with(|s| s.borrow().as_ref().and_then(|s| s.bar)) {
+                        self.stop_scroll();
+                        let delta = match k {
+                            33 => -bar.page(),
+                            34 => bar.page(),
+                            35 => i32::MAX,
+                            36 => i32::MIN,
+                            38 => -40,
+                            _ => 40,
+                        };
+                        self.scroll_to(
+                            a,
+                            a.scroll.saturating_add_signed(delta as isize).min(bar.max),
+                        );
+                    }
+                    continue;
+                }
                 Event::Wheel(d) => {
                     if a.page.is_some() {
-                        a.scroll = a.scroll.saturating_add_signed((d * 2) as isize)
+                        if self.scroll_grab.is_some() {
+                            continue;
+                        }
+                        if let Some(bar) = SCENE.with(|s| s.borrow().as_ref().and_then(|s| s.bar)) {
+                            let target = self
+                                .scroll_target
+                                .unwrap_or(a.scroll)
+                                .saturating_add_signed(d as isize)
+                                .min(bar.max);
+                            // Precision touchpads supply their own inertia.
+                            if d.abs() < 120
+                                || (self.scroll_target.is_none() && SetTimer(self.h, 2, 16, 0) == 0)
+                            {
+                                self.stop_scroll();
+                                self.scroll_to(a, target);
+                            } else {
+                                self.scroll_target = Some(target);
+                            }
+                        }
+                        continue;
                     } else {
+                        let d = d.signum();
                         let mut pt = Point::default();
                         let mut rc = Rect::default();
                         GetCursorPos(&mut pt);
@@ -1875,6 +2023,21 @@ impl Frame {
                     }
                 }
                 Event::Click(x, y, m) => {
+                    if let Some(bar) = SCENE
+                        .with(|s| s.borrow().as_ref().and_then(|s| s.bar))
+                        .filter(|b| inside(b.track, x, y))
+                    {
+                        if m == 0x201 {
+                            SetFocus(self.h);
+                            if (bar.top..bar.top + bar.thumb).contains(&y) {
+                                self.scroll_grab = Some(y - bar.top);
+                                SetCapture(self.h);
+                            } else {
+                                signal(Event::ScrollKey(if y < bar.top { 33 } else { 34 }));
+                            }
+                        }
+                        continue;
+                    }
                     let act = SCENE.with(|c| {
                         c.borrow()
                             .as_ref()
@@ -1962,8 +2125,13 @@ impl Frame {
                                             },
                                         ) {
                                             let t = a.tabs.remove(i);
-                                            for t in a.tabs.drain(..) {
-                                                self.web.remove(t.id)
+                                            for (j, closed) in std::mem::take(&mut a.tabs)
+                                                .into_iter()
+                                                .enumerate()
+                                                .rev()
+                                            {
+                                                self.web.remove(closed.id);
+                                                a.remember_closed(j + usize::from(j >= i), closed);
                                             }
                                             a.split = None;
                                             a.tabs.push(t);
@@ -2106,7 +2274,7 @@ impl Frame {
                         continue;
                     }
                     if e == self.ed[1] && a.page == Some(TABS) {
-                        if let Some((i, _)) = a.matching_tabs().nth(a.scroll) {
+                        if let Some((i, _)) = a.matching_tabs().nth(a.scroll / 54) {
                             signal(Event::Key(Act::Tab(i)))
                         }
                         continue;
@@ -2141,6 +2309,7 @@ impl Frame {
                         (a.tab().zoom + d * 10).clamp(30, 400)
                     };
                     a.tabs[a.at].zoom = z;
+                    save = true;
                     a.note(&format!("Масштаб: {z}%"))
                 }
                 Event::Tools => {
@@ -2203,7 +2372,7 @@ impl SHBrowse {
     }
 }
 pub unsafe fn start() {
-    if !installed() {
+    if !cfg!(feature = "preview") && !installed() {
         MessageBoxW(
             0,
             wide("Установите браузер через NOIVARD-Setup.exe.").as_ptr(),
@@ -2279,7 +2448,9 @@ pub unsafe fn start() {
         return;
     };
     let legacy = PathBuf::from(&root).join("ValeBrowser");
-    let dir = if legacy.join("profile.txt").exists() {
+    let dir = if cfg!(feature = "preview") {
+        PathBuf::from(&root).join("NOIVARD Studio").join("Preview")
+    } else if legacy.join("profile.txt").exists() {
         legacy
     } else {
         PathBuf::from(root).join("NOIVARD Studio").join("Browser")
@@ -2296,6 +2467,9 @@ pub unsafe fn start() {
         return;
     };
     if private {
+        prefs.layout = None;
+        prefs.tab_zoom.clear();
+        prefs.tab_flags.clear();
         prefs.history.clear();
         prefs.session.clear();
         prefs.v[14] = 0;
@@ -2318,6 +2492,8 @@ pub unsafe fn start() {
     let mut f = Frame {
         tips: tips::Tips::new(h),
         dividing: false,
+        scroll_grab: None,
+        scroll_target: None,
         h,
         ed,
         web: Engine::new(h),
@@ -2338,10 +2514,10 @@ pub unsafe fn start() {
     a.timing = format!("{:.2} мс", since.elapsed().as_secs_f64() * 1000.);
     SetTimer(h, 1, 1000, 0);
     if !a.home() {
-        f.wake(&mut a);
+        f.wake_layout(&mut a);
         f.show(&mut a, true)
     }
-    if !private {
+    if !private && !cfg!(feature = "preview") {
         update::cleanup()
     }
     f.run(&mut a);

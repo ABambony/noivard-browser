@@ -107,11 +107,15 @@ impl Prefs {
         if self.session == old.session
             && self.selected == old.selected
             && self.tab_flags == old.tab_flags
+            && self.tab_zoom == old.tab_zoom
+            && self.layout == old.layout
             && self.v[1] == 1
         {
             self.session = other.session;
             self.selected = other.selected;
             self.tab_flags = other.tab_flags;
+            self.tab_zoom = other.tab_zoom;
+            self.layout = other.layout;
         }
         merge_links(&mut self.stars, &old.stars, other.stars);
         merge_links(&mut self.history, &old.history, other.history);

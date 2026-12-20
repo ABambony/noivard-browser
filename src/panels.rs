@@ -251,13 +251,12 @@ pub(super) fn render(
         s.text([x, mid - 8, w, 25], title, 17, 600, ink, true);
         s.text([x, mid + 20, w, 21], hint, 13, 400, dim, true);
     }
-    let cap = ((y + h - row_y - 48) / 68).max(1) as usize;
-    s.maxscroll = rows.len().saturating_sub(cap);
-    let start = a.scroll.min(s.maxscroll);
+    let view = s.begin_list(a, [x, row_y, w, y + h - row_y - 48], rows.len(), 68);
+    let (start, cap) = (view.start, view.count);
     for (j, (title, subtitle, open, mark, del, badge)) in
         rows.iter().skip(start).take(cap).enumerate()
     {
-        let y = row_y + 68 * j as i32;
+        let y = view.y + 68 * j as i32;
         let b = [x, y, w, 61];
         s.rect(b, 11, base);
         if let Some(act) = open {
@@ -320,6 +319,7 @@ pub(super) fn render(
             s.text([right - 67, y, 60, 61], badge, 16, 600, green, true)
         }
     }
+    s.end_list(a, view);
     let bottom = y + h - 41;
     let foot = if a.private && matches!(page, READING | SETS) {
         "Только в этом приватном окне".to_string()
@@ -338,12 +338,4 @@ pub(super) fn render(
         )
     };
     s.text([x, bottom, w - 105, 28], &foot, 12, 400, dim, false);
-    if s.maxscroll > 0 {
-        for (j, d) in [-1, 1].into_iter().enumerate() {
-            let b = [right - 92 + j as i32 * 48, bottom, 44, 29];
-            s.rect(b, 8, base);
-            s.hitbox(b, Act::Scroll(d), a);
-            s.text(b, if d < 0 { "↑" } else { "↓" }, 17, 500, ink, true)
-        }
-    }
 }

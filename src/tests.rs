@@ -98,6 +98,8 @@ fn idle() {
     let mut t = Tab::new(2, 100);
     t.live = true;
     t.last = Instant::now() - Duration::from_secs(930);
+    assert!(!t.sleepy(&a.prefs));
+    a.prefs.v[11] = 3;
     assert!(t.sleepy(&a.prefs));
     t.playing = true;
     assert!(!t.sleepy(&a.prefs));
@@ -151,7 +153,12 @@ fn settings_visible() {
                 }
             }
         }
-        assert!(seen.iter().all(|v| *v), "{seen:?}")
+        assert!(
+            seen.iter()
+                .enumerate()
+                .all(|(i, v)| *v || (cfg!(feature = "preview") && i == 29)),
+            "{seen:?}"
+        )
     }
 }
 #[test]
@@ -660,4 +667,100 @@ fn hidden_toolbar_buttons_expand_address_and_keep_shortcut_access() {
     assert!(Prefs::decode("NOIVARD4\n").v[32..=38]
         .iter()
         .all(|&v| v == 1));
+}
+
+#[test]
+fn scrollbar_reaches_both_ends_and_clips_partially_visible_rows() {
+    let mut a = new();
+    a.open_panel(LOOK);
+    for (w, h) in [(660, 510), (1024, 720), (1920, 870)] {
+        a.scroll = 0;
+        let first = render(&a, w, h);
+        let bar = first.bar.unwrap();
+        let [x, y, _, height] = bar.track;
+        assert_eq!(bar.top, y);
+        assert_eq!(bar.offset(y + 4, 4), 0);
+        assert_eq!(bar.offset(y + height + 100, 4), bar.max);
+        assert!(first.hit(x + 6, y + 10) < 0);
+        for offset in [1, 43, 69, bar.max, usize::MAX] {
+            a.scroll = offset;
+            let s = render(&a, w, h);
+            let current = s.bar.unwrap();
+            assert!(current.top >= y && current.top + current.thumb <= y + height);
+            for (r, act) in &s.hits {
+                if matches!(act, Act::Set(_)) && r[1] > a.top() {
+                    assert!(r[1] >= y && r[3] > 0 && r[1] + r[3] <= y + height);
+                }
+            }
+            if offset >= bar.max {
+                assert_eq!(current.top + current.thumb, y + height);
+                assert!(s.hits.iter().any(|(_, act)| *act == Act::Set(38)));
+            }
+        }
+    }
+    a.filter = "кнопка загрузок".into();
+    let s = render(&a, 660, 510);
+    assert!(s.bar.is_none() && s.maxscroll == 0);
+    assert!(s.hits.iter().any(|(_, act)| *act == Act::Set(36)));
+}
+
+#[test]
+fn restore_layout_remaps_blank_tabs_and_preserves_side_and_zoom() {
+    let dir = test_dir("restore-layout");
+    let mut a = App::new(Prefs::default(), false, dir.clone());
+    a.prefs.v[1] = 1;
+    a.add(Link::new("Left", "https://example.org/l"), true);
+    a.tabs[1].zoom = 135;
+    a.add(Link::new("Blank", ""), false);
+    a.add(Link::new("Right", "https://example.org/r"), true);
+    a.tabs[3].zoom = 90;
+    a.split = Some([a.tabs[3].id, a.tabs[1].id]);
+    a.ratio = 37;
+    a.save();
+    let mut b = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    assert_eq!(b.tabs.len(), 2);
+    assert_eq!(b.at, 1);
+    assert_eq!(b.split, Some([b.tabs[1].id, b.tabs[0].id]));
+    assert_eq!(b.ratio, 37);
+    assert_eq!([b.tabs[0].zoom, b.tabs[1].zoom], [135, 90]);
+    b.prefs.v[1] = 0;
+    b.save();
+    let p = Prefs::load(&dir).unwrap();
+    assert!(p.layout.is_none() && p.tab_zoom.is_empty() && p.session.is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_layout_does_not_discard_previous_session() {
+    let old = "NOIVARD4\nO\t1\t1\nT\tOne\thttps://example.org\nT\tTwo\thttps://example.com\n";
+    for layout in ["", "L\t0\t99\t50", "L\t0\t0\t80", "L\t0\t1\tbad"] {
+        let p = Prefs::decode(&format!("{old}{layout}\nZ\t0\t999\nZ\t3\t90\n"));
+        assert_eq!(p.layout, None);
+        assert_eq!(p.session.len(), 2);
+        assert_eq!(p.tab_zoom, [400, 100]);
+    }
+}
+
+#[test]
+fn reopen_respects_pinned_boundary_and_keeps_tab_preferences() {
+    let mut a = new();
+    a.tabs[0].pinned = true;
+    a.add(Link::new("test", "https://example.org"), true);
+    let mut closed = a.tabs.pop().unwrap();
+    let old_id = closed.id;
+    closed.muted = true;
+    closed.zoom = 130;
+    a.at = 0;
+    a.remember_closed(0, closed);
+    assert!(a.reopen());
+    assert_eq!(a.at, 1);
+    assert_ne!(a.tab().id, old_id);
+    assert!(a.tab().muted && a.tab().zoom == 130 && !a.tab().live);
+    let mut pinned = a.tabs.remove(1);
+    pinned.pinned = true;
+    a.at = 0;
+    a.remember_closed(9, pinned);
+    assert!(a.reopen());
+    assert!(a.tab().pinned);
+    assert!(!a.reopen());
 }

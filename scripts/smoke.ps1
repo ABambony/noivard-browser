@@ -126,7 +126,7 @@ public class BrowserWindow {
         int panel=Math.Min(820,width-side-58);
         int right=side+(width-side-panel)/2+panel;
         int height=(int)(r.h/scale);
-        int step=Math.Clamp((height-80-91)/14,21,35);
+        int step=Math.Clamp((height-80-99)/14,21,41);
         int x,y;
         switch(button) {
             case "copy": x=right-panel/6; y=250; break;
@@ -140,7 +140,7 @@ public class BrowserWindow {
             case "cancel": x=right-25; y=231; break;
             case "shield": x=width-123; y=59; break;
             case "reading": x=width-156; y=59; break;
-            case "sets": x=80; y=102+49+5*step+step/2; break;
+            case "sets": x=80; y=102+49+16+12*step+step/2; break;
             case "add-article": case "save-set": x=right-80; y=175; break;
             default: throw new ArgumentException(button);
         }
