@@ -524,7 +524,7 @@ impl App {
             #[cfg(windows)]
             favicons: Default::default(),
             suggestions: Default::default(),
-            downloads: downloads::load(&dir, private),
+            downloads: vec![],
             tabs: vec![],
             at: 0,
             next: 0,
@@ -660,6 +660,13 @@ impl App {
         })
     }
     fn open_panel(&mut self, i: usize) {
+        // Read disk only when opening the list so other windows see removals too.
+        if i == DOWNLOADS && !self.private && !self.dir.as_os_str().is_empty() {
+            self.downloads.retain(|e| e.state != downloads::State::Done);
+            self.downloads
+                .extend(downloads::load(&self.dir, self.private));
+            self.downloads.sort_by_key(|e| std::cmp::Reverse(e.id));
+        }
         self.suggestions = Default::default();
         self.edit_pin = None;
         self.from = None;

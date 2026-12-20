@@ -578,6 +578,12 @@ unsafe fn dialog(h: H, save: bool, name: &str, ext: &str) -> Option<String> {
     } else {
         suffix.as_ptr()
     };
+    let caption = wide(if save {
+        "NOIVARD — Сохранить файл"
+    } else {
+        "NOIVARD — Открыть файл"
+    });
+    f.caption = caption.as_ptr();
     f.flags = 0x80808 | if save { 2 } else { 0x1000 };
     if (if save {
         GetSaveFileNameW(&mut f)
@@ -1064,6 +1070,7 @@ impl Frame {
                 if k == 11 {
                     a.prefs.history.clear();
                     a.closed.clear();
+                    a.favicons.clear();
                     a.filter.clear();
                     set(self.ed[1], "");
                 }
@@ -1084,6 +1091,11 @@ impl Frame {
                     a.prefs.folder = p;
                     self.web.apply(a)
                 }
+            }
+            31 => {
+                a.prefs.folder.clear();
+                self.web.apply(a);
+                a.note("Выбрана системная папка загрузок")
             }
             14 | 18 => {
                 let path = if k == 18 {

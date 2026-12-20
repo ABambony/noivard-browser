@@ -101,6 +101,17 @@ public class BrowserWindow {
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect r);
     struct Rect { public int x,y,w,h; }
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string name);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out int pid);
+    public static IntPtr SaveDialog(int process) {
+        IntPtr dlg=FindWindow("#32770","NOIVARD — Сохранить файл");
+        int pid;
+        GetWindowThreadProcessId(dlg,out pid);
+        return pid==process?dlg:IntPtr.Zero;
+    }
+    public static void ConfirmSave(IntPtr dlg) {
+        PostMessage(dlg,0x111,(IntPtr)1,IntPtr.Zero);
+    }
     public static void Click(IntPtr h, string button) {
         Rect r;
         if (!GetClientRect(h, out r)) throw new Exception("Missing window");
@@ -157,6 +168,35 @@ public class BrowserWindow {
         } finally {
             if (!$page.HasExited) { $page.Kill() }
         }
+    }
+    # Check the default Save As flow and private history isolation together.
+    $prefs = [IO.File]::ReadAllText($profileFile).Replace("O`t26`t0`n","O`t26`t1`n")
+    [IO.File]::WriteAllText($profileFile,$prefs)
+    $privateHtml = '<a id="save" href="file.txt" download="private.txt">file</a><script>document.getElementById("save").click()</script>'
+    Set-Content "$www/private.html" -Value $privateHtml
+    $page = Start-Process $exe -ArgumentList '--private','http://127.0.0.1:17836/private.html' -PassThru
+    try {
+        $dialog = [IntPtr]::Zero
+        for ($i=0; $i -lt 80; $i++) {
+            Start-Sleep -Milliseconds 200
+            $page.Refresh()
+            $dialog = [BrowserWindow]::SaveDialog($page.Id)
+            if ($dialog -ne [IntPtr]::Zero) {break}
+        }
+        if ($dialog -eq [IntPtr]::Zero) {throw 'Save As not shown'}
+        [BrowserWindow]::ConfirmSave($dialog)
+        for ($i=0; $i -lt 80; $i++) {
+            Start-Sleep -Milliseconds 200
+            if ((Test-Path "$target/private.txt") -and (Get-Item "$target/private.txt").Length -eq 12) {break}
+        }
+        if ([IO.File]::ReadAllText("$target/private.txt") -ne 'NOIVARD-test') {throw 'Wrong Save As folder or contents'}
+        Start-Sleep -Seconds 2
+        $page.Refresh()
+        if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close after private download failed'}
+        if (@(Get-ChildItem "$profileDir/downloads/*.json").Count -ne 2) {throw 'Private history persisted'}
+        Write-Host 'Private Save As and history isolation passed'
+    } finally {
+        if (!$page.HasExited) { $page.Kill() }
     }
     $prefs = [IO.File]::ReadAllText($profileFile)
     if (!$prefs.Contains("O`t20`t1`n")) { throw 'JavaScript setting not found' }

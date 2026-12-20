@@ -377,3 +377,127 @@ fn isolate_crashed_tabs() {
     assert!(a.fail_pages(id, true).is_empty());
     assert!(!a.tabs[0].crashed);
 }
+
+#[test]
+fn private_and_incomplete_transfers_leave_no_records() {
+    use downloads::*;
+    let dir = test_dir("transfers");
+    let file = dir.join("Проверка (1).txt");
+    fs::write(&file, "hello").unwrap();
+    let mut e = Entry::new(3, file.to_str().unwrap().into());
+    remember(&dir, false, &e).unwrap();
+    e.update(State::Done, false, 5, 5);
+    remember(&dir, true, &e).unwrap();
+    assert!(!dir.join("downloads").exists());
+    remember(&dir, false, &e).unwrap();
+    fs::write(dir.join("downloads/2.json"), "bad").unwrap();
+    assert!(load(&dir, true).is_empty());
+    let rows = load(&dir, false);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, e.path);
+    assert_eq!(rows[0].received, 5);
+    forget(&dir, rows[0].id).unwrap();
+    assert!(load(&dir, false).is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+    fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn transfer_states_and_progress() {
+    use downloads::{Command::*, Entry, State::*};
+    let mut e = Entry::new(2, "archive.zip".into());
+    e.update(Running, false, 1024, 0);
+    assert!(!e.label().contains('%'));
+    assert_eq!(e.actions(), (Some(Pause), Cancel));
+    e.update(Running, false, 1024, 4096);
+    assert!(e.label().starts_with("25%"));
+    e.update(Paused, true, 1024, 4096);
+    assert_eq!(e.actions(), (Some(Resume), Cancel));
+    e.update(Error(14), true, 1024, 4096);
+    assert!(e.active());
+    e.update(Error(3), false, 1024, 4096);
+    assert!(e.label().contains("диске"));
+    assert_eq!(e.actions(), (None, Forget));
+    e.update(Done, false, 4096, 4096);
+    assert_eq!(e.actions(), (Some(Reveal), Forget));
+}
+#[test]
+fn downloads_fit_and_filter_without_replacing_a_tab() {
+    use downloads::{Command, Entry};
+    let mut a = new();
+    let original = a.tab().link.clone();
+    a.open_panel(DOWNLOADS);
+    for i in 0..20 {
+        let mut e = Entry::new(1, format!("файл {i}.zip"));
+        e.id = i;
+        a.downloads.push(e);
+    }
+    for (w, h) in [(660, 510), (820, 560), (1280, 800), (1920, 1080)] {
+        for light in [0, 1] {
+            a.prefs.v[5] = light;
+            a.prefs.v[10] = 1;
+            let s = render(&a, w, h);
+            assert!(s.maxscroll > 0);
+            for (r, act) in &s.hits {
+                if let Act::Transfer(..) = act {
+                    assert!(r[0] + r[2] <= w && r[1] + r[3] <= h);
+                    assert_eq!(
+                        s.hits[s.hit(r[0] + r[2] / 2, r[1] + r[3] / 2) as usize].1,
+                        *act
+                    );
+                }
+            }
+        }
+    }
+    a.filter = "файл 14".into();
+    let scene = render(&a, 660, 510);
+    assert_eq!(scene.maxscroll, 0);
+    assert!(scene
+        .hits
+        .iter()
+        .any(|(_, act)| *act == Act::Transfer(14, Command::Cancel)));
+    assert_eq!(a.tab().link, original);
+    assert!(!a.tab().live);
+}
+#[test]
+fn suggestions_prioritize_existing_tabs_and_respect_privacy() {
+    let mut a = new();
+    let l = Link::new("Новости", "https://news.example/");
+    a.add(l.clone(), false);
+    a.prefs.stars.push(l.clone());
+    a.prefs.visit(l);
+    a.suggest("НОВО");
+    assert_eq!(a.suggestions.list.len(), 1);
+    assert_eq!(a.suggestions.list[0].tab, Some(a.tabs[1].id));
+    a.suggestions.step(-1);
+    assert_eq!(a.suggestions.selected, Some(0));
+    a.suggestions.step(1);
+    assert!(a.suggestions.selected.is_none());
+    a.prefs
+        .visit(Link::new("Secret", "https://private.example/"));
+    a.suggest("secret");
+    assert_eq!(a.suggestions.list.len(), 1);
+    a.private = true;
+    a.suggest("secret");
+    assert!(a.suggestions.list.is_empty());
+    a.private = false;
+    a.prefs.v[14] = 0;
+    a.suggest("secret");
+    assert!(a.suggestions.list.is_empty());
+}
+#[test]
+fn favicon_scope_and_dimensions() {
+    assert_eq!(
+        icon_origin("https://example.org:8080/query?q"),
+        Some("https://example.org:8080")
+    );
+    assert_ne!(
+        icon_origin("http://example.org/"),
+        icon_origin("https://example.org/")
+    );
+    assert_eq!(icon_origin("file:///test"), None);
+    let mut png = include_bytes!("../assets/mark.png").to_vec();
+    assert!(valid_icon(&png));
+    png[16] = 1;
+    assert!(!valid_icon(&png));
+    assert!(!valid_icon(&png[..10]));
+}
