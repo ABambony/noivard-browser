@@ -156,6 +156,22 @@ fn caption(a: &App, act: Act) -> Option<String> {
                 let link = a.prefs.pins.get(i)?;
                 return Some(format!("{}\r\n{}", link.label, host(&link.url)?));
             }
+            Act::CopyPath(_) => "Копировать путь",
+            Act::ClearFilter => "Очистить поиск  ·  Esc",
+            Act::FocusFilter => "Поиск  ·  Ctrl+F",
+            Act::Bookmark(Some(_)) => "Изменить закладку",
+            Act::SaveVisit(i)
+                if a.prefs
+                    .stars
+                    .iter()
+                    .any(|b| a.prefs.history.get(i).is_some_and(|l| l.url == b.url)) =>
+            {
+                "Убрать из закладок"
+            }
+            Act::SaveVisit(_) => "Добавить в закладки",
+            Act::CopyLink(..) => "Копировать адрес",
+            Act::Del(BOOK, _) => "Удалить закладку",
+            Act::Del(HIST, _) => "Удалить из истории",
             Act::Add => "Добавить ярлык",
             Act::Tab(i) => {
                 let tab = a.tabs.get(i)?;

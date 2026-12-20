@@ -203,7 +203,7 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
                 }
                 if !t.pinned {
                     let label = if selected && a.page.is_some() {
-                        PAGES[a.page.unwrap()]
+                        a.page_title(a.page.unwrap())
                     } else {
                         &t.link.label
                     };

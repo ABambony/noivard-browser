@@ -11,7 +11,6 @@ thread_local! {
 extern "system" {
     fn GetWindowLongPtrW(h: H, index: i32) -> H;
     fn SetWindowLongPtrW(h: H, index: i32, value: H) -> H;
-    fn SetForegroundWindow(h: H) -> i32;
     fn UpdateLayeredWindow(
         h: H,
         dst: H,
@@ -587,7 +586,8 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
                 }
             }
         }
-        8 | 0x10 | 0x215 => p.done = true,
+        0x21 => return 3,
+        8 | 0x10 | 0x1f | 0x215 => p.done = true,
         _ => return DefWindowProcW(h, m, w, l),
     }
     if !p.done && p.dirty {
@@ -704,7 +704,7 @@ unsafe fn run(owner: H, items: Vec<Entry>, selected: Option<usize>, at: Point) -
     };
     p.keep_visible();
     let h = CreateWindowExW(
-        0x80080,
+        0x08080080,
         name.as_ptr(),
         wide("NOIVARD — Меню").as_ptr(),
         0x80000000,
@@ -721,13 +721,11 @@ unsafe fn run(owner: H, items: Vec<Entry>, selected: Option<usize>, at: Point) -
         return -1;
     }
     SetWindowLongPtrW(h, -21, &mut p as *mut Popup as H);
-    let focus = GetFocus();
     p.rasterize();
     p.opened = Instant::now();
     p.present(h);
-    ShowWindow(h, 5);
-    SetForegroundWindow(h);
-    SetFocus(h);
+    // Capture pointer events without deactivating the owner or blurring EDIT.
+    ShowWindow(h, 4);
     SetCapture(h);
     let mut msg: Msg = std::mem::zeroed();
     while !p.done {
@@ -741,20 +739,22 @@ unsafe fn run(owner: H, items: Vec<Entry>, selected: Option<usize>, at: Point) -
         if msg.hw == owner && msg.m == 0x10 {
             p.done = true;
         }
+        // Keep navigation, type-ahead and the wheel inside the modal menu.
+        if matches!(msg.m, 0x100..=0x103 | 0x20a) {
+            msg.hw = h;
+        }
+        if msg.m == 0x104 {
+            p.done = true;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    let restore = GetForegroundWindow() == h;
     SetWindowLongPtrW(h, -21, 0);
     KillTimer(h, 1);
-    ReleaseCapture();
-    DestroyWindow(h);
-    if restore {
-        SetForegroundWindow(owner);
-        if focus != 0 {
-            SetFocus(focus);
-        }
+    if GetCapture() == h {
+        ReleaseCapture();
     }
+    DestroyWindow(h);
     p.answer
 }
 

@@ -165,6 +165,7 @@ extern "system" {
     fn GetForegroundWindow() -> H;
     fn GetFocus() -> H;
     fn SetFocus(h: H) -> H;
+    fn GetCapture() -> H;
     fn SetCapture(h: H) -> H;
     fn ReleaseCapture() -> i32;
     fn GetKeyState(v: i32) -> i16;
@@ -427,8 +428,18 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
             }
             return 0;
         }
-        0x85 => return 0,
-        0x86 => return DefWindowProcW(h, m, w, -1),
+        // The client owns the entire frame, including inactive caption pixels.
+        0x85 | 0xae | 0xaf => return 0,
+        0x86 => {
+            InvalidateRect(h, std::ptr::null(), 0);
+            return 1;
+        }
+        0x1c | 0x1f => {
+            if (m == 0x1f || w == 0) && GetCapture() != 0 {
+                ReleaseCapture();
+            }
+            return DefWindowProcW(h, m, w, l);
+        }
         0x84 => {
             if FULL.with(Cell::get) {
                 return 1;
@@ -665,6 +676,17 @@ pub unsafe fn pump(keys: bool) -> bool {
             signal(Event::Enter(m.hw));
             return true;
         }
+        if m.w == 70
+            && GetKeyState(17) < 0
+            && SCENE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.hits.iter().any(|(_, act)| *act == Act::FocusFilter))
+            })
+        {
+            signal(Event::Key(Act::FocusFilter));
+            return true;
+        }
         if m.w == 65 && GetKeyState(17) < 0 && GetKeyState(16) >= 0 {
             SendMessageW(m.hw, 0xb1, 0, -1);
             return true;
@@ -863,7 +885,7 @@ impl Frame {
             return;
         }
         let scene = render(a, dp(rc.r), dp(rc.b));
-        if !a.home() {
+        if !a.home() && a.page.is_none() {
             rc.b = px(scene.header.1);
         }
         DRAG.with(|d| d.set(scene.drag));
@@ -917,7 +939,11 @@ impl Frame {
         popup::Dropdown::sync(&mut self.dropdown, self.h, a, scene.address);
         let regions = [scene.input, scene.field, scene.pin_name];
         if a.page == Some(ADD) && self.field_mode != ADD {
-            let pin = a.edit_pin.and_then(|i| a.prefs.pins.get(i));
+            let pin = if a.from == Some(BOOK) {
+                a.bookmark_edit.as_ref()
+            } else {
+                a.edit_pin.and_then(|i| a.prefs.pins.get(i))
+            };
             set(
                 self.ed[1],
                 if a.from == Some(GENERAL) {
@@ -1024,7 +1050,7 @@ impl Frame {
         } else if let Some(p) = a.page {
             format!(
                 "{} — NOIVARD{}",
-                PAGES[p],
+                a.page_title(p),
                 if a.private {
                     " • Приватно"
                 } else {
@@ -1589,6 +1615,7 @@ impl Frame {
             9 | 10 | 11 => {
                 if !confirm(h,match k{9=>"Удалить cookies и хранилища сайтов? Потребуется снова войти в аккаунты.",10=>"Очистить дисковый кэш сайтов?",_=>"Удалить историю посещений NOIVARD и историю движка?"}){return}
                 if k == 11 {
+                    a.removed = None;
                     a.prefs.history.clear();
                     a.closed.clear();
                     a.favicons.clear();
@@ -1739,6 +1766,25 @@ impl Frame {
                     a.note("Введи корректный адрес сайта");
                     return;
                 };
+                if a.from == Some(BOOK) {
+                    let name = text(self.ed[2]);
+                    let l = Link::new(
+                        if name.trim().is_empty() {
+                            host(&url).unwrap_or("Сайт")
+                        } else {
+                            name.trim()
+                        },
+                        &url,
+                    );
+                    match a.store_bookmark(l) {
+                        Ok(()) => {
+                            a.open_panel(BOOK);
+                            a.note("Закладка сохранена");
+                        }
+                        Err(e) => a.note(e),
+                    }
+                    return;
+                }
                 if a.from.take() == Some(GENERAL) {
                     a.prefs.home = url;
                     a.prefs.v[4] = 1;
@@ -2009,6 +2055,9 @@ impl Frame {
                     }
                 }
             }
+            Act::Dismiss | Act::Back if a.page == Some(ADD) && a.from == Some(BOOK) => {
+                a.open_panel(BOOK)
+            }
             Act::Dismiss => {
                 a.page = None;
                 a.from = None;
@@ -2074,6 +2123,87 @@ impl Frame {
                 }
                 a.prefs.wallpaper.clear();
             }
+            Act::FocusFilter | Act::ClearFilter => {
+                if act == Act::ClearFilter {
+                    a.filter.clear();
+                    a.scroll = 0;
+                    set(self.ed[1], "");
+                }
+                focus(self.ed[1]);
+            }
+            Act::SortLinks(page) => {
+                let slot = &mut a.link_sort[page - BOOK];
+                let v = choose(
+                    h,
+                    &["Сначала новые", "По названию", "По сайту"],
+                    Some((usize::MAX, *slot)),
+                );
+                if v >= 0 {
+                    *slot = v as usize;
+                    a.scroll = 0;
+                }
+            }
+            Act::TransferFilter => {
+                let v = choose(
+                    h,
+                    &downloads::FILTERS,
+                    Some((usize::MAX, a.transfer_filter)),
+                );
+                if v >= 0 {
+                    a.transfer_filter = v as usize;
+                    a.scroll = 0;
+                }
+            }
+            Act::Bookmark(idx) => {
+                let old = match idx {
+                    Some(i) => {
+                        let Some(l) = a.prefs.stars.get(i) else {
+                            return true;
+                        };
+                        Some(l.clone())
+                    }
+                    None => None,
+                };
+                a.open_panel(ADD);
+                a.from = Some(BOOK);
+                a.bookmark_edit = old;
+                self.field_mode = 1000;
+            }
+            Act::SaveVisit(i) => {
+                if let Some(l) = a.prefs.history.get(i).cloned() {
+                    let had = a.prefs.stars.iter().any(|b| b.url == l.url);
+                    a.prefs.star(l);
+                    a.note(if had {
+                        "Закладка удалена"
+                    } else {
+                        "Добавлено в закладки"
+                    });
+                }
+            }
+            Act::CopyLink(page, i) => {
+                let list = if page == BOOK {
+                    &a.prefs.stars
+                } else {
+                    &a.prefs.history
+                };
+                if let Some(l) = list.get(i) {
+                    a.note(if clean_link::copy(h, &l.url) {
+                        "Адрес скопирован"
+                    } else {
+                        "Буфер обмена недоступен"
+                    });
+                }
+            }
+            Act::CopyPath(id) => {
+                if let Some(e) = a.downloads.iter().find(|e| e.id == id) {
+                    a.note(if clean_link::copy(h, &e.path) {
+                        "Путь скопирован"
+                    } else {
+                        "Буфер обмена недоступен"
+                    });
+                }
+            }
+            Act::UndoLink => a.restore_link(),
             Act::Go => signal(Event::Enter(self.ed[1])),
             Act::Add => {
                 a.from = None;
@@ -2087,7 +2217,15 @@ impl Frame {
                 };
                 if let Some(l) = list.get(i) {
                     if matches!(act, Act::Del(..)) {
-                        list.remove(i);
+                        let l = list.remove(i);
+                        if matches!(p, BOOK | HIST) {
+                            a.note(if p == BOOK {
+                                "Закладка удалена"
+                            } else {
+                                "Запись удалена"
+                            });
+                            a.removed = Some((p, i, l));
+                        }
                     } else {
                         let url = l.url.clone();
                         self.go(a, url)
@@ -2106,6 +2244,9 @@ impl Frame {
                     }
                     v as usize
                 };
+                if opts.is_empty() {
+                    a.motion.switch_from(i, a.prefs.v[i] != 0);
+                }
                 a.prefs.v[i] = v;
                 if i == 6 {
                     a.prefs.wallpaper.clear();
@@ -2149,6 +2290,7 @@ impl Frame {
         }
         a.scroll = offset;
         a.hover = -1;
+        a.motion.hover(None);
         let scene = render(a, dp(r.r), dp(r.b));
         a.scroll = offset.min(scene.maxscroll);
         self.tips.sync(a, &scene);
@@ -2386,8 +2528,16 @@ impl Frame {
                         Act::AddressFocus
                             | Act::ClearAddress
                             | Act::Transfer(..)
+                            | Act::ClearFilter
+                            | Act::FocusFilter
+                            | Act::SortLinks(_)
+                            | Act::TransferFilter
+                            | Act::CopyPath(_)
+                            | Act::CopyLink(..)
                             | Act::Set(_)
                             | Act::Del(..)
+                            | Act::UndoLink
+                            | Act::SaveVisit(_)
                             | Act::Mark(..)
                             | Act::RemoveArticle(_)
                             | Act::RemoveSet(_)
@@ -2401,6 +2551,12 @@ impl Frame {
                         Act::AddressFocus
                             | Act::ClearAddress
                             | Act::Transfer(..)
+                            | Act::ClearFilter
+                            | Act::FocusFilter
+                            | Act::SortLinks(_)
+                            | Act::TransferFilter
+                            | Act::CopyPath(_)
+                            | Act::CopyLink(..)
                             | Act::RailScroll(_)
                             | Act::CopyClean
                             | Act::CopyAddress
@@ -2518,7 +2674,7 @@ impl Frame {
                         s.borrow().as_ref().and_then(|s| {
                             s.hits
                                 .get(idx as usize)
-                                .filter(|(r, _)| a.home() || r[1] < s.header.1)
+                                .filter(|(r, _)| a.page.is_some() || a.home() || r[1] < s.header.1)
                                 .map(|item| item.1)
                         })
                     });
@@ -2581,7 +2737,9 @@ impl Frame {
                                 .saturating_add_signed(d as isize)
                                 .min(bar.max);
                             // Precision touchpads supply their own inertia.
-                            if d.abs() < 120
+                            if !self.system_motion
+                                || a.prefs.v[39] == 0
+                                || d.abs() < 120
                                 || (self.scroll_target.is_none() && SetTimer(self.h, 2, 16, 0) == 0)
                             {
                                 self.stop_scroll();
@@ -2729,13 +2887,27 @@ impl Frame {
                                                 "Открыть в новой вкладке",
                                                 "Удалить",
                                                 "На стартовую страницу",
+                                                "Копировать адрес",
+                                                if p == BOOK {
+                                                    "Изменить закладку"
+                                                } else {
+                                                    "Добавить или убрать закладку"
+                                                },
                                             ],
                                         )
                                     }
                                 } else {
                                     0
                                 };
-                                if p != ADD && selection == 2 {
+                                if p != ADD && selection == 3 {
+                                    signal(Event::Key(Act::CopyLink(p, i)))
+                                } else if p != ADD && selection == 4 {
+                                    signal(Event::Key(if p == BOOK {
+                                        Act::Bookmark(Some(i))
+                                    } else {
+                                        Act::SaveVisit(i)
+                                    }))
+                                } else if p != ADD && selection == 2 {
                                     let list = if p == BOOK {
                                         &a.prefs.stars
                                     } else {
@@ -2809,6 +2981,7 @@ impl Frame {
                             continue;
                         }
                     } else {
+                        a.removed = None;
                         a.notice.clear()
                     }
                 }
@@ -2840,6 +3013,14 @@ impl Frame {
                     a.suggestions.step(dir);
                 }
                 Event::Esc => {
+                    if a.page == Some(ADD) && a.from == Some(BOOK) {
+                        signal(Event::Key(Act::Dismiss));
+                        continue;
+                    }
+                    if a.page.is_some() && !a.filter.is_empty() && GetFocus() == self.ed[1] {
+                        signal(Event::Key(Act::ClearFilter));
+                        continue;
+                    }
                     if self.pin_press.take().is_some() {
                         a.pin_drag = None;
                         ReleaseCapture();
@@ -2880,6 +3061,16 @@ impl Frame {
                         } else {
                             Act::AddRule
                         }));
+                        continue;
+                    }
+                    if e == self.ed[1]
+                        && !a.filter.is_empty()
+                        && matches!(a.page, Some(BOOK | HIST))
+                    {
+                        let page = a.page.unwrap();
+                        if let Some((i, _)) = a.listed_links(page).first() {
+                            signal(Event::Key(Act::Open(page, *i)));
+                        }
                         continue;
                     }
                     if e == self.ed[1] && a.page == Some(TABS) {
@@ -3063,9 +3254,11 @@ pub unsafe fn start() {
         0,
         name.as_ptr(),
         wide("NOIVARD").as_ptr(),
-        0x02cf0000,
-        i32::MIN,
-        i32::MIN,
+        // WS_POPUP | WS_CLIPCHILDREN | WS_THICKFRAME | WS_SYSMENU |
+        // WS_MINIMIZEBOX | WS_MAXIMIZEBOX. No WS_CAPTION on activation.
+        0x820f0000,
+        0,
+        0,
         px(1120),
         px(735),
         0,

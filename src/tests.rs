@@ -956,3 +956,84 @@ fn start_reveal_reorder_reduced_motion() {
     assert_eq!(a.motion.reveal(17), 1.);
     assert!(!a.motion.running());
 }
+
+#[test]
+fn filtered_bookmarks_keep_identity_and_support_undo() {
+    let mut a = new();
+    let one = Link::new("Zoo", "https://a.org/");
+    let two = Link::new("Art", "https://z.org/");
+    a.store_bookmark(two.clone()).unwrap();
+    a.store_bookmark(one.clone()).unwrap();
+    a.link_sort[0] = 1;
+    assert_eq!(a.listed_links(BOOK)[0].0, 1);
+    a.link_sort[0] = 2;
+    assert_eq!(a.listed_links(BOOK)[0].0, 0);
+    a.filter = "art".into();
+    let i = a.listed_links(BOOK)[0].0;
+    let l = a.prefs.stars.remove(i);
+    a.removed = Some((BOOK, i, l));
+    a.restore_link();
+    a.restore_link();
+    assert_eq!(a.prefs.stars, [one.clone(), two.clone()]);
+    a.bookmark_edit = Some(two.clone());
+    assert!(a.store_bookmark(one.clone()).is_err());
+    a.prefs.stars.pop();
+    assert!(a.store_bookmark(two).is_err());
+    assert_eq!(a.prefs.stars, [one]);
+}
+#[test]
+fn bookmark_rename_survives_other_window_adding_site() {
+    let dir = test_dir("bookmark-rename");
+    let mut a = App::new(Prefs::default(), false, dir.clone());
+    let old = Link::new("old", "https://example.com/");
+    a.store_bookmark(old.clone()).unwrap();
+    a.save();
+    let mut b = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    b.bookmark_edit = Some(old);
+    a.store_bookmark(Link::new("other", "https://example.org/"))
+        .unwrap();
+    a.save();
+    b.store_bookmark(Link::new("renamed", "https://example.com/"))
+        .unwrap();
+    b.save();
+    let prefs = Prefs::load(&dir).unwrap();
+    assert_eq!(prefs.stars.len(), 2);
+    assert_eq!(prefs.stars[1].label, "renamed");
+    fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn transfer_filters_include_paused_and_eta_is_conditional() {
+    use downloads::{Entry, State};
+    let mut e = Entry::new(1, "C:/Downloads/Отчёт.pdf".into());
+    e.speed = 100;
+    e.total = 150;
+    assert!(e.matches(1, "отчёт") && e.label().contains("≈ 2 с"));
+    e.total = 0;
+    assert!(!e.label().contains('≈'));
+    e.update(State::Paused, true, 50, 150);
+    assert!(e.matches(1, "") && !e.matches(3, ""));
+    e.update(State::Cancelled, false, 50, 150);
+    assert!(e.matches(3, "pdf") && !e.matches(1, ""));
+    e.update(State::Done, false, 150, 150);
+    assert!(e.matches(2, "") && !e.matches(2, "zip"));
+}
+#[test]
+fn panel_transitions_finish_and_respect_reduced_motion() {
+    let mut a = new();
+    a.open_panel(BOOK);
+    a.sync_motion(1024, 720, true);
+    a.open_panel(HIST);
+    a.sync_motion(1024, 720, true);
+    assert_eq!(a.motion.nav_y(90, |_| Some(40)), 40);
+    assert!(a.motion.row_offset(2) > 0);
+    a.motion.switch_from(10, false);
+    assert_eq!(a.motion.toggle(10, true), 0.);
+    a.motion.now += 1.;
+    assert_eq!(a.motion.nav_y(90, |_| Some(40)), 90);
+    assert_eq!(a.motion.toggle(10, true), 1.);
+    a.open_panel(DOWNLOADS);
+    a.sync_motion(1024, 720, false);
+    assert_eq!(a.motion.row_offset(5), 0);
+    assert_eq!(a.motion.nav_y(100, |_| Some(40)), 100);
+    assert!(!a.motion.running());
+}

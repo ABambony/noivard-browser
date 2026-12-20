@@ -20,6 +20,11 @@ fn lerp(a: R, b: R, k: f32) -> R {
 #[derive(Default)]
 pub struct Motion {
     home: Option<(usize, bool, usize)>,
+    page: Option<usize>,
+    page_at: f32,
+    prev_page: Option<usize>,
+    switch: Option<(usize, f32, f32)>,
+    progress: Vec<(u64, f32, f32, f32)>,
     start_at: f32,
     reordered: Option<(i32, i32, f32, bool)>,
     search: (f32, bool, f32),
@@ -170,6 +175,34 @@ impl Motion {
         let (old, on, at) = self.search;
         old + (on as u8 as f32 - old) * ease(self.phase(at, 0.22))
     }
+    pub fn row_offset(&self, index: usize) -> i32 {
+        let k = ease(self.phase(self.page_at + index.min(6) as f32 * 0.022, 0.26));
+        ((1. - k) * 14.).round() as i32
+    }
+    pub fn nav_y(&self, end: i32, position: impl Fn(usize) -> Option<i32>) -> i32 {
+        let start = self.prev_page.and_then(position).unwrap_or(end);
+        (start as f32 + (end - start) as f32 * ease(self.phase(self.page_at, 0.29))).round() as i32
+    }
+    pub fn toggle(&self, i: usize, on: bool) -> f32 {
+        let end = on as u8 as f32;
+        if let Some((_, start, at)) = self.switch.filter(|v| v.0 == i) {
+            start + (end - start) * ease(self.phase(at, 0.225))
+        } else {
+            end
+        }
+    }
+    pub fn switch_from(&mut self, i: usize, on: bool) {
+        self.clock();
+        self.switch = Some((i, self.toggle(i, on), self.now));
+    }
+    pub fn fraction(&self, id: u64, default: f32) -> f32 {
+        self.progress
+            .iter()
+            .find(|p| p.0 == id)
+            .map_or(default, |&(_, a, b, t)| {
+                a + (b - a) * ease(self.phase(t, 0.44))
+            })
+    }
     pub fn running(&self) -> bool {
         self.enabled
             && ((self.home.is_some()
@@ -177,6 +210,11 @@ impl Motion {
                 || self
                     .reordered
                     .is_some_and(|(_, _, at, _)| self.now - at < 0.26)
+                || (self.page.is_some()
+                    && (self.now - self.page_at < 0.42
+                        || self.now - self.search.2 < 0.24
+                        || self.switch.is_some_and(|v| self.now - v.2 < 0.24)
+                        || self.progress.iter().any(|v| self.now - v.3 < 0.46)))
                 || self.loading
                 || self.now - self.started < 0.21
                 || self.now - self.switched < 0.24
@@ -250,6 +288,31 @@ impl App {
             .home()
             .then_some((self.tab().id, self.customize, self.prefs.pins.len()));
         let m = &mut self.motion;
+        if m.page != self.page {
+            m.prev_page = m.page;
+            m.page = self.page;
+            m.page_at = m.now;
+            m.switch = None;
+            m.hovered = None;
+            m.last = None;
+        }
+        if self.page == Some(crate::DOWNLOADS) {
+            m.progress = self
+                .downloads
+                .iter()
+                .filter(|e| e.active() && e.total > 0)
+                .map(|e| {
+                    let goal = (e.received as f32 / e.total as f32).clamp(0., 1.);
+                    if let Some(&v) = m.progress.iter().find(|v| v.0 == e.id && v.2 == goal) {
+                        v
+                    } else {
+                        (e.id, m.fraction(e.id, 0.), goal, m.now)
+                    }
+                })
+                .collect();
+        } else {
+            m.progress.clear();
+        }
         if m.home != home {
             m.reordered = None;
             m.home = home;

@@ -33,7 +33,16 @@ pub struct Entry {
     pub speed: u64,
     sample: (Instant, u64),
 }
+pub const FILTERS: [&str; 4] = ["Все файлы", "Активные", "Сохранённые", "Прерванные"];
 impl Entry {
+    pub fn matches(&self, filter: usize, q: &str) -> bool {
+        (match filter {
+            1 => self.active(),
+            2 => self.state == State::Done,
+            3 => !self.active() && self.state != State::Done,
+            _ => true,
+        }) && (q.is_empty() || self.path.to_lowercase().contains(q))
+    }
     pub fn new(tab: usize, path: String) -> Self {
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -106,7 +115,15 @@ impl Entry {
                     format!("Загружено {size}")
                 };
                 if self.speed > 0 {
-                    text += &format!("  ·  {}/с", bytes(self.speed))
+                    text += &format!("  ·  {}/с", bytes(self.speed));
+                    if self.total > self.received {
+                        let secs = (self.total - self.received).div_ceil(self.speed);
+                        if secs >= 60 {
+                            text += &format!("  ·  ≈ {} мин", secs.div_ceil(60));
+                        } else {
+                            text += &format!("  ·  ≈ {secs} с");
+                        }
+                    }
                 }
                 return text;
             }

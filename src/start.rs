@@ -1,48 +1,4 @@
-//! New tab composition in logical pixels. Live customization changes the
-//! same preferences as the Appearance page without leaving the tab.
 use super::*;
-use crate::motion::mix;
-struct Ink {
-    fg: C,
-    sub: C,
-    panel: C,
-    line: C,
-    accent: C,
-    on: C,
-    well: C,
-}
-fn ink(a: &App) -> Ink {
-    let theme = a.prefs.v[6];
-    if a.prefs.v[5] == 1 {
-        Ink {
-            fg: 0x1b2035,
-            sub: 0x424d6a,
-            panel: 0xffffff,
-            line: 0xcbd2e4,
-            accent: if a.private {
-                0x7348bd
-            } else {
-                [0x006da4, 0xb94324, 0x435bce, 0x435bce][theme]
-            },
-            on: 0xffffff,
-            well: 0xeff2fa,
-        }
-    } else {
-        Ink {
-            fg: 0xf6f7ff,
-            sub: 0xc2c8dc,
-            panel: 0x262936,
-            line: 0x454b60,
-            accent: if a.private {
-                0xd5b3ff
-            } else {
-                [0x86dafa, 0xffae85, 0xabbcff, 0xabbcff][theme]
-            },
-            on: 0x151a30,
-            well: 0x191c27,
-        }
-    }
-}
 fn pill(s: &mut Scene, a: &App, p: &Ink, r: R, act: Act, ic: icons::Icon, label: &str) {
     let [x, y, w, h] = r;
     let k = a.motion.heat(act);

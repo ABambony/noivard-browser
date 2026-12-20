@@ -1,4 +1,49 @@
 use super::*;
+use crate::motion::mix;
+#[path = "hub.rs"]
+mod hub;
+struct Ink {
+    fg: C,
+    sub: C,
+    panel: C,
+    line: C,
+    accent: C,
+    on: C,
+    well: C,
+}
+fn ink(a: &App) -> Ink {
+    let theme = a.prefs.v[6];
+    if a.prefs.v[5] == 1 {
+        Ink {
+            fg: 0x1b2035,
+            sub: 0x424d6a,
+            panel: 0xffffff,
+            line: 0xcbd2e4,
+            accent: if a.private {
+                0x7348bd
+            } else {
+                [0x006da4, 0xb94324, 0x435bce, 0x435bce][theme]
+            },
+            on: 0xffffff,
+            well: 0xeff2fa,
+        }
+    } else {
+        Ink {
+            fg: 0xf6f7ff,
+            sub: 0xc2c8dc,
+            panel: 0x262936,
+            line: 0x454b60,
+            accent: if a.private {
+                0xd5b3ff
+            } else {
+                [0x86dafa, 0xffae85, 0xabbcff, 0xabbcff][theme]
+            },
+            on: 0x151a30,
+            well: 0x191c27,
+        }
+    }
+}
+
 #[path = "chrome.rs"]
 pub(crate) mod chrome;
 #[path = "panels.rs"]
@@ -34,6 +79,15 @@ pub enum Act {
     Del(usize, usize),
     Set(usize),
     Do(usize),
+    ClearFilter,
+    FocusFilter,
+    SortLinks(usize),
+    Bookmark(Option<usize>),
+    SaveVisit(usize),
+    CopyLink(usize, usize),
+    UndoLink,
+    TransferFilter,
+    CopyPath(u64),
     Customize,
     Style(usize, usize),
     Photo,
@@ -288,27 +342,23 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
     } else if a.home() {
         start::home(&mut s, a, w - rail, h, t, rail);
     } else if let Some(page) = a.page {
-        let accent = if light {
-            0x225ac6
-        } else {
-            [0x82d6ff, 0xffac80, 0xaac4ff, 0xaac4ff][a.prefs.v[6]]
-        };
-        let bg = if light { 0xf4f6fa } else { 0x15161a };
-        let base = if light { 0xffffff } else { 0x222429 };
-        let field = if light { 0xffffff } else { 0x1c1e23 };
-        let active = if light { 0xdce8ff } else { 0x303a50 };
-        let line = if light { 0xe1e5ed } else { 0x33363e };
-        s.rect([0, t, w, h - t], 0, bg);
+        let p = self::ink(a);
+        let (ink, dim, base, field, accent, line) =
+            (p.fg, p.sub, p.panel, p.panel, p.accent, p.line);
         let side = if w < 830 { 184 } else { 216 };
-        s.rect(
-            [0, t, side, h - t],
+        s.list.push(Item::Backdrop(
+            [0, t, w, h - t],
+            a.prefs.v[6],
+            light,
+            2,
+            String::new(),
             0,
-            if light { 0xffffff } else { 0x1c1d22 },
-        );
-        s.rect([side - 1, t, 1, h - t], 0, line);
+        ));
+        s.rect([10, t + 12, side - 10, h - t - 24], 20, line);
+        s.rect([11, t + 13, side - 12, h - t - 26], 19, p.panel);
         let sy = t + 22;
         s.text(
-            [54, sy, side - 64, 30],
+            [61, sy, side - 68, 30],
             if a.private {
                 "Приватное окно"
             } else {
@@ -319,28 +369,43 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             ink,
             false,
         );
-        s.list.push(Item::Image([21, sy + 2, 27, 24], "mark"));
+        s.list.push(Item::Image([26, sy + 2, 27, 24], "mark"));
         let step = ((h - t - 99) / 14).clamp(21, 41);
-        for (j, p) in [
+        let pages = [
             GENERAL, LOOK, SMART, PRIV, SITES, FILES, ABOUT, MENU, BOOK, HIST, DOWNLOADS, READING,
             SETS, SHIELD,
-        ]
-        .iter()
-        .enumerate()
-        {
-            let y = sy + 49 + j as i32 * step + if j >= 7 { 16 } else { 0 };
+        ];
+        let position = |page: usize| {
+            pages
+                .iter()
+                .position(|v| *v == if page == RULES { SHIELD } else { page })
+                .map(|j| sy + 49 + j as i32 * step + if j >= 7 { 16 } else { 0 })
+        };
+        if let Some(y) = position(page).or_else(|| a.from.and_then(position)) {
+            let selected = a.motion.nav_y(y, position);
+            s.rect(
+                [17, selected, side - 24, step - 2],
+                (step / 2 - 1).min(14),
+                mix(base, accent, if light { 0.12 } else { 0.19 }),
+            );
+            s.rect([17, selected + 5, 3, step - 12], 2, accent);
+        }
+        for (j, p) in pages.iter().enumerate() {
+            let y = position(*p).unwrap();
             if j == 7 {
-                s.rect([20, y - 9, side - 40, 1], 0, line);
+                s.rect([29, y - 9, side - 49, 1], 0, line);
             }
-            let b = [12, y, side - 24, step - 2];
-            if page == *p || (page == RULES && *p == SHIELD) {
-                s.rect(b, 8, active)
+            let b = [17, y, side - 24, step - 2];
+            let selected = page == *p
+                || (page == RULES && *p == SHIELD)
+                || (page == ADD && a.from == Some(*p));
+            let act = Act::Panel(*p);
+            let heat = a.motion.heat(act);
+            if heat > 0. && !selected {
+                s.rect(b, 12, mix(base, accent, heat * 0.10));
             }
-            s.hitbox(b, Act::Panel(*p), a);
-            let selected = page == *p || (page == RULES && *p == SHIELD);
-            if selected {
-                s.rect([12, y + 4, 3, step - 10], 2, accent)
-            }
+            s.hits.push((b, act));
+            let dx = (heat * 3.) as i32;
             let icon = match *p {
                 MENU => icons::MENU_LINES,
                 BOOK => icons::BOOKMARK,
@@ -358,17 +423,17 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 _ => icons::INFO,
             };
             s.glyph(
-                31,
+                35 + dx,
                 y + step / 2 - 1,
                 17,
                 icon,
                 if selected { accent } else { dim },
             );
             s.text(
-                [49, y, side - 64, step - 2],
-                if side < 200 && *p == PRIV {
+                [52 + dx, y, side - 61, step - 2],
+                if *p == PRIV {
                     "Приватность"
-                } else if side < 200 && *p == SMART {
+                } else if *p == SMART {
                     "Быстродействие"
                 } else {
                     PAGES[*p]
@@ -390,28 +455,27 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             [bx, sy, bw - 42, 38],
             if searching {
                 "Результаты поиска"
-            } else if page == ADD && a.edit_pin.is_some() {
-                "Изменить ярлык"
-            } else if page == ADD && a.from == Some(GENERAL) {
-                "Домашний сайт"
             } else {
-                PAGES[page]
+                a.page_title(page)
             },
             26,
             600,
             ink,
             false,
         );
-        s.icon([bx + bw - 32, sy + 1, 32, 32], Act::Dismiss, a, ink);
+        hub::icon(
+            &mut s,
+            a,
+            &p,
+            [bx + bw - 34, sy + 1, 34, 34],
+            Act::Dismiss,
+            icons::CLOSE,
+            dim,
+        );
         if matches!(page, READING | SETS | SHIELD | RULES) {
             panels::render(&mut s, a, [bx, sy + 54, bw, h - sy - 54], page, colors)
-        } else if page == DOWNLOADS {
-            downloads_panel(
-                &mut s,
-                a,
-                [bx, sy + 54, bw, h - sy - 54],
-                [ink, dim, base, field, accent],
-            );
+        } else if matches!(page, BOOK | HIST | DOWNLOADS) {
+            hub::library(&mut s, a, [bx, sy, bw, h - sy], page, &p);
         } else {
             let mut rows: Vec<(String, String, Act)> = vec![];
             for (i, (name, group, opts, _)) in OPTS.iter().enumerate() {
@@ -420,6 +484,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 }
                 if if searching {
                     name.to_lowercase().contains(&a.filter)
+                        || setting_hint(i).to_lowercase().contains(&a.filter)
                         || opts.iter().any(|s| s.to_lowercase().contains(&a.filter))
                 } else {
                     *group == page
@@ -460,15 +525,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 y += 26;
             }
             if page <= ABOUT {
-                s.rect(
-                    [bx, y, bw, 39],
-                    10,
-                    if a.finder_focus { accent } else { line },
-                );
-                s.rect([bx + 1, y + 1, bw - 2, 37], 9, field);
-                s.glyph(bx + 21, y + 19, 18, icons::SEARCH, dim);
-                s.field = Some(([bx + 40, y + 9, bw - 56, 22], field, ink));
-                y += 54
+                hub::search(&mut s, a, &p, [bx, y, bw, 40]);
+                y += 54;
             }
             let mut push = |label: &str, value: &str, op: usize| {
                 rows.push((label.into(), value.into(), Act::Do(op)))
@@ -580,6 +638,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         [bx, y, bw, 25],
                         if a.from == Some(GENERAL) {
                             "Введите адрес домашней страницы"
+                        } else if a.from == Some(BOOK) {
+                            "Адрес и название закладки"
                         } else {
                             "Адрес и название ярлыка"
                         },
@@ -589,17 +649,21 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         false,
                     );
                     y += 36;
-                    s.rect([bx, y, bw, 44], 9, field);
-                    s.field = Some(([bx + 12, y + 10, bw - 24, 25], field, ink));
+                    hub::card(&mut s, &p, [bx, y, bw, 44], 0.);
+                    s.glyph(bx + 23, y + 22, 18, icons::LINK, accent);
+                    s.field = Some(([bx + 44, y + 10, bw - 60, 25], field, ink));
                     y += 54;
                     if a.from != Some(GENERAL) {
-                        s.rect([bx, y, bw, 44], 9, field);
-                        s.pin_name = Some(([bx + 12, y + 10, bw - 24, 25], field, ink));
+                        hub::card(&mut s, &p, [bx, y, bw, 44], 0.);
+                        s.glyph(bx + 23, y + 22, 18, icons::PEN, accent);
+                        s.pin_name = Some(([bx + 44, y + 10, bw - 60, 25], field, ink));
                         y += 56;
                     }
                     push(
                         if a.from == Some(GENERAL) {
                             "Сохранить адрес"
+                        } else if a.from == Some(BOOK) {
+                            "Сохранить закладку"
                         } else if a.edit_pin.is_some() {
                             "Сохранить ярлык"
                         } else {
@@ -626,28 +690,6 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                             t.link.url.clone(),
                             Act::Tab(i),
                         ));
-                    }
-                }
-                BOOK | HIST => {
-                    s.rect([bx, y, bw, 42], 10, field);
-                    s.field = Some(([bx + 14, y + 9, bw - 28, 25], field, ink));
-                    y += 58;
-                    let l = if page == BOOK {
-                        &a.prefs.stars
-                    } else {
-                        &a.prefs.history
-                    };
-                    if page == HIST && !l.is_empty() {
-                        push("Очистить историю", "", 11)
-                    }
-                    for (i, e) in l.iter().enumerate() {
-                        if a.filter.is_empty()
-                            || format!("{} {}", e.label, e.url)
-                                .to_lowercase()
-                                .contains(&a.filter.to_lowercase())
-                        {
-                            rows.push((e.label.clone(), e.url.clone(), Act::Open(page, i)))
-                        }
                     }
                 }
                 _ => {}
@@ -680,38 +722,38 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             for (idx, (label, value, act)) in
                 rows.iter().enumerate().skip(view.start).take(view.count)
             {
-                let b = [bx, y, bw, rh - 1];
-                if page <= ABOUT {
-                    let first = idx == 0;
-                    let last = idx + 1 == rows.len();
-                    let fill = if *act != Act::Do(99) && s.hits.len() as i32 == a.hover {
-                        if light {
-                            0xeff4fc
-                        } else {
-                            0x2c3039
-                        }
-                    } else {
-                        base
-                    };
-                    s.rect([bx, y, bw, rh], if first || last { 14 } else { 0 }, fill);
-                    if first && !last {
-                        s.rect([bx, y + rh - 16, bw, 16], 0, fill);
-                    }
-                    if last && !first {
-                        s.rect([bx, y, bw, 16], 0, fill);
-                    }
-                    if !last {
-                        s.rect([bx + 18, y + rh - 1, bw - 36, 1], 0, line);
-                    }
-                } else {
-                    s.rect(b, 10, base);
+                let row_y = y;
+                y += rh;
+                let y = row_y + a.motion.row_offset(idx - view.start);
+                let b = [bx, y, bw, rh - 7];
+                let heat = a.motion.heat(*act);
+                if *act == Act::Do(19) {
+                    hub::button(
+                        &mut s,
+                        a,
+                        &p,
+                        [bx, y, 216, 40],
+                        *act,
+                        icons::DONE,
+                        label,
+                        true,
+                    );
+                    hub::button(
+                        &mut s,
+                        a,
+                        &p,
+                        [bx + 228, y, 110, 40],
+                        Act::Dismiss,
+                        icons::CLOSE,
+                        "Отмена",
+                        false,
+                    );
+                    continue;
                 }
-                if *act != Act::Do(99) {
-                    if page <= ABOUT {
-                        s.hits.push((b, *act));
-                    } else {
-                        s.hitbox(b, *act, a)
-                    }
+                let actionable = *act != Act::Do(99);
+                hub::card(&mut s, &p, b, if actionable { heat } else { 0. });
+                if actionable {
+                    s.hits.push((b, *act));
                 }
                 if let Act::Set(i) = *act {
                     let toggle = OPTS[i].2.is_empty();
@@ -721,12 +763,17 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         (bw * 36 / 100).clamp(152, 242)
                     };
                     let x = bx + bw - width - 18;
-                    let cy = y + rh / 2;
+                    let cy = y + (rh - 7) / 2;
+                    let left = if w >= 850 { bx + 62 } else { bx + 15 };
+                    if w >= 850 {
+                        hub::setting_icon(&mut s, &p, bx + 32, cy, i, heat);
+                    }
+
                     s.text(
                         [
-                            bx + 18,
-                            if w >= 850 { y + 9 } else { cy - 14 },
-                            x - bx - 26,
+                            left,
+                            if w >= 850 { y + 7 } else { cy - 14 },
+                            x - left - 8,
                             28,
                         ],
                         label,
@@ -735,60 +782,10 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         ink,
                         false,
                     );
-                    let hint = match i {
-                        0 => "Для поиска из адресной строки",
-                        1 => "Что открыть после запуска",
-                        5 => "Применяется ко всему интерфейсу",
-                        6 => "Палитра стартовой страницы и панели",
-                        7 => "Высота вкладок и адресной строки",
-                        8 => "На стартовой странице",
-                        9 => "Ярлыки сайтов на новой вкладке",
-                        10 => "Под адресной строкой",
-                        11 => "При выгрузке можно потерять текст в формах",
-                        14 => "Сохранять посещённые страницы локально",
-                        15 => "Блокировать запросы по спискам доменов",
-                        26 => "Выбирать папку перед каждой загрузкой",
-                        29 => "Проверять новые версии на GitHub",
-                        31 => "Размещать список вкладок сбоку",
-                        32 => "Открыть или закрыть пару страниц · F8",
-                        33 => "Сохранённые материалы · Ctrl+Shift+L",
-                        34 => "Отчёт блокировщика для текущего сайта",
-                        35 => "Библиотека закладок · Ctrl+B",
-                        36 => "Список и ход загрузок · Ctrl+J",
-                        37 => "Сохранить страницу в закладки · Ctrl+D",
-                        38 => "Перейти на стартовую страницу",
-                        39 => "Переходы во вкладках, на стартовой и в меню",
-                        40 => "Квадратные, круглые или широкие кнопки",
-                        41 => "На небольшом экране размер подстраивается",
-                        42 => "Показывать названия под значками сайтов",
-                        43 => "Показывать NOIVARD над строкой поиска",
-                        44 => "Список чтения и наборы на стартовой",
-                        45 => "Плавные переливы или классический фон",
-                        46 => "Для своего фото на стартовой странице",
-                        47 => "Максимум в одной строке на широком экране",
-                        2 => "Переходы по ссылкам из других приложений",
-                        3 => "Действие при закрытии единственной вкладки",
-                        4 => "Страница для кнопки «Домой»",
-                        12 => "Сокращает активность невидимых страниц",
-                        13 => "Не выгружать страницы с воспроизведением",
-                        16 => "Запрашивать разрешение на новое окно",
-                        17 => "Встроенное хранение паролей WebView2",
-                        18 => "Подставлять сохранённые данные форм",
-                        19 => "Начальный масштаб для страниц",
-                        20 => "Выполнение скриптов сайтов",
-                        21 => "Загрузка изображений сайтов",
-                        22 => "Доступ сайтов к камере",
-                        23 => "Доступ сайтов к микрофону",
-                        24 => "Доступ сайтов к местоположению",
-                        25 => "Разрешение на уведомления сайтов",
-                        27 => "Показывать подтверждение выхода",
-                        28 => "Воспроизведение на неактивных страницах",
-                        30 => "Защита от отслеживания движка сайтов",
-                        _ => "",
-                    };
+                    let hint = setting_hint(i);
                     if w >= 850 {
                         s.text(
-                            [bx + 18, y + 35, x - bx - 26, 23],
+                            [left, y + 32, x - left - 8, 23],
                             if searching { PAGES[OPTS[i].1] } else { hint },
                             13,
                             400,
@@ -797,34 +794,23 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         );
                     }
                     if toggle {
-                        let on = a.prefs.v[i] > 0;
+                        let k = a.motion.toggle(i, a.prefs.v[i] != 0);
+                        let off = if light { 0x9da8be } else { 0x555e74 };
+                        s.rect([x, cy - 12, 44, 24], 12, mix(off, accent, k));
+                        let pulse = (a.motion.pulse(*act) * 2.) as i32;
                         s.rect(
-                            [x, cy - 11, 42, 22],
-                            11,
-                            if on {
-                                accent
-                            } else if light {
-                                0xb1b9c7
-                            } else {
-                                0x54545f
-                            },
-                        );
-                        s.rect(
-                            [x + if on { 23 } else { 3 }, cy - 8, 16, 16],
-                            8,
-                            if on && !light { bg } else { 0xffffff },
+                            [
+                                x + 3 + (20. * k).round() as i32 - pulse / 2,
+                                cy - 9,
+                                18 + pulse,
+                                18,
+                            ],
+                            9,
+                            mix(0xffffff, p.on, k),
                         );
                     } else {
-                        s.rect(
-                            [x, cy - 16, width, 32],
-                            8,
-                            if light { 0xcdd4df } else { 0x47474f },
-                        );
-                        s.rect(
-                            [x + 1, cy - 15, width - 2, 30],
-                            7,
-                            if light { 0xffffff } else { 0x303035 },
-                        );
+                        s.rect([x, cy - 17, width, 34], 12, mix(line, accent, heat));
+                        s.rect([x + 1, cy - 16, width - 2, 32], 11, p.well);
                         s.text(
                             [x + 11, cy - 14, width - 39, 28],
                             value,
@@ -835,7 +821,6 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         );
                         s.glyph(x + width - 18, cy, 16, icons::CHEVRON, ink)
                     }
-                    y += rh;
                     continue;
                 }
                 let small = w < 850 || matches!(act, Act::Open(..) | Act::Tab(_));
@@ -870,7 +855,6 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                         false,
                     )
                 }
-                y += rh;
             }
             s.end_list(a, view);
         }
@@ -953,183 +937,79 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             410,
             34,
         ];
-        s.rect(b, 12, 0x38383e);
-        s.text(b, &a.notice, 14, 400, 0xffffff, true)
+        s.rect(b, 16, 0x303443);
+        if a.removed.is_some() {
+            s.text(
+                [b[0] + 16, b[1], 290, 34],
+                &a.notice,
+                14,
+                500,
+                0xffffff,
+                false,
+            );
+            let undo = [b[0] + 300, b[1] + 3, 104, 28];
+            s.hits.push((undo, Act::UndoLink));
+            s.rect(undo, 14, 0xabbcff);
+            s.text(undo, "Вернуть", 13, 600, 0x1b2035, true);
+        } else {
+            s.text(b, &a.notice, 14, 400, 0xffffff, true)
+        }
     }
     s
 }
 #[cfg(not(windows))]
 include!("preview.rs");
 
-fn downloads_panel(
-    s: &mut Scene,
-    a: &App,
-    [x, y, w, h]: R,
-    [ink, dim, base, field, accent]: [C; 5],
-) {
-    use downloads::{Command::*, State};
-    let light = a.prefs.v[5] == 1;
-    let highlight = if light { 0x1854b2 } else { 0x89ccff };
-    let clear = a.downloads.iter().any(|e| !e.active());
-    let width = w - if clear { 248 } else { 114 };
-    s.rect([x, y, width, 38], 10, base);
-    s.glyph(x + 19, y + 19, 18, icons::SEARCH, dim);
-    s.field = Some(([x + 35, y + 8, width - 44, 23], base, ink));
-    let folder = [x + width + 8, y, 106, 38];
-    s.rect(folder, 10, base);
-    s.hitbox(folder, Act::Do(14), a);
-    s.glyph(folder[0] + 22, y + 19, 18, icons::FOLDER, accent);
-    s.text([folder[0] + 40, y, 63, 38], "Папка", 14, 500, ink, false);
-    if clear {
-        let b = [x + w - 126, y, 126, 38];
-        s.rect(b, 10, base);
-        s.hitbox(b, Act::Transfer(0, Clear), a);
-        s.text(b, "Очистить список", 13, 400, ink, true)
+fn setting_hint(i: usize) -> &'static str {
+    match i {
+        0 => "Для поиска из адресной строки",
+        1 => "Что открыть после запуска",
+        5 => "Применяется ко всему интерфейсу",
+        6 => "Палитра стартовой страницы и панели",
+        7 => "Высота вкладок и адресной строки",
+        8 => "На стартовой странице",
+        9 => "Ярлыки сайтов на новой вкладке",
+        10 => "Под адресной строкой",
+        11 => "При выгрузке можно потерять текст в формах",
+        14 => "Сохранять посещённые страницы локально",
+        15 => "Блокировать запросы по спискам доменов",
+        26 => "Выбирать папку перед каждой загрузкой",
+        29 => "Проверять новые версии на GitHub",
+        31 => "Размещать список вкладок сбоку",
+        32 => "Открыть или закрыть пару страниц · F8",
+        33 => "Сохранённые материалы · Ctrl+Shift+L",
+        34 => "Отчёт блокировщика для текущего сайта",
+        35 => "Библиотека закладок · Ctrl+B",
+        36 => "Список и ход загрузок · Ctrl+J",
+        37 => "Сохранить страницу в закладки · Ctrl+D",
+        38 => "Перейти на стартовую страницу",
+        39 => "Переходы во вкладках, на стартовой и в меню",
+        40 => "Квадратные, круглые или широкие кнопки",
+        41 => "На небольшом экране размер подстраивается",
+        42 => "Показывать названия под значками сайтов",
+        43 => "Показывать NOIVARD над строкой поиска",
+        44 => "Список чтения и наборы на стартовой",
+        45 => "Плавные переливы или классический фон",
+        46 => "Для своего фото на стартовой странице",
+        47 => "Максимум в одной строке на широком экране",
+        2 => "Переходы по ссылкам из других приложений",
+        3 => "Действие при закрытии единственной вкладки",
+        4 => "Страница для кнопки «Домой»",
+        12 => "Сокращает активность невидимых страниц",
+        13 => "Не выгружать страницы с воспроизведением",
+        16 => "Запрашивать разрешение на новое окно",
+        17 => "Встроенное хранение паролей WebView2",
+        18 => "Подставлять сохранённые данные форм",
+        19 => "Начальный масштаб для страниц",
+        20 => "Выполнение скриптов сайтов",
+        21 => "Загрузка изображений сайтов",
+        22 => "Доступ сайтов к камере",
+        23 => "Доступ сайтов к микрофону",
+        24 => "Доступ сайтов к местоположению",
+        25 => "Разрешение на уведомления сайтов",
+        27 => "Показывать подтверждение выхода",
+        28 => "Воспроизведение на неактивных страницах",
+        30 => "Защита от отслеживания движка сайтов",
+        _ => "",
     }
-    let mut entries: Vec<_> = a
-        .downloads
-        .iter()
-        .filter(|e| e.path.to_lowercase().contains(&a.filter))
-        .collect();
-    entries.sort_by_key(|e| !e.active());
-    if entries.is_empty() {
-        let mid = y + 40 + (h - 40) / 2;
-        let empty = a.filter.is_empty();
-        s.glyph(
-            x + w / 2,
-            mid - 42,
-            36,
-            if empty {
-                icons::DOWNLOAD
-            } else {
-                icons::SEARCH
-            },
-            dim,
-        );
-        s.text(
-            [x, mid - 12, w, 28],
-            if empty {
-                "Пока нет загрузок"
-            } else {
-                "Файлы не найдены"
-            },
-            18,
-            600,
-            ink,
-            true,
-        );
-        s.text(
-            [x, mid + 18, w, 26],
-            if !empty {
-                "Попробуйте другое название"
-            } else if a.private {
-                "Список исчезнет при закрытии приватного окна"
-            } else {
-                "Здесь появятся скачанные файлы и ход загрузки"
-            },
-            13,
-            400,
-            dim,
-            true,
-        );
-        return;
-    }
-    let view = s.begin_list(a, [x, y + 54, w, h - 102], entries.len(), 88);
-    let (start, cap) = (view.start, view.count);
-    for (i, e) in entries.iter().skip(start).take(cap).enumerate() {
-        let y = view.y + i as i32 * 88;
-        let (main, extra) = e.actions();
-        let color = match e.state {
-            State::Running => highlight,
-            State::Done => {
-                if light {
-                    0x147352
-                } else {
-                    0x86dfb8
-                }
-            }
-            State::Error(_) => {
-                if light {
-                    0xb5393a
-                } else {
-                    0xff9797
-                }
-            }
-            _ => dim,
-        };
-        s.rect([x, y, w, 80], 12, base);
-        s.rect([x + 12, y + 17, 42, 42], 11, field);
-        s.glyph(
-            x + 33,
-            y + 38,
-            24,
-            match e.state {
-                State::Paused => icons::PAUSE,
-                State::Done => icons::DOCUMENT,
-                _ => icons::DOWNLOAD,
-            },
-            color,
-        );
-        let name = e.path.rsplit(['/', '\\']).next().unwrap_or("");
-        let label_w = w - if main.is_some() { 226 } else { 125 };
-        s.text(
-            [x + 66, y + 12, label_w, 23],
-            &clean(name),
-            15,
-            600,
-            ink,
-            false,
-        );
-        s.text(
-            [x + 66, y + 37, w - 125, 22],
-            &e.label(),
-            12,
-            400,
-            color,
-            false,
-        );
-        if e.active() {
-            s.rect([x + 66, y + 65, w - 85, 3], 2, field);
-            if e.total > 0 {
-                let done = ((w - 85) as f64 * (e.received as f64 / e.total as f64).min(1.)) as i32;
-                if done > 0 {
-                    s.rect([x + 66, y + 65, done, 3], 2, color)
-                }
-            }
-        }
-        if let Some(cmd) = main {
-            let (text, icon) = match cmd {
-                Reveal => ("В папке", icons::FOLDER),
-                Pause => ("Пауза", icons::PAUSE),
-                _ => ("Продолжить", icons::PLAY),
-            };
-            let b = [x + w - 159, y + 6, 113, 30];
-            s.hitbox(b, Act::Transfer(e.id, cmd), a);
-            s.glyph(b[0] + 15, y + 21, 17, icon, ink);
-            s.text([b[0] + 30, y + 6, 83, 30], text, 13, 500, ink, false)
-        }
-        let b = [x + w - 40, y + 6, 30, 30];
-        s.hitbox(b, Act::Transfer(e.id, extra), a);
-        s.glyph(b[0] + 15, y + 21, 16, icons::CLOSE, dim)
-    }
-    s.end_list(a, view);
-    let footer = y + h - 43;
-    s.text(
-        [x, footer, w - 110, 29],
-        &format!(
-            "{}–{}  /  {}{}",
-            start + 1,
-            (start + cap).min(entries.len()),
-            entries.len(),
-            if a.private {
-                "   ·   Только в этом окне"
-            } else {
-                ""
-            }
-        ),
-        13,
-        400,
-        dim,
-        false,
-    );
 }

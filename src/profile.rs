@@ -1,5 +1,5 @@
 use super::*;
-use std::{collections::HashSet, io, path::Path};
+use std::{collections::HashMap, io, path::Path};
 
 impl Prefs {
     // Prefer a native profile. Import the 0.2 JSON only on first launch.
@@ -134,16 +134,24 @@ fn merge_links(local: &mut Vec<Link>, old: &[Link], disk: Vec<Link>) {
     if disk == old {
         return;
     }
-    let seen: HashSet<_> = old.iter().map(|l| &l.url).collect();
-    let present: HashSet<_> = local.iter().map(|l| &l.url).collect();
+    let seen: HashMap<_, _> = old.iter().map(|l| (&l.url, l)).collect();
+    let present: HashMap<_, _> = local.iter().map(|l| (&l.url, l)).collect();
     let mut merged: Vec<_> = local
         .iter()
-        .filter(|l| !seen.contains(&l.url))
+        .filter(|l| !seen.contains_key(&l.url))
         .cloned()
         .collect();
     merged.extend(
         disk.into_iter()
-            .filter(|l| seen.contains(&l.url) == present.contains(&l.url)),
+            .filter_map(|l| match (seen.get(&l.url), present.get(&l.url)) {
+                // Keep a local rename when another window added unrelated links.
+                // A concurrent removal or edit on disk takes precedence.
+                (Some(&before), Some(&here)) if before == &l && before != here => {
+                    Some(here.clone())
+                }
+                (Some(_), Some(_)) | (None, None) => Some(l),
+                _ => None,
+            }),
     );
     *local = merged
 }

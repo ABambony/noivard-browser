@@ -609,6 +609,10 @@ struct App {
     scroll: usize,
     first: usize,
     closed: Vec<(usize, library::SavedTab)>,
+    link_sort: [usize; 2],
+    transfer_filter: usize,
+    bookmark_edit: Option<Link>,
+    removed: Option<(usize, usize, Link)>,
     filter: String,
     notice: String,
     until: Instant,
@@ -666,6 +670,10 @@ impl App {
             scroll: 0,
             first: 0,
             closed: vec![],
+            link_sort: [0; 2],
+            transfer_filter: 0,
+            bookmark_edit: None,
+            removed: None,
             filter: String::new(),
             notice: String::new(),
             until: Instant::now(),
@@ -800,6 +808,7 @@ impl App {
         self.scroll = 0;
     }
     fn note(&mut self, s: &str) {
+        self.removed = None;
         self.notice = s.into();
         self.until = Instant::now() + Duration::from_secs(3)
     }
@@ -868,7 +877,91 @@ impl App {
                 || t.link.url.to_lowercase().contains(&self.filter)
         })
     }
+    fn page_title(&self, page: usize) -> &'static str {
+        match (page, self.from) {
+            (ADD, Some(BOOK)) if self.bookmark_edit.is_some() => "Изменить закладку",
+            (ADD, Some(BOOK)) => "Новая закладка",
+            (ADD, Some(GENERAL)) => "Домашний сайт",
+            (ADD, _) if self.edit_pin.is_some() => "Изменить ярлык",
+            _ => PAGES[page],
+        }
+    }
+    fn listed_links(&self, page: usize) -> Vec<(usize, &Link)> {
+        let list = if page == BOOK {
+            &self.prefs.stars
+        } else {
+            &self.prefs.history
+        };
+        let mut rows: Vec<_> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                self.filter.is_empty()
+                    || l.label.to_lowercase().contains(&self.filter)
+                    || l.url.to_lowercase().contains(&self.filter)
+            })
+            .collect();
+        match self.link_sort[page - BOOK] {
+            1 => rows.sort_by_cached_key(|(_, l)| l.label.to_lowercase()),
+            2 => rows.sort_by_cached_key(|(_, l)| {
+                host(&l.url)
+                    .unwrap_or("")
+                    .trim_start_matches("www.")
+                    .to_lowercase()
+            }),
+            _ => {}
+        }
+        rows
+    }
+    fn store_bookmark(&mut self, link: Link) -> Result<(), &'static str> {
+        if !web(&link.url) {
+            return Err("Проверьте адрес");
+        }
+        let index = match self.bookmark_edit.as_ref() {
+            Some(old) => Some(
+                self.prefs
+                    .stars
+                    .iter()
+                    .position(|v| v == old)
+                    .ok_or("Закладка была изменена или удалена")?,
+            ),
+            None => None,
+        };
+        if self
+            .prefs
+            .stars
+            .iter()
+            .enumerate()
+            .any(|(i, v)| Some(i) != index && v.url == link.url)
+        {
+            return Err("Этот адрес уже есть в закладках");
+        }
+        if let Some(i) = index {
+            self.prefs.stars[i] = link
+        } else {
+            self.prefs.stars.insert(0, link);
+        }
+        Ok(())
+    }
+    fn restore_link(&mut self) {
+        if let Some((p, i, link)) = self.removed.take() {
+            let list = if p == BOOK {
+                &mut self.prefs.stars
+            } else {
+                &mut self.prefs.history
+            };
+            if !list.iter().any(|e| e.url == link.url) {
+                list.insert(i.min(list.len()), link);
+                if p == HIST {
+                    list.truncate(500);
+                }
+            }
+            self.notice.clear();
+        }
+    }
     fn open_panel(&mut self, i: usize) {
+        self.bookmark_edit = None;
+        self.transfer_filter = 0;
         self.customize = false;
         self.pin_drag = None;
         if matches!(i, READING | SETS) {

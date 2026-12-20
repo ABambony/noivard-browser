@@ -10,6 +10,7 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public class ChromeWindow {
+ [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")] public static extern IntPtr Style(IntPtr h,int index);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
@@ -73,6 +74,8 @@ try {
  $width=[int]($r.w*96/[ChromeWindow]::GetDpiForWindow($window))
  [ChromeWindow]::Click($window,($width-27),67)
  $popup=Wait-Popup
+ if(([ChromeWindow]::Style($window,-16).ToInt64() -band 0x00c00000) -ne 0){throw 'System caption covers tabs'}
+ if(([ChromeWindow]::Style($popup,-20).ToInt64() -band 0x08000000) -eq 0){throw 'Popup can steal activation'}
  Save-Chrome $popup '10-browser-menu'
  # End reaches Exit even on short screens, then three up goes to Settings.
  [ChromeWindow]::Key($popup,35)

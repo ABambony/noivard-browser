@@ -178,6 +178,11 @@ pub(super) unsafe fn backdrop(
                 }
             } else if theme != 3 {
                 aurora(&mut surface, theme, light);
+                if style == 2 {
+                    for c in surface.pixels() {
+                        *c = crate::motion::mix(*c, base, 0.49);
+                    }
+                }
             }
             *cache = Some((key, surface));
         }
