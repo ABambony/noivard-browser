@@ -95,5 +95,5 @@ jobs:
           fi
           gh release create "v$version" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "NOIVARD Browser $version · Windows x64" \
-            --notes "Скачайте NOIVARD-Setup.exe и закройте окна NOIVARD перед установкой. Для сайтов нужен Microsoft Edge WebView2 Runtime. С версии 0.5.0 браузер сам предложит новые стабильные релизы." \
+            --notes "Скачайте NOIVARD-Setup.exe и закройте окна NOIVARD. При первой установке выберите фон новой вкладки. Обновление и восстановление сохраняют профиль. Для сайтов нужен Microsoft Edge WebView2 Runtime. [Возможности и сочетания клавиш](https://github.com/$GITHUB_REPOSITORY/blob/v$version/README.md)." \
             dist/NOIVARD-Setup.exe

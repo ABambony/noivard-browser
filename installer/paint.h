@@ -31,9 +31,11 @@ const wchar_t *label(int id) {
         if (welcome && !remove)
             return job.shortcut ? L"Ярлык на рабочем столе включён" : L"Ярлык на рабочем столе выключен";
         break;
+    case CopyFolder:
+        return welcome ? L"Копировать путь к папке установки" : L"";
     case Runtime:
-        if (welcome && !remove && !ui->blocked)
-            return L"Для сайтов нужен Microsoft WebView2";
+        if (welcome && !remove && !ui->blocked && !ui->runtime)
+            return L"Скачать WebView2 у Microsoft";
         break;
     case Graphite:
     case Ice:
@@ -172,15 +174,27 @@ void folder(Graphics &g) {
     Pen outline(0xffd0d0d9, 1.7f);
     outline.SetLineJoin(LineJoinRound);
     g.DrawLines(&outline, p, 8);
-    text(g, {Left + 38, 210, Span - 38, 26}, L"Папка установки", 16, White, true);
-    text(g, {Left + 38, 236, Span - 38, 24}, job.folder, 13, Muted, false, StringAlignmentNear, true);
+    auto heading = ui->copied > 0   ? L"Путь скопирован"
+                   : ui->copied < 0 ? L"Не удалось скопировать путь"
+                                    : L"Папка установки";
+    text(g, {Left + 38, 210, Span - 38, 26}, heading, 16, White, true);
+    auto color = ui->hot == CopyFolder ? White : Muted;
+    text(g, {Left + 38, 236, Span - 38, 24}, L"%LOCALAPPDATA%\\Programs\\NOIVARD Browser", 13, color);
+    int cx = Left + Span - 19;
+    if (ui->copied > 0)
+        check(g, cx, 224, 7, Tint[job.theme]);
+    else {
+        stroke(g, {cx - 8, 215, 11, 12}, 2, color, 1.5f);
+        panel(g, {cx - 3, 220, 11, 12}, 2, Ink);
+        stroke(g, {cx - 3, 220, 11, 12}, 2, color, 1.5f);
+    }
 }
 void welcome(Graphics &g) {
     const wchar_t *heading[] = {L"Установка NOIVARD", L"Обновление NOIVARD", L"Восстановление",
                                 L"Удаление NOIVARD"};
-    const wchar_t *desc[] = {L"Браузер появится в меню «Пуск».",
-                             L"Закройте все окна NOIVARD перед обновлением.",
-                             L"Установим заново файлы браузера.", L"Браузер и его ярлыки будут удалены."};
+    const wchar_t *desc[] = {
+        L"Браузер появится в меню «Пуск».", L"Закройте все окна NOIVARD перед обновлением.",
+        L"Файлы браузера будут установлены заново.", L"Браузер и его ярлыки будут удалены."};
     const wchar_t *detail[] = {
         L"Права администратора не нужны.", L"Закладки, настройки и история сохранятся.",
         L"Настройки, закладки и история сохранятся.", L"Профиль и скачанные файлы останутся."};
@@ -200,12 +214,15 @@ void welcome(Graphics &g) {
               : hover      ? 0xff656571
                            : 0xff494950);
         circle(g, Left + Span - (job.shortcut ? 13 : 31), 304, 9, job.shortcut ? Ink : White);
-        if (!ui->blocked) {
-            auto color = ui->hot == Runtime ? White : 0xffaaaab7;
-            text(g, {Left, 334, Span, 36}, label(Runtime), 14, color);
-            line(g, Left + 269, 356, Left + 278, 347, color);
-            line(g, Left + 271, 347, Left + 278, 347, color);
-            line(g, Left + 278, 347, Left + 278, 354, color);
+        if (!ui->blocked && ui->runtime) {
+            check(g, Left + 12, 352, 6, 0xff99d7b9);
+            text(g, {Left + 38, 334, Span - 38, 36}, L"Microsoft WebView2 установлен", 14, Muted);
+        } else if (!ui->blocked) {
+            auto color = ui->hot == Runtime ? White : Tint[job.theme];
+            text(g, {Left + 38, 334, Span - 38, 36}, label(Runtime), 15, color, true);
+            line(g, Left + 7, 357, Left + 17, 347, color);
+            line(g, Left + 9, 347, Left + 17, 347, color);
+            line(g, Left + 17, 347, Left + 17, 355, color);
         }
     } else {
         line(g, Left, 279, Left + Span, 279, Line, 1);

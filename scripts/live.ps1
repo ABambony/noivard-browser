@@ -9,4 +9,5 @@ New-Item -ItemType Directory -Path dist -Force | Out-Null
 $path = 'dist/NOIVARD-Setup.exe'
 Invoke-WebRequest -Uri "https://github.com/$repo/releases/download/$($release.tag_name)/NOIVARD-Setup.exe" -OutFile $path
 if ($asset.size -ne (Get-Item $path).Length -or $asset.digest -ne "sha256:$((Get-FileHash $path).Hash)") { throw 'Invalid installer' }
+& "$PSScriptRoot/setup-smoke.ps1"
 & "$PSScriptRoot/smoke.ps1"

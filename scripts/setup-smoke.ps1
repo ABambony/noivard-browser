@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or !$IsWindows -or !$env:EXPECTED_VERSION) { throw 'Requires Windows CI' }
 $setup = (Get-Item dist/NOIVARD-Setup.exe).FullName
-$dir = Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser'
+$dir = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser'))
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NOIVARDBrowser'
 $profileDir = Join-Path $env:LOCALAPPDATA 'NOIVARD Studio/Browser'
 $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'NOIVARD Browser.lnk'
@@ -108,6 +108,12 @@ function Assert-Installed {
 Assert-Clean
 Start-Process $setup
 $window = Wait-Panel 'Установка' '01-welcome'
+[SetupWindow]::Click($window, 108)
+Start-Sleep -Milliseconds 250
+Save-Panel $window '01-ember'
+[SetupWindow]::Click($window, 110)
+Start-Sleep -Milliseconds 350
+if ((Get-Clipboard -Raw) -ne $dir) { throw 'Wrong application directory copied' }
 Close-Panel $window 102 1
 Assert-Clean
 
@@ -136,13 +142,46 @@ Start-Process $setup
 $window = Wait-Panel 'Восстановление' '06-repair'
 [SetupWindow]::Click($window, 101)
 $window = Wait-Panel 'Готово' '07-repaired'
-Close-Panel $window 102
 Assert-Installed
-
-Start-Process "$dir/Uninstall.exe"
-$window = Wait-Panel 'Удаление' '08-remove'
+Close-Panel $window 101
+# Verify the actual launch action and check the theme the browser adopted.
+for ($i=0; $i -lt 80; $i++) {
+    Start-Sleep -Milliseconds 150
+    $browser = Get-Process -Name NOIVARD -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq (Join-Path $dir NOIVARD.exe) -and $_.MainWindowTitle -like '* — NOIVARD' } |
+        Select-Object -First 1
+    if ($browser) { break }
+}
+if (!$browser) { throw 'Finish did not launch NOIVARD' }
+try {
+    Start-Process "$dir/Uninstall.exe"
+    $window = Wait-Panel 'Удаление' '08-remove'
+    [SetupWindow]::Click($window, 101)
+    Start-Sleep -Milliseconds 400
+    if ([SetupWindow]::Find('Удаление') -ne $window -or !(Test-Path "$dir/NOIVARD.exe")) {
+        throw 'Uninstaller ignored a running browser'
+    }
+    Save-Panel $window '08-running'
+    if (!$browser.CloseMainWindow() -or !$browser.WaitForExit(8000)) { throw 'Failed to close first run' }
+} finally {
+    if (!$browser.HasExited) { $browser.Kill() }
+}
+$savedPrefs = Join-Path $profileDir profile.txt
+if (![IO.File]::ReadAllText($savedPrefs).Contains("O`t6`t0`n")) { throw 'Browser did not apply Ice' }
+$digest = (Get-FileHash $savedPrefs).Hash
 [SetupWindow]::Click($window, 101)
 $window = Wait-Panel 'Готово' '09-removed'
 Close-Panel $window 101
+if ((Get-FileHash $savedPrefs).Hash -ne $digest) { throw 'Uninstall changed the browser profile' }
+# Keep the profile created by this test separate from the clean-user /S suite.
+for ($i=0; ; $i++) {
+    try {
+        Rename-Item -LiteralPath $profileDir -NewName ('smoke-' + [guid]::NewGuid().ToString())
+        break
+    } catch {
+        if ($i -ge 20) { throw }
+        Start-Sleep -Milliseconds 300
+    }
+}
 Assert-Clean
-Write-Host 'Interactive cancel, theme, shortcuts, install, upgrade, repair and uninstall passed'
+Write-Host 'Interactive cancel, copy path, theme, shortcuts, install, upgrade, repair, launch, retry, profile and uninstall passed'

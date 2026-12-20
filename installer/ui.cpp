@@ -16,7 +16,18 @@ namespace {
 constexpr int Width = 864, Height = 536, Divide = 390, Left = 432, Span = 390;
 constexpr wchar_t Class[] = L"NOIVARDSetup";
 constexpr UINT Stage = WM_APP + 1, Result = WM_APP + 2;
-enum ButtonId { Primary = 101, Secondary, Shortcut, Close, Minimize, Graphite, Ice, Ember, Runtime };
+enum ButtonId {
+    Primary = 101,
+    Secondary,
+    Shortcut,
+    Close,
+    Minimize,
+    Graphite,
+    Ice,
+    Ember,
+    Runtime,
+    CopyFolder
+};
 enum Mode { Install, Update, Repair, Remove };
 enum Page { Welcome, Working, Done, Failed };
 struct Box {
@@ -27,9 +38,11 @@ struct Control {
     Box area;
 };
 constexpr Control Controls[] = {
-    {Primary, {Left, 405, Span, 52}}, {Secondary, {Left, 464, Span, 42}}, {Shortcut, {Left, 277, Span, 54}},
-    {Runtime, {Left, 334, Span, 36}}, {Graphite, {232, 464, 42, 44}},     {Ice, {274, 464, 42, 44}},
-    {Ember, {316, 464, 42, 44}},      {Minimize, {782, 6, 36, 36}},       {Close, {820, 6, 36, 36}},
+    {Primary, {Left, 405, Span, 52}},    {Secondary, {Left, 464, Span, 42}},
+    {CopyFolder, {Left, 205, Span, 59}}, {Shortcut, {Left, 277, Span, 54}},
+    {Runtime, {Left, 334, Span, 36}},    {Graphite, {232, 464, 42, 44}},
+    {Ice, {274, 464, 42, 44}},           {Ember, {316, 464, 42, 44}},
+    {Minimize, {782, 6, 36, 36}},        {Close, {820, 6, 36, 36}},
 };
 constexpr const wchar_t *Titles[] = {L"Установка", L"Обновление", L"Восстановление", L"Удаление"};
 constexpr const wchar_t *Actions[] = {L"Установить", L"Обновить", L"Восстановить", L"Удалить"};
@@ -72,7 +85,8 @@ struct Picture {
 
 struct Window {
     Page page = Welcome;
-    bool blocked = false, keyboard = false;
+    bool blocked = false, keyboard = false, runtime = false;
+    int copied = 0;
     int step = 0, hot = 0, down = 0;
     float scale = 1;
     Picture mark, word;
@@ -159,6 +173,39 @@ void refresh(HWND h) {
     redraw();
 }
 void focus(HWND h, int id) { SetFocus(GetDlgItem(h, id)); }
+// Microsoft documents these two EdgeUpdate keys. The x86 NSIS process
+// already sees the 32-bit HKLM view on 64-bit Windows.
+bool hasRuntime() {
+    constexpr auto key =
+        L"Software\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        wchar_t version[64] = {};
+        DWORD size = sizeof(version);
+        if (RegGetValue(root, key, L"pv", RRF_RT_REG_SZ, nullptr, version, &size) == ERROR_SUCCESS &&
+            StrCmpLogicalW(version, L"0.0.0.0") > 0 && version[0] >= L'0' && version[0] <= L'9')
+            return true;
+    }
+    return false;
+}
+bool copyFolder(HWND h) {
+    size_t bytes = (wcslen(job.folder) + 1) * sizeof(wchar_t);
+    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!handle)
+        return false;
+    void *ptr = GlobalLock(handle);
+    bool ok = false;
+    if (ptr) {
+        CopyMemory(ptr, job.folder, bytes);
+        GlobalUnlock(handle);
+        if (OpenClipboard(h)) {
+            ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, handle);
+            CloseClipboard();
+        }
+    }
+    if (!ok)
+        GlobalFree(handle);
+    return ok;
+}
 void act(HWND h, int id) {
     if (id == Minimize) {
         ShowWindow(h, SW_MINIMIZE);
@@ -195,7 +242,11 @@ void act(HWND h, int id) {
         job.theme = id - Graphite;
         ui->resetArt();
         refresh(h);
-    } else if (id == Runtime) {
+    } else if (id == CopyFolder) {
+        ui->copied = copyFolder(h) ? 1 : -1;
+        SetTimer(h, 1, 2200, nullptr);
+        redraw();
+    } else if (id == Runtime && !ui->runtime) {
         ShellExecute(h, L"open", L"https://developer.microsoft.com/microsoft-edge/webview2/", nullptr,
                      nullptr, SW_SHOWNORMAL);
     }
@@ -269,6 +320,20 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SendMessage(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         }
         return 0;
+    case WM_TIMER:
+        if (w == 1) {
+            KillTimer(h, 1);
+            ui->copied = 0;
+            redraw();
+        }
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(w) != WA_INACTIVE && h == job.window && !ui->runtime && hasRuntime()) {
+            ui->runtime = true;
+            ShowWindow(GetDlgItem(h, Runtime), SW_HIDE);
+            redraw();
+        }
+        break;
     case WM_COMMAND:
         if (HIWORD(w) == BN_CLICKED && l && GetDlgItem(h, LOWORD(w)) == reinterpret_cast<HWND>(l))
             act(h, LOWORD(w));
@@ -308,6 +373,7 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 void run() {
     Window state;
     ui = &state;
+    ui->runtime = hasRuntime();
     if (!ui->word.read(12) || !ui->mark.read(11))
         return;
     RECT area = {};
