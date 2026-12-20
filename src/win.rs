@@ -190,11 +190,8 @@ extern "system" {
     fn SetBkColor(d: H, c: u32) -> u32;
     fn SetTextColor(d: H, c: u32) -> u32;
     fn SetDCBrushColor(d: H, c: u32) -> u32;
-    fn CreatePen(m: i32, w: i32, c: u32) -> H;
     fn RoundRect(d: H, x: i32, y: i32, r: i32, b: i32, rx: i32, ry: i32) -> i32;
     fn Rectangle(d: H, x: i32, y: i32, r: i32, b: i32) -> i32;
-    fn Polyline(d: H, p: *const Point, n: i32) -> i32;
-    fn Polygon(d: H, p: *const Point, n: i32) -> i32;
 }
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -220,7 +217,7 @@ pub enum Event {
     Crashed(usize, bool),
     Sound(usize, bool),
     Open(String, bool),
-    SaveAs(H, H, String),
+    SaveAs(usize, H, H, String, bool),
     Resize,
     Tick,
     Move,
@@ -256,7 +253,7 @@ fn dp(x: i32) -> i32 {
 }
 unsafe fn font(size: i32, weight: i32) -> H {
     FONTS.with(|m| {
-        *m.borrow_mut().entry((size, weight)).or_insert_with(|| {
+        *m.borrow_mut().entry((px(size), weight)).or_insert_with(|| {
             CreateFontW(
                 -px(size),
                 0,
@@ -304,6 +301,7 @@ unsafe fn paint(h: H) {
         SetBkMode(d, 1);
         for item in &s.list {
             match item {
+                Item::Glyph(r, path, col) => graphics::glyph(d, r.map(px), path, *col),
                 Item::Image(r, name) => graphics::draw(d, name, r.map(px)),
                 Item::Box([x, y, w, b], rad, col) => {
                     SetDCBrushColor(d, rgb(*col));
@@ -330,25 +328,6 @@ unsafe fn paint(h: H) {
                         &mut area,
                         0x8824 | u32::from(*center),
                     );
-                }
-                Item::Poly(p, col) | Item::Line(p, _, col) => {
-                    let pts: Vec<_> = p
-                        .iter()
-                        .map(|(x, y)| Point {
-                            x: px(*x),
-                            y: px(*y),
-                        })
-                        .collect();
-                    if let Item::Line(_, width, _) = item {
-                        let pen = CreatePen(0, px(*width), rgb(*col));
-                        let prev = SelectObject(d, pen);
-                        Polyline(d, pts.as_ptr(), pts.len() as _);
-                        SelectObject(d, prev);
-                        DeleteObject(pen);
-                    } else {
-                        SetDCBrushColor(d, rgb(*col));
-                        Polygon(d, pts.as_ptr(), pts.len() as _);
-                    }
                 }
             }
         }
@@ -418,6 +397,12 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
             } else {
                 1
             };
+        }
+        0x02e0 if l != 0 => {
+            SCALE.with(|s| s.set((w as i32 & 0xffff).max(96)));
+            let r = *(l as *const Rect);
+            SetWindowPos(h, 0, r.l, r.t, r.r - r.l, r.b - r.t, 0x14);
+            signal(Event::Resize);
         }
         0x24 if l != 0 => {
             let p = l as *mut Point;
@@ -680,6 +665,7 @@ fn now(a: &mut App) {
 struct Frame {
     h: H,
     ed: [H; 3],
+    transfers: HashMap<u64, web::Operation>,
     web: Engine,
     previous: Rect,
     wasmax: bool,
@@ -742,6 +728,8 @@ impl Frame {
                     "Название (необязательно)".into()
                 } else if mode == ADD {
                     "example.org".into()
+                } else if mode == DOWNLOADS {
+                    "Поиск по имени файла".into()
                 } else if mode == 101 {
                     format!("Найти в {} или ввести адрес", ENGINES[a.prefs.v[0]])
                 } else {
@@ -789,7 +777,13 @@ impl Frame {
                 SetFocus(self.h);
             }
         }
-        let title = if a.private {
+        let title = if a.page == Some(DOWNLOADS) {
+            if a.private {
+                "Загрузки — NOIVARD • Приватно".into()
+            } else {
+                "Загрузки — NOIVARD".into()
+            }
+        } else if a.private {
             "NOIVARD • Приватно".into()
         } else {
             format!("{} — NOIVARD", a.tab().link.label)
@@ -860,6 +854,7 @@ impl Frame {
                 && !t.pinned
                 && !t.busy
                 && !(t.playing && a.prefs.v[13] > 0)
+                && !a.downloads.iter().any(|e| e.tab == t.id && e.active())
                 && (force || t.sleepy(&a.prefs))
             {
                 self.web.remove(t.id);
@@ -1022,17 +1017,10 @@ impl Frame {
                 }
             }
             6 => {
-                if self.ensure(a) {
-                    a.page = None;
-                    if !a.tab().live {
-                        let t = &mut a.tabs[a.at];
-                        t.live = true;
-                        t.link = Link::new("Загрузки", "about:blank");
-                    }
-                    self.show(a, true);
-                    if !self.web.action(id, 91) {
-                        a.note("Список загрузок недоступен")
-                    }
+                if a.page == Some(DOWNLOADS) {
+                    a.page = None
+                } else {
+                    a.open_panel(DOWNLOADS)
                 }
             }
             8 => {
@@ -1068,11 +1056,8 @@ impl Frame {
             14 | 18 => {
                 let path = if k == 18 {
                     a.dir.clone()
-                } else if a.prefs.folder.is_empty() {
-                    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
-                        .join("Downloads")
                 } else {
-                    a.prefs.folder.clone().into()
+                    web::download_dir(&a.prefs)
                 };
                 if path.is_absolute() && path.is_dir() {
                     let _ = std::process::Command::new(
@@ -1241,20 +1226,119 @@ impl Frame {
             _ => {}
         }
     }
+
+    unsafe fn poll_transfers(&mut self, a: &mut App) -> bool {
+        if self.transfers.is_empty() {
+            return false;
+        }
+        let mut note = None;
+        for e in &mut a.downloads {
+            let Some(op) = self.transfers.get(&e.id) else {
+                continue;
+            };
+            op.refresh(e);
+            if !e.active() {
+                self.transfers.remove(&e.id);
+                note = Some(if e.state == downloads::State::Done {
+                    if downloads::remember(&a.dir, a.private, e).is_err() {
+                        "Файл сохранён, история недоступна".to_owned()
+                    } else {
+                        "Файл сохранён   ·   Ctrl+J".to_owned()
+                    }
+                } else {
+                    e.label()
+                });
+            }
+        }
+        if let Some(msg) = note {
+            a.note(&msg);
+            return true;
+        }
+        a.page == Some(DOWNLOADS)
+    }
+    unsafe fn transfer(&mut self, a: &mut App, id: u64, cmd: downloads::Command) {
+        use downloads::Command::*;
+        if cmd == Clear
+            && !confirm(
+                self.h,
+                "Очистить список завершённых загрузок? Файлы останутся на диске.",
+            )
+        {
+            return;
+        }
+        if matches!(cmd, Clear | Forget) {
+            let mut failed = false;
+            a.downloads.retain(|e| {
+                if e.active() || (cmd == Forget && e.id != id) {
+                    return true;
+                }
+                if !a.private
+                    && e.state == downloads::State::Done
+                    && downloads::forget(&a.dir, e.id).is_err()
+                {
+                    failed = true;
+                    return true;
+                }
+                false
+            });
+            if failed {
+                a.note("Не удалось очистить историю загрузок")
+            }
+            return;
+        }
+        let Some(e) = a.downloads.iter().find(|e| e.id == id) else {
+            return;
+        };
+        let (primary, secondary) = e.actions();
+        if primary != Some(cmd) && secondary != cmd {
+            return;
+        }
+        if cmd == Reveal {
+            let path = Path::new(&e.path);
+            if !path.is_absolute() || !path.is_file() {
+                a.note("Файл перемещён или удалён");
+                return;
+            }
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ILCreateFromPathW(path: W) -> H;
+                fn SHOpenFolderAndSelectItems(pidl: H, n: u32, children: H, flags: u32) -> i32;
+                fn ILFree(pidl: H);
+            }
+            let pidl = ILCreateFromPathW(wide(&e.path).as_ptr());
+            if pidl == 0 || SHOpenFolderAndSelectItems(pidl, 0, 0, 0) < 0 {
+                a.note("Не удалось показать файл в Проводнике")
+            }
+            if pidl != 0 {
+                ILFree(pidl)
+            }
+        } else if self.transfers.get(&id).is_some_and(|op| op.command(cmd)) {
+            self.poll_transfers(a);
+        } else {
+            a.note("Действие недоступно для этой загрузки")
+        }
+    }
     unsafe fn action(&mut self, a: &mut App, act: Act) -> bool {
         let h = self.h;
         let id = a.tab().id;
         if a.full
             && matches!(
                 act,
-                Act::New | Act::Close(_) | Act::Panel(_) | Act::Home | Act::Tab(_)
+                Act::New | Act::Close(_) | Act::Do(6) | Act::Panel(_) | Act::Home | Act::Tab(_)
             )
         {
             self.fullscreen(a)
         }
         match act {
+            Act::Transfer(id, cmd) => self.transfer(a, id, cmd),
             Act::Exit => {
-                if a.tabs.len() == 1
+                if !self.transfers.is_empty()
+                    && !confirm(h, "При закрытии окна загрузки прервутся. Выйти?")
+                {
+                    return true;
+                }
+                if !self.transfers.is_empty()
+                    || a.tabs.len() == 1
                     || a.prefs.v[27] == 0
                     || confirm(h, "Закрыть окно со всеми вкладками?")
                 {
@@ -1286,6 +1370,13 @@ impl Frame {
             Act::Close(i) => {
                 let i = if i == usize::MAX { a.at } else { i };
                 if i < a.tabs.len() {
+                    if a.downloads
+                        .iter()
+                        .any(|e| e.active() && e.tab == a.tabs[i].id)
+                        && !confirm(h, "Загрузка может прерваться. Закрыть вкладку?")
+                    {
+                        return true;
+                    }
                     if a.tabs.len() == 1 && a.prefs.v[3] == 0 {
                         a.save();
                         return false;
@@ -1475,20 +1566,41 @@ impl Frame {
                         }
                     }
                 }
-                Event::SaveAs(p, d, s) => {
-                    let file = Path::new(&s)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("download");
-                    web::save_as(p, d, dialog(self.h, true, file, ""));
-                    continue;
+                Event::SaveAs(tab, p, d, s, ask) => {
+                    let path = if ask {
+                        dialog(self.h, true, &s, "")
+                    } else {
+                        Some(s)
+                    };
+                    let op = web::save_as(p, d, path.as_deref(), ask);
+                    let Some(path) = path else { continue };
+                    if let Some(op) = op {
+                        let e = downloads::Entry::new(tab, path);
+                        self.transfers.insert(e.id, op);
+                        a.downloads.insert(0, e);
+                        a.note("Загрузка началась   ·   Ctrl+J");
+                        self.poll_transfers(a);
+                    } else {
+                        a.note("Не удалось начать загрузку. Проверьте папку")
+                    }
                 }
                 Event::Key(act) => {
                     if !self.action(a, act) {
                         break;
                     }
-                    focus = !matches!(act, Act::Scroll(_) | Act::Set(_) | Act::Del(..));
-                    save = !matches!(act, Act::Scroll(_) | Act::Min | Act::Max | Act::Panel(_));
+                    focus = !matches!(
+                        act,
+                        Act::Transfer(..) | Act::Scroll(_) | Act::Set(_) | Act::Del(..)
+                    );
+                    save = !matches!(
+                        act,
+                        Act::Transfer(..)
+                            | Act::Do(6)
+                            | Act::Scroll(_)
+                            | Act::Min
+                            | Act::Max
+                            | Act::Panel(_)
+                    );
                 }
                 Event::Release => {
                     if self.dragging.take().is_some() {
@@ -1616,8 +1728,14 @@ impl Frame {
                                         a.move_tab(i, j);
                                     }
                                     5 => {
-                                        if confirm(self.h, "Закрыть остальные вкладки?")
-                                        {
+                                        if confirm(
+                                            self.h,
+                                            if self.transfers.is_empty() {
+                                                "Закрыть остальные вкладки?"
+                                            } else {
+                                                "Загрузки могут прерваться. Закрыть остальные вкладки?"
+                                            },
+                                        ) {
                                             let t = a.tabs.remove(i);
                                             for t in a.tabs.drain(..) {
                                                 self.web.remove(t.id)
@@ -1675,7 +1793,7 @@ impl Frame {
                     }
                 }
                 Event::Tick => {
-                    let changed = self.poll(a);
+                    let changed = self.poll(a) | self.poll_transfers(a);
                     let prev = a.time.clone();
                     now(a);
                     self.unload(a, false);
@@ -1727,7 +1845,10 @@ impl Frame {
                     }
                 }
                 Event::Change => {
-                    if !matches!(a.page, Some(GENERAL..=ABOUT | BOOK | HIST | TABS)) {
+                    if !matches!(
+                        a.page,
+                        Some(GENERAL..=ABOUT | BOOK | HIST | TABS | DOWNLOADS)
+                    ) {
                         continue;
                     }
                     a.filter = text(self.ed[1]).to_lowercase();
@@ -1812,7 +1933,9 @@ pub unsafe fn start() {
         return;
     }
     let since = Instant::now();
-    SetProcessDpiAwarenessContext(-2);
+    if SetProcessDpiAwarenessContext(-4) == 0 {
+        SetProcessDpiAwarenessContext(-2);
+    }
     SCALE.with(|s| s.set(GetDpiForSystem().max(96) as i32));
     let inst = GetModuleHandleW(std::ptr::null());
     let name = wide("NOIVARDWindow");
@@ -1916,6 +2039,7 @@ pub unsafe fn start() {
         h,
         ed,
         web: Engine::new(h),
+        transfers: HashMap::new(),
         previous: Rect::default(),
         wasmax: false,
         field_mode: 1000,

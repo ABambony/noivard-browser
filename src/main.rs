@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
+mod downloads;
+mod icons;
 mod privacy;
 mod profile;
 #[cfg(test)]
@@ -39,20 +41,22 @@ const HIST: usize = 8;
 const MENU: usize = 9;
 const ADD: usize = 10;
 const TABS: usize = 11;
+const DOWNLOADS: usize = 12;
 
-const PAGES: [&str; 12] = [
+const PAGES: [&str; 13] = [
     "Основные",
     "Оформление",
     "Производительность",
     "Конфиденциальность",
     "Сайты",
-    "Загрузки и данные",
+    "Файлы и данные",
     "О браузере",
     "Закладки",
     "История",
     "Меню",
     "Новый ярлык",
     "Поиск по вкладкам",
+    "Загрузки",
 ];
 const ENGINES: [&str; 4] = ["Google", "DuckDuckGo", "Bing", "Яндекс"];
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
@@ -455,6 +459,7 @@ impl Tab {
     }
 }
 struct App {
+    downloads: Vec<downloads::Entry>,
     baseline: Prefs,
     prefs: Prefs,
     tabs: Vec<Tab>,
@@ -498,6 +503,7 @@ impl App {
     fn new(prefs: Prefs, private: bool, dir: PathBuf) -> Self {
         let mut a = Self {
             baseline: prefs.clone(),
+            downloads: downloads::load(&dir, private),
             tabs: vec![],
             at: 0,
             next: 0,

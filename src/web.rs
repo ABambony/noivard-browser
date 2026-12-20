@@ -294,11 +294,11 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
                     }
                 }
             }
-        } else if h.kind == DownloadStartingEventHandler && cfg[26] != 0 {
+        } else if h.kind == DownloadStartingEventHandler {
             let d = obj(a, 10);
             if d != 0 {
                 addref(a);
-                signal(Event::SaveAs(a, d, strval(a, 6)))
+                signal(Event::SaveAs(id, a, d, strval(a, 6), cfg[26] != 0))
             } else {
                 call!(a,5,i32=>1);
             }
@@ -306,17 +306,97 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
     }
     0
 }
-pub unsafe fn save_as(a: H, d: H, path: Option<String>) {
-    if let Some(s) = path {
-        if call!(a,7,*const u16=>wide(&s).as_ptr()) < 0 {
-            call!(a,5,i32=>1);
+
+pub unsafe fn download_dir(prefs: &Prefs) -> PathBuf {
+    if !prefs.folder.is_empty() {
+        return prefs.folder.clone().into();
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(id: *const u8, flags: u32, token: H, out: *mut H) -> i32;
+    }
+    let mut p = 0;
+    let downloads = guid(0x374de290123f4565916439c4925e467b);
+    if SHGetKnownFolderPath(downloads.as_ptr(), 0, 0, &mut p) >= 0 && p != 0 {
+        let path = readw(p as _);
+        CoTaskMemFree(p);
+        return path.into();
+    }
+    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Downloads")
+}
+
+// The operation owns the reference returned by get_DownloadOperation until
+// the final state, independently of the deferred DownloadStarting callback.
+pub struct Operation(H);
+impl Drop for Operation {
+    fn drop(&mut self) {
+        unsafe { dropref(self.0) }
+    }
+}
+impl Operation {
+    pub unsafe fn refresh(&self, e: &mut downloads::Entry) {
+        use downloads::State::*;
+        let p = self.0;
+        let mut state = 0;
+        if call!(p,16,*mut i32=>&mut state) < 0 {
+            e.update(Error(-1), false, e.received, e.total);
+            return;
         }
-    } else {
+        let mut total = 0i64;
+        let mut received = e.received as i64;
+        call!(p,12,*mut i64=>&mut total);
+        call!(p,13,*mut i64=>&mut received);
+        let reason = if state == 1 { get(p, 17) } else { 0 };
+        let result = match (state, reason) {
+            (2, _) => Done,
+            (0, _) => Running,
+            (1, 26) => Cancelled,
+            (1, 28) => Paused,
+            _ => Error(reason),
+        };
+        if result == Done {
+            let path = strval(p, 15);
+            if !path.is_empty() {
+                e.path = path
+            }
+        }
+        e.update(
+            result,
+            state == 1 && get(p, 21) != 0,
+            received.max(0) as u64,
+            total.max(0) as u64,
+        );
+    }
+    pub unsafe fn command(&self, cmd: downloads::Command) -> bool {
+        use downloads::Command::*;
+        let i = match cmd {
+            Cancel => 18,
+            Pause => 19,
+            Resume => 20,
+            _ => return false,
+        };
+        call!(self.0, i) >= 0
+    }
+}
+pub unsafe fn save_as(a: H, d: H, path: Option<&str>, ask: bool) -> Option<Operation> {
+    let op = obj(a, 3);
+    let ok = op != 0
+        && path.is_some_and(|s| {
+            Path::new(s).is_absolute() && (!ask || call!(a,7,*const u16=>wide(s).as_ptr()) >= 0)
+        })
+        && call!(a,9,i32=>1) >= 0;
+    if !ok {
         call!(a,5,i32=>1);
     }
-    call!(d, 3);
+    let hr = call!(d, 3);
     dropref(d);
-    dropref(a)
+    dropref(a);
+    if ok && hr >= 0 {
+        Some(Operation(op))
+    } else {
+        dropref(op);
+        None
+    }
 }
 unsafe fn listen(p: H, idx: usize, kind: u128, id: usize, env: H) {
     let c = cb(kind, id, env);
@@ -523,8 +603,11 @@ impl Engine {
             }
             dropref(s)
         }
-        if self.profile != 0 && !a.prefs.folder.is_empty() {
-            call!(self.profile,7,*const u16=>wide(&a.prefs.folder).as_ptr());
+        if self.profile != 0 {
+            let path = download_dir(&a.prefs);
+            if call!(self.profile,7,*const u16=>wide(&path.to_string_lossy()).as_ptr()) < 0 {
+                signal(Event::Note("Не удалось выбрать папку для загрузок"))
+            }
         }
     }
     pub unsafe fn tracking(&self, level: usize) -> bool {
@@ -578,7 +661,8 @@ impl Engine {
                 && !t.playing
                 && !t.pinned
                 && !t.busy
-                && t.id != a.tab().id;
+                && t.id != a.tab().id
+                && !a.downloads.iter().any(|e| e.tab == t.id && e.active());
             if p.suspend != 0 && sleep != p.asleep {
                 if sleep {
                     let cb = cb(TrySuspendCompletedHandler, t.id, 0);

@@ -63,6 +63,34 @@ try {
         }
     }
     Test-Page 'Ready-42'
+    # A local download must use the configured directory, keep existing files and
+    # record the final, collision-free name reported by WebView2.
+    $target = New-Item -ItemType Directory -Path "$root/Тест загрузки"
+    $prefs = [IO.File]::ReadAllText($profileFile)
+    if (!$prefs.Contains("O`t26`t1`n") -or !$prefs.Contains("D`t`n")) {throw 'Missing download preferences'}
+    $prefs = $prefs.Replace("O`t26`t1`n","O`t26`t0`n").Replace("D`t`n","D`t$($target.FullName)`n")
+    [IO.File]::WriteAllText($profileFile,$prefs)
+    [IO.File]::WriteAllText("$target/test.txt","original")
+    [IO.File]::WriteAllText("$www/file.txt","NOIVARD-test")
+    Set-Content -Path "$www/save.html" -Encoding utf8 -Value '<!doctype html><title>SaveTest</title><a id="save" href="file.txt" download="test.txt">file</a><script>document.getElementById("save").click()</script>'
+    $page = Start-Process $exe -ArgumentList 'http://127.0.0.1:17836/save.html' -PassThru
+    try {
+        for ($i=0; $i -lt 60; $i++) {
+            Start-Sleep -Milliseconds 400
+            $page.Refresh()
+            if ($page.HasExited) {throw 'Download process exited'}
+            $record = Get-ChildItem "$profileDir/downloads/*.json" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($record) {break}
+        }
+        Write-Host "Saved files $((Get-ChildItem $target).Name)"
+        if (!$record) {throw 'Download did not finish'}
+        $data = Get-Content -Raw -LiteralPath $record.FullName | ConvertFrom-Json
+        if ((Split-Path $data.path) -ne $target.FullName -or $data.size -ne 12 -or [IO.File]::ReadAllText($data.path) -ne "NOIVARD-test") {throw 'Incorrect saved file'}
+        if ([IO.File]::ReadAllText("$target/test.txt") -ne "original") {throw 'Overwrote existing file'}
+        if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) { throw 'Close after download failed' }
+    } finally {
+        if (!$page.HasExited) { $page.Kill() }
+    }
     $prefs = [IO.File]::ReadAllText($profileFile)
     if (!$prefs.Contains("O`t20`t1`n")) { throw 'JavaScript setting not found' }
     [IO.File]::WriteAllText($profileFile,$prefs.Replace("O`t20`t1`n","O`t20`t0`n"))

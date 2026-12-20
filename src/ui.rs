@@ -25,12 +25,12 @@ pub enum Act {
     Go,
     Add,
     Scroll(i32),
+    Transfer(u64, downloads::Command),
 }
 pub enum Item {
     Image(R, &'static str),
     Box(R, i32, C),
-    Line(Vec<(i32, i32)>, i32, C),
-    Poly(Vec<(i32, i32)>, C),
+    Glyph(R, icons::Icon, C),
     Text(R, String, i32, i32, C, bool),
 }
 pub struct Scene {
@@ -57,11 +57,12 @@ impl Scene {
     fn rect(&mut self, r: R, k: i32, c: C) {
         self.list.push(Item::Box(r, k, c))
     }
-    fn line(&mut self, pts: &[(i32, i32)], width: i32, c: C) {
-        self.list.push(Item::Line(pts.to_vec(), width, c))
-    }
-    fn poly(&mut self, pts: Vec<(i32, i32)>, c: C) {
-        self.list.push(Item::Poly(pts, c))
+    fn glyph(&mut self, x: i32, y: i32, size: i32, path: icons::Icon, col: C) {
+        self.list.push(Item::Glyph(
+            [x - size / 2, y - size / 2, size, size],
+            path,
+            col,
+        ))
     }
     fn text(&mut self, r: R, t: &str, size: i32, weight: i32, color: C, center: bool) {
         self.list
@@ -88,96 +89,35 @@ impl Scene {
         self.hitbox(r, a, app);
         let [x, y, w, h] = r;
         let (x, y) = (x + w / 2, y + h / 2);
-        let p: &[(i32, i32)] = match a {
-            Act::New | Act::Add => &[(-7, 0), (7, 0), (0, 0), (0, -7), (0, 7)],
-            Act::Min => &[(-6, 0), (6, 0)],
-            Act::Max => &[(-5, -5), (5, -5), (5, 5), (-5, 5), (-5, -5)],
-            Act::Back => &[(7, 0), (-7, 0), (-1, -6), (-7, 0), (-1, 6)],
-            Act::Forward | Act::Go => &[(-7, 0), (7, 0), (1, -6), (7, 0), (1, 6)],
-            Act::Home => &[
-                (-8, 0),
-                (0, -7),
-                (8, 0),
-                (6, -2),
-                (6, 7),
-                (2, 7),
-                (2, 2),
-                (-2, 2),
-                (-2, 7),
-                (-6, 7),
-                (-6, -2),
-            ],
-            Act::Star => &[
-                (0, -8),
-                (3, -3),
-                (8, -2),
-                (4, 2),
-                (5, 8),
-                (0, 5),
-                (-5, 8),
-                (-4, 2),
-                (-8, -2),
-                (-3, -3),
-                (0, -8),
-            ],
-            Act::Reload if !app.tab().busy => &[
-                (6, 3),
-                (3, 6),
-                (-2, 6),
-                (-6, 3),
-                (-6, -3),
-                (-3, -6),
-                (2, -6),
-                (6, -3),
-                (6, -7),
-                (6, -2),
-                (1, -2),
-            ],
-            Act::Do(6) => &[(0, -8), (0, 3), (-5, -2), (0, 3), (5, -2)],
-            Act::Do(26) => &[
-                (0, -8),
-                (7, -5),
-                (7, 0),
-                (5, 5),
-                (0, 9),
-                (-5, 5),
-                (-7, 0),
-                (-7, -5),
-                (0, -8),
-            ],
-            Act::Panel(TABS) => &[(-5, -2), (0, 3), (5, -2)],
-            Act::Panel(BOOK) => &[(-5, -7), (5, -7), (5, 7), (0, 3), (-5, 7), (-5, -7)],
-            Act::Do(21) => {
-                for d in [-5, 0, 5] {
-                    self.line(&[(x - 7, y + d), (x + 7, y + d)], 1, col)
-                }
-                return;
-            }
-            _ => &[(-5, -5), (5, 5)],
+        let path = match a {
+            Act::New | Act::Add => icons::PLUS,
+            Act::Min => icons::MIN,
+            Act::Max if app.max => icons::RESTORE,
+            Act::Max => icons::MAX,
+            Act::Back => icons::BACK,
+            Act::Forward | Act::Go => icons::FORWARD,
+            Act::Home => icons::HOME,
+            Act::Star => icons::STAR,
+            Act::Reload if !app.tab().busy => icons::RELOAD,
+            Act::Do(6) => icons::DOWNLOAD,
+            Act::Do(26) => icons::SHIELD,
+            Act::Panel(TABS) => icons::CHEVRON,
+            Act::Panel(BOOK) => icons::BOOKMARK,
+            Act::Do(21) => icons::MENU_LINES,
+            _ => icons::CLOSE,
         };
-        if matches!(a, Act::Exit | Act::Close(_) | Act::Del(_, _) | Act::Dismiss)
-            || (a == Act::Reload && app.tab().busy)
-        {
-            self.line(&[(x - 5, y + 5), (x + 5, y - 5)], 1, col)
-        }
-        if a == Act::Do(6) {
-            self.line(
-                &[
-                    (x - 7, y + 5),
-                    (x - 7, y + 7),
-                    (x + 7, y + 7),
-                    (x + 7, y + 5),
-                ],
-                1,
-                col,
-            )
-        }
-        let pts = p.iter().map(|(a, b)| (x + a, y + b)).collect::<Vec<_>>();
-        if a == Act::Star && app.prefs.stars.iter().any(|e| e.url == app.tab().link.url) {
-            self.poly(pts, 0xe6ad40)
+        let col = if a == Act::Star && app.prefs.stars.iter().any(|e| e.url == app.tab().link.url) {
+            0xe6a12d
         } else {
-            self.line(&pts, 1, col)
-        }
+            col
+        };
+        let size = match a {
+            Act::Min | Act::Max | Act::Exit | Act::Close(_) | Act::Del(..) => 16,
+            Act::Go => 22,
+            Act::Panel(TABS) => 18,
+            _ => 20,
+        };
+        self.glyph(x, y, size, path, col)
     }
 }
 fn site_icon(url: &str) -> Option<&'static str> {
@@ -244,9 +184,7 @@ fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, accent: C) {
         s.list
             .push(Item::Image([x + 20, mid - 11, 22, 22], "google"))
     } else {
-        s.rect([x + 21, mid - 9, 15, 15], 8, sub);
-        s.rect([x + 23, mid - 7, 11, 11], 6, tile);
-        s.line(&[(x + 33, mid + 3), (x + 40, mid + 10)], 2, sub);
+        s.glyph(x + 30, mid, 22, icons::SEARCH, sub);
     }
     s.field = Some(([x + 57, mid - 11, sw - 123, 23], tile, fg));
     let go = [x + sw - 49, mid - 19, 38, 38];
@@ -304,8 +242,7 @@ fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, accent: C) {
                     )
                 }
             } else {
-                s.line(&[(cx - 8, mid), (cx + 8, mid)], 2, sub);
-                s.line(&[(cx, mid - 8), (cx, mid + 8)], 2, sub)
+                s.glyph(cx, mid, 24, icons::PLUS, sub)
             }
             s.text(
                 [cx - tw / 2 + 2, y + size + 7, tw - 4, 22],
@@ -331,10 +268,7 @@ fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, accent: C) {
     s.rect(b, 18, 0x414146);
     s.rect([b[0] + 1, b[1] + 1, 142, 34], 17, 0x1c1c20);
     s.hitbox(b, Act::Panel(LOOK), a);
-    for (u, v) in [(-4, 4), (4, 11)] {
-        s.line(&[(w - 150, bottom + u), (w - 134, bottom + u)], 1, fg);
-        s.rect([w - 152 + v, bottom + u - 2, 5, 5], 3, fg)
-    }
+    s.glyph(w - 142, bottom, 20, icons::SLIDERS, fg);
     s.text(
         [w - 128, bottom - 12, 96, 24],
         "Оформление",
@@ -404,23 +338,17 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         if tab.link.url.is_empty() && !tab.busy {
             s.list.push(Item::Image([x + 7, dy - 8, 18, 16], "mark"));
         } else if tab.muted || tab.playing {
-            s.poly(
-                vec![
-                    (x + 8, dy - 2),
-                    (x + 11, dy - 2),
-                    (x + 15, dy - 6),
-                    (x + 15, dy + 6),
-                    (x + 11, dy + 2),
-                    (x + 8, dy + 2),
-                ],
+            s.glyph(
+                x + 15,
+                dy,
+                18,
+                if tab.muted {
+                    icons::MUTED
+                } else {
+                    icons::AUDIO
+                },
                 dot,
-            );
-            if tab.muted {
-                s.line(&[(x + 17, dy - 3), (x + 22, dy + 3)], 1, dot);
-                s.line(&[(x + 17, dy + 3), (x + 22, dy - 3)], 1, dot)
-            } else {
-                s.line(&[(x + 18, dy - 4), (x + 21, dy), (x + 18, dy + 4)], 1, dot)
-            }
+            )
         } else if let Some(icon) = site_icon(&tab.link.url) {
             s.list.push(Item::Image([x + 7, dy - 8, 16, 16], icon))
         } else {
@@ -487,9 +415,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
     let len = w - 294;
     let bh = if compact { 25 } else { 33 };
     s.rect([148, nav - bh / 2, len, bh], 10, field);
-    s.rect([161, nav - 6, 11, 11], 6, dim);
-    s.rect([162, nav - 5, 9, 9], 5, field);
-    s.line(&[(170, nav + 3), (174, nav + 7)], 1, dim);
+    s.glyph(167, nav, 18, icons::SEARCH, dim);
     s.input = Some(([184, nav - 8, len - 74, 18], field, ink));
     s.icon([148 + len - 34, nav - 14, 29, 28], Act::Star, a, ink);
     let shield_on = a.prefs.v[15] != 0
@@ -501,17 +427,30 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         if shield_on { accent } else { dim },
     );
     if shield_on {
-        s.line(
-            &[(w - 126, nav), (w - 124, nav + 2), (w - 120, nav - 3)],
-            1,
-            accent,
-        )
+        s.glyph(w - 123, nav, 20, icons::CHECK, accent)
     }
     for (i, act) in [Act::Panel(BOOK), Act::Do(6), Act::Do(21)]
         .into_iter()
         .enumerate()
     {
         s.icon([w - 105 + 33 * i as i32, nav - 15, 31, 30], act, a, ink)
+    }
+    let count = a.downloads.iter().filter(|e| e.active()).count();
+    if count > 0 {
+        let r = [w - 56, nav - 15, 17, 15];
+        s.rect(r, 7, if light { 0x205dd0 } else { 0x86d5ff });
+        s.text(
+            r,
+            &if count > 9 {
+                "9+".into()
+            } else {
+                count.to_string()
+            },
+            11,
+            700,
+            base,
+            true,
+        )
     }
     if a.prefs.v[10] == 1 && !a.full {
         if a.prefs.stars.is_empty() {
@@ -581,9 +520,9 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             ink,
             false,
         );
-        let step = ((h - t - 91) / 10).clamp(24, 35);
+        let step = ((h - t - 91) / 11).clamp(24, 35);
         for (j, p) in [
-            MENU, BOOK, HIST, GENERAL, LOOK, SMART, PRIV, SITES, FILES, ABOUT,
+            MENU, BOOK, HIST, DOWNLOADS, GENERAL, LOOK, SMART, PRIV, SITES, FILES, ABOUT,
         ]
         .iter()
         .enumerate()
@@ -620,338 +559,337 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             false,
         );
         s.icon([bx + bw - 32, sy + 1, 32, 32], Act::Dismiss, a, ink);
-        let mut rows: Vec<(String, String, Act)> = vec![];
-        let searching = page <= ABOUT && !a.filter.is_empty();
-        for (i, (name, group, opts, _)) in OPTS.iter().enumerate() {
-            if if searching {
-                name.to_lowercase().contains(&a.filter)
-                    || opts.iter().any(|s| s.to_lowercase().contains(&a.filter))
-            } else {
-                *group == page
-            } {
-                let v = a.prefs.v[i];
-                let val = if opts.is_empty() {
-                    if v == 1 {
-                        "Вкл"
-                    } else {
-                        "Выкл"
-                    }
+        if page == DOWNLOADS {
+            downloads_panel(
+                &mut s,
+                a,
+                [bx, sy + 54, bw, h - sy - 54],
+                [ink, dim, base, field, accent],
+            );
+        } else {
+            let mut rows: Vec<(String, String, Act)> = vec![];
+            let searching = page <= ABOUT && !a.filter.is_empty();
+            for (i, (name, group, opts, _)) in OPTS.iter().enumerate() {
+                if if searching {
+                    name.to_lowercase().contains(&a.filter)
+                        || opts.iter().any(|s| s.to_lowercase().contains(&a.filter))
                 } else {
-                    opts[v]
-                };
-                rows.push((name.to_string(), val.into(), Act::Set(i)))
-            }
-        }
-        let mut y = sy + 54;
-        if page <= ABOUT {
-            s.rect([bx, y, bw, 39], 10, if light { 0xd2d8e1 } else { 0x35353c });
-            s.rect([bx + 1, y + 1, bw - 2, 37], 9, field);
-            s.rect([bx + 14, y + 12, 12, 12], 6, dim);
-            s.rect([bx + 15, y + 13, 10, 10], 5, field);
-            s.line(&[(bx + 24, y + 22), (bx + 29, y + 27)], 1, dim);
-            s.field = Some(([bx + 40, y + 9, bw - 56, 22], field, ink));
-            y += 54
-        }
-        let mut push = |label: &str, value: &str, op: usize| {
-            rows.push((label.into(), value.into(), Act::Do(op)))
-        };
-        match page {
-            _ if searching => {}
-            MENU => {
-                for (i, (n, v)) in [
-                    ("Новая вкладка", "Ctrl+T"),
-                    ("Новое окно", "Ctrl+N"),
-                    ("Приватное окно", "Ctrl+Shift+N"),
-                    ("Вернуть закрытую вкладку", "Ctrl+Shift+T"),
-                    ("Печать", "Ctrl+P"),
-                    ("Полный экран", "F11"),
-                    ("Загрузки", "Ctrl+J"),
-                    ("Сделать снимок страницы", "Ctrl+Shift+S"),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    push(n, v, i)
+                    *group == page
+                } {
+                    let v = a.prefs.v[i];
+                    let val = if opts.is_empty() {
+                        if v == 1 {
+                            "Вкл"
+                        } else {
+                            "Выкл"
+                        }
+                    } else {
+                        opts[v]
+                    };
+                    rows.push((name.to_string(), val.into(), Act::Set(i)))
                 }
             }
-            GENERAL => {
-                push("Адрес домашнего сайта", &a.prefs.home, 8);
-                push("Браузер по умолчанию", "Выбрать в Windows", 28)
+            let mut y = sy + 54;
+            if page <= ABOUT {
+                s.rect([bx, y, bw, 39], 10, if light { 0xd2d8e1 } else { 0x35353c });
+                s.rect([bx + 1, y + 1, bw - 2, 37], 9, field);
+                s.glyph(bx + 21, y + 19, 18, icons::SEARCH, dim);
+                s.field = Some(([bx + 40, y + 9, bw - 56, 22], field, ink));
+                y += 54
             }
-            PRIV => {
-                push(
-                    "Исключения фильтра",
-                    &format!("Сайтов: {}", a.prefs.exceptions.len()),
-                    27,
-                );
-                push("Удалить cookies и данные сайтов", "Потребуется вход", 9);
-                push("Очистить кэш", "", 10);
-                push("Очистить историю", "", 11)
-            }
-            SMART => {
-                push("Выгрузить фоновые вкладки", "Сейчас", 12);
-                push(
-                    "Вкладок в памяти",
-                    &format!(
-                        "{} из {}",
-                        a.tabs.iter().filter(|t| t.live).count(),
-                        a.tabs.len()
-                    ),
-                    99,
-                )
-            }
-            SITES => push("Заблокировано за сеанс", &a.blocked.to_string(), 99),
-            FILES => {
-                push("Последние загрузки", "Ctrl+J", 6);
-                push(
-                    "Папка загрузок",
-                    if a.prefs.folder.is_empty() {
-                        "Системная"
-                    } else {
-                        &a.prefs.folder
-                    },
-                    13,
-                );
-                push("Открыть папку загрузок", "", 14);
-                push("Экспорт закладок", "HTML", 15);
-                push("Импорт закладок", "HTML", 16);
-                push("Сбросить настройки", "", 17)
-            }
-            ABOUT => {
-                push(
-                    "NOIVARD Browser",
-                    concat!(env!("CARGO_PKG_VERSION"), "  /  Windows x64"),
-                    99,
-                );
-                push("Проверить обновления", &a.status, 20);
-                push("NOIVARD Studio", "Репозиторий на GitHub", 22);
-                push("Интерфейс", "Rust + Win32", 99);
-                push("От запуска кода до отрисовки", &a.timing, 99);
-                push("Веб-движок", "Microsoft WebView2", 99);
+            let mut push = |label: &str, value: &str, op: usize| {
+                rows.push((label.into(), value.into(), Act::Do(op)))
+            };
+            match page {
+                _ if searching => {}
+                MENU => {
+                    for (i, (n, v)) in [
+                        ("Новая вкладка", "Ctrl+T"),
+                        ("Новое окно", "Ctrl+N"),
+                        ("Приватное окно", "Ctrl+Shift+N"),
+                        ("Вернуть закрытую вкладку", "Ctrl+Shift+T"),
+                        ("Печать", "Ctrl+P"),
+                        ("Полный экран", "F11"),
+                        ("Загрузки", "Ctrl+J"),
+                        ("Сделать снимок страницы", "Ctrl+Shift+S"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        push(n, v, i)
+                    }
+                }
+                GENERAL => {
+                    push("Адрес домашнего сайта", &a.prefs.home, 8);
+                    push("Браузер по умолчанию", "Выбрать в Windows", 28)
+                }
+                PRIV => {
+                    push(
+                        "Исключения фильтра",
+                        &format!("Сайтов: {}", a.prefs.exceptions.len()),
+                        27,
+                    );
+                    push("Удалить cookies и данные сайтов", "Потребуется вход", 9);
+                    push("Очистить кэш", "", 10);
+                    push("Очистить историю", "", 11)
+                }
+                SMART => {
+                    push("Выгрузить фоновые вкладки", "Сейчас", 12);
+                    push(
+                        "Вкладок в памяти",
+                        &format!(
+                            "{} из {}",
+                            a.tabs.iter().filter(|t| t.live).count(),
+                            a.tabs.len()
+                        ),
+                        99,
+                    )
+                }
+                SITES => push("Заблокировано за сеанс", &a.blocked.to_string(), 99),
+                FILES => {
+                    push("Последние загрузки", "Ctrl+J", 6);
+                    push(
+                        "Папка загрузок",
+                        if a.prefs.folder.is_empty() {
+                            "Системная"
+                        } else {
+                            &a.prefs.folder
+                        },
+                        13,
+                    );
+                    push("Открыть папку загрузок", "", 14);
+                    push("Экспорт закладок", "HTML", 15);
+                    push("Импорт закладок", "HTML", 16);
+                    push("Сбросить настройки", "", 17)
+                }
+                ABOUT => {
+                    push(
+                        "NOIVARD Browser",
+                        concat!(env!("CARGO_PKG_VERSION"), "  /  Windows x64"),
+                        99,
+                    );
+                    push("Проверить обновления", &a.status, 20);
+                    push("NOIVARD Studio", "Репозиторий на GitHub", 22);
+                    push("Интерфейс", "Rust + Win32", 99);
+                    push("От запуска кода до отрисовки", &a.timing, 99);
+                    push("Веб-движок", "Microsoft WebView2", 99);
 
-                push("Лицензии компонентов", "Открыть", 30);
-                push("Открыть папку профиля", "", 18)
-            }
-            ADD => {
-                s.text(
-                    [bx, y, bw, 25],
-                    if a.from == Some(GENERAL) {
-                        "Введите адрес домашней страницы"
+                    push("Лицензии компонентов", "Открыть", 30);
+                    push("Открыть папку профиля", "", 18)
+                }
+                ADD => {
+                    s.text(
+                        [bx, y, bw, 25],
+                        if a.from == Some(GENERAL) {
+                            "Введите адрес домашней страницы"
+                        } else {
+                            "Адрес и название ярлыка"
+                        },
+                        14,
+                        400,
+                        dim,
+                        false,
+                    );
+                    y += 36;
+                    s.rect([bx, y, bw, 44], 9, field);
+                    s.field = Some(([bx + 12, y + 10, bw - 24, 25], field, ink));
+                    y += 54;
+                    if a.from != Some(GENERAL) {
+                        s.rect([bx, y, bw, 44], 9, field);
+                        s.pin_name = Some(([bx + 12, y + 10, bw - 24, 25], field, ink));
+                        y += 56;
+                    }
+                    push(
+                        if a.from == Some(GENERAL) {
+                            "Сохранить адрес"
+                        } else if a.edit_pin.is_some() {
+                            "Сохранить ярлык"
+                        } else {
+                            "Добавить ярлык"
+                        },
+                        "Enter",
+                        19,
+                    )
+                }
+                TABS => {
+                    s.rect([bx, y, bw, 42], 10, field);
+                    s.field = Some(([bx + 14, y + 9, bw - 28, 25], field, ink));
+                    y += 58;
+                    for (i, t) in a.matching_tabs() {
+                        let prefix = if i == a.at {
+                            "Текущая  ·  "
+                        } else if t.pinned {
+                            "Закреплена  ·  "
+                        } else {
+                            ""
+                        };
+                        rows.push((
+                            format!("{prefix}{}", t.link.label),
+                            t.link.url.clone(),
+                            Act::Tab(i),
+                        ));
+                    }
+                }
+                BOOK | HIST => {
+                    s.rect([bx, y, bw, 42], 10, field);
+                    s.field = Some(([bx + 14, y + 9, bw - 28, 25], field, ink));
+                    y += 58;
+                    let l = if page == BOOK {
+                        &a.prefs.stars
                     } else {
-                        "Адрес и название ярлыка"
+                        &a.prefs.history
+                    };
+                    if page == HIST && !l.is_empty() {
+                        push("Очистить историю", "", 11)
+                    }
+                    for (i, e) in l.iter().enumerate() {
+                        if a.filter.is_empty()
+                            || format!("{} {}", e.label, e.url)
+                                .to_lowercase()
+                                .contains(&a.filter.to_lowercase())
+                        {
+                            rows.push((e.label.clone(), e.url.clone(), Act::Open(page, i)))
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let rh = if w < 850 || matches!(page, HIST | BOOK | TABS) {
+                54
+            } else {
+                50
+            };
+            let cap = ((h - y - 48) / rh).max(1) as usize;
+            s.maxscroll = rows.len().saturating_sub(cap);
+            if rows.is_empty() {
+                s.text(
+                    [bx, y, bw, 45],
+                    if !a.filter.is_empty() {
+                        "Ничего не найдено"
+                    } else if page == BOOK {
+                        "Сохранить текущий сайт можно через Ctrl+D"
+                    } else {
+                        "Здесь пока пусто"
                     },
-                    14,
+                    15,
                     400,
                     dim,
                     false,
-                );
-                y += 36;
-                s.rect([bx, y, bw, 44], 9, field);
-                s.field = Some(([bx + 12, y + 10, bw - 24, 25], field, ink));
-                y += 54;
-                if a.from != Some(GENERAL) {
-                    s.rect([bx, y, bw, 44], 9, field);
-                    s.pin_name = Some(([bx + 12, y + 10, bw - 24, 25], field, ink));
-                    y += 56;
-                }
-                push(
-                    if a.from == Some(GENERAL) {
-                        "Сохранить адрес"
-                    } else if a.edit_pin.is_some() {
-                        "Сохранить ярлык"
-                    } else {
-                        "Добавить ярлык"
-                    },
-                    "Enter",
-                    19,
                 )
             }
-            TABS => {
-                s.rect([bx, y, bw, 42], 10, field);
-                s.field = Some(([bx + 14, y + 9, bw - 28, 25], field, ink));
-                y += 58;
-                for (i, t) in a.matching_tabs() {
-                    let prefix = if i == a.at {
-                        "Текущая  ·  "
-                    } else if t.pinned {
-                        "Закреплена  ·  "
+            for (label, value, act) in rows.iter().skip(a.scroll.min(s.maxscroll)).take(cap) {
+                let b = [bx, y, bw, rh - 1];
+                s.rect(b, 8, base);
+                if *act != Act::Do(99) {
+                    s.hitbox(b, *act, a)
+                }
+                if let Act::Set(i) = *act {
+                    let toggle = OPTS[i].2.is_empty();
+                    let width = if toggle {
+                        38
                     } else {
-                        ""
+                        (bw * 39 / 100).clamp(170, 254)
                     };
-                    rows.push((
-                        format!("{prefix}{}", t.link.label),
-                        t.link.url.clone(),
-                        Act::Tab(i),
-                    ));
-                }
-            }
-            BOOK | HIST => {
-                s.rect([bx, y, bw, 42], 10, field);
-                s.field = Some(([bx + 14, y + 9, bw - 28, 25], field, ink));
-                y += 58;
-                let l = if page == BOOK {
-                    &a.prefs.stars
-                } else {
-                    &a.prefs.history
-                };
-                if page == HIST && !l.is_empty() {
-                    push("Очистить историю", "", 11)
-                }
-                for (i, e) in l.iter().enumerate() {
-                    if a.filter.is_empty()
-                        || format!("{} {}", e.label, e.url)
-                            .to_lowercase()
-                            .contains(&a.filter.to_lowercase())
-                    {
-                        rows.push((e.label.clone(), e.url.clone(), Act::Open(page, i)))
+                    let x = bx + bw - width - 14;
+                    let cy = y + rh / 2;
+                    s.text([bx + 15, y, x - bx - 23, rh], label, 13, 400, ink, false);
+                    if toggle {
+                        let on = a.prefs.v[i] > 0;
+                        s.rect(
+                            [x, cy - 10, 38, 20],
+                            10,
+                            if on {
+                                accent
+                            } else if light {
+                                0xb1b9c7
+                            } else {
+                                0x54545f
+                            },
+                        );
+                        s.rect(
+                            [x + if on { 21 } else { 3 }, cy - 7, 14, 14],
+                            7,
+                            if on { base } else { 0xffffff },
+                        );
+                    } else {
+                        s.rect(
+                            [x, cy - 16, width, 32],
+                            8,
+                            if light { 0xcdd4df } else { 0x47474f },
+                        );
+                        s.rect(
+                            [x + 1, cy - 15, width - 2, 30],
+                            7,
+                            if light { 0xffffff } else { 0x303035 },
+                        );
+                        s.text(
+                            [x + 11, cy - 14, width - 39, 28],
+                            value,
+                            13,
+                            400,
+                            ink,
+                            false,
+                        );
+                        s.glyph(x + width - 18, cy, 16, icons::CHEVRON, ink)
                     }
+                    y += rh;
+                    continue;
                 }
-            }
-            _ => {}
-        }
-        let rh = if w < 850 || matches!(page, HIST | BOOK | TABS) {
-            54
-        } else {
-            50
-        };
-        let cap = ((h - y - 48) / rh).max(1) as usize;
-        s.maxscroll = rows.len().saturating_sub(cap);
-        if rows.is_empty() {
-            s.text(
-                [bx, y, bw, 45],
-                if !a.filter.is_empty() {
-                    "Ничего не найдено"
-                } else if page == BOOK {
-                    "Сохранить текущий сайт можно через Ctrl+D"
-                } else {
-                    "Здесь пока пусто"
-                },
-                15,
-                400,
-                dim,
-                false,
-            )
-        }
-        for (label, value, act) in rows.iter().skip(a.scroll.min(s.maxscroll)).take(cap) {
-            let b = [bx, y, bw, rh - 1];
-            s.rect(b, 8, base);
-            if *act != Act::Do(99) {
-                s.hitbox(b, *act, a)
-            }
-            if let Act::Set(i) = *act {
-                let toggle = OPTS[i].2.is_empty();
-                let width = if toggle {
-                    38
-                } else {
-                    (bw * 39 / 100).clamp(170, 254)
-                };
-                let x = bx + bw - width - 14;
-                let cy = y + rh / 2;
-                s.text([bx + 15, y, x - bx - 23, rh], label, 13, 400, ink, false);
-                if toggle {
-                    let on = a.prefs.v[i] > 0;
-                    s.rect(
-                        [x, cy - 10, 38, 20],
-                        10,
-                        if on {
-                            accent
-                        } else if light {
-                            0xb1b9c7
-                        } else {
-                            0x54545f
-                        },
-                    );
-                    s.rect(
-                        [x + if on { 21 } else { 3 }, cy - 7, 14, 14],
-                        7,
-                        if on { base } else { 0xffffff },
-                    );
-                } else {
-                    s.rect(
-                        [x, cy - 16, width, 32],
-                        8,
-                        if light { 0xcdd4df } else { 0x47474f },
-                    );
-                    s.rect(
-                        [x + 1, cy - 15, width - 2, 30],
-                        7,
-                        if light { 0xffffff } else { 0x303035 },
-                    );
+                let small = w < 850 || matches!(act, Act::Open(..) | Act::Tab(_));
+                let sw = if small { bw - 65 } else { bw * 58 / 100 };
+                s.text(
+                    [bx + 16, y + 2, sw, if small { rh / 2 - 1 } else { rh - 8 }],
+                    label,
+                    13,
+                    400,
+                    ink,
+                    false,
+                );
+                if let Act::Open(p, i) = *act {
+                    s.icon([bx + bw - 43, y + 8, 31, 32], Act::Del(p, i), a, dim)
+                }
+                if small {
                     s.text(
-                        [x + 11, cy - 14, width - 39, 28],
+                        [bx + 16, y + rh / 2 - 2, bw - 67, rh / 2 - 6],
+                        value,
+                        12,
+                        400,
+                        dim,
+                        false,
+                    )
+                } else {
+                    s.text(
+                        [bx + sw + 22, y + 2, bw - sw - 40, rh - 8],
                         value,
                         13,
                         400,
-                        ink,
+                        if *act == Act::Do(99) { dim } else { accent },
                         false,
-                    );
-                    s.line(
-                        &[
-                            (x + width - 23, cy - 2),
-                            (x + width - 18, cy + 3),
-                            (x + width - 13, cy - 2),
-                        ],
-                        1,
-                        ink,
                     )
                 }
                 y += rh;
-                continue;
             }
-            let small = w < 850 || matches!(act, Act::Open(..) | Act::Tab(_));
-            let sw = if small { bw - 65 } else { bw * 58 / 100 };
-            s.text(
-                [bx + 16, y + 2, sw, if small { rh / 2 - 1 } else { rh - 8 }],
-                label,
-                13,
-                400,
-                ink,
-                false,
-            );
-            if let Act::Open(p, i) = *act {
-                s.icon([bx + bw - 43, y + 8, 31, 32], Act::Del(p, i), a, dim)
-            }
-            if small {
+            if s.maxscroll > 0 {
+                for (j, d) in [-1, 1].iter().enumerate() {
+                    let b = [bx + bw - 92 + j as i32 * 47, h - 42, 44, 29];
+                    s.rect(b, 8, base);
+                    s.hitbox(b, Act::Scroll(*d), a);
+                    s.text(b, if j == 0 { "↑" } else { "↓" }, 18, 400, ink, true)
+                }
                 s.text(
-                    [bx + 16, y + rh / 2 - 2, bw - 67, rh / 2 - 6],
-                    value,
+                    [bx, h - 42, bw - 110, 30],
+                    &format!(
+                        "{}–{}  /  {}",
+                        a.scroll.min(s.maxscroll) + 1,
+                        (a.scroll.min(s.maxscroll) + cap).min(rows.len()),
+                        rows.len()
+                    ),
                     12,
                     400,
                     dim,
                     false,
                 )
-            } else {
-                s.text(
-                    [bx + sw + 22, y + 2, bw - sw - 40, rh - 8],
-                    value,
-                    13,
-                    400,
-                    if *act == Act::Do(99) { dim } else { accent },
-                    false,
-                )
             }
-            y += rh;
-        }
-        if s.maxscroll > 0 {
-            for (j, d) in [-1, 1].iter().enumerate() {
-                let b = [bx + bw - 92 + j as i32 * 47, h - 42, 44, 29];
-                s.rect(b, 8, base);
-                s.hitbox(b, Act::Scroll(*d), a);
-                s.text(b, if j == 0 { "↑" } else { "↓" }, 18, 400, ink, true)
-            }
-            s.text(
-                [bx, h - 42, bw - 110, 30],
-                &format!(
-                    "{}–{}  /  {}",
-                    a.scroll.min(s.maxscroll) + 1,
-                    (a.scroll.min(s.maxscroll) + cap).min(rows.len()),
-                    rows.len()
-                ),
-                12,
-                400,
-                dim,
-                false,
-            )
         }
     }
     if a.until > Instant::now() && !a.notice.is_empty() {
@@ -972,3 +910,184 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
 }
 #[cfg(not(windows))]
 include!("preview.rs");
+
+fn downloads_panel(
+    s: &mut Scene,
+    a: &App,
+    [x, y, w, h]: R,
+    [ink, dim, base, field, accent]: [C; 5],
+) {
+    use downloads::{Command::*, State};
+    let light = a.prefs.v[5] == 1;
+    let highlight = if light { 0x1854b2 } else { 0x89ccff };
+    let clear = a.downloads.iter().any(|e| !e.active());
+    let width = w - if clear { 248 } else { 114 };
+    s.rect([x, y, width, 38], 10, base);
+    s.glyph(x + 19, y + 19, 18, icons::SEARCH, dim);
+    s.field = Some(([x + 35, y + 8, width - 44, 23], base, ink));
+    let folder = [x + width + 8, y, 106, 38];
+    s.rect(folder, 10, base);
+    s.hitbox(folder, Act::Do(14), a);
+    s.glyph(folder[0] + 22, y + 19, 18, icons::FOLDER, accent);
+    s.text([folder[0] + 40, y, 63, 38], "Папка", 14, 500, ink, false);
+    if clear {
+        let b = [x + w - 126, y, 126, 38];
+        s.rect(b, 10, base);
+        s.hitbox(b, Act::Transfer(0, Clear), a);
+        s.text(b, "Очистить список", 13, 400, ink, true)
+    }
+    let mut entries: Vec<_> = a
+        .downloads
+        .iter()
+        .filter(|e| e.path.to_lowercase().contains(&a.filter))
+        .collect();
+    entries.sort_by_key(|e| !e.active());
+    if entries.is_empty() {
+        let mid = y + 40 + (h - 40) / 2;
+        let empty = a.filter.is_empty();
+        s.glyph(
+            x + w / 2,
+            mid - 42,
+            36,
+            if empty {
+                icons::DOWNLOAD
+            } else {
+                icons::SEARCH
+            },
+            dim,
+        );
+        s.text(
+            [x, mid - 12, w, 28],
+            if empty {
+                "Пока нет загрузок"
+            } else {
+                "Файлы не найдены"
+            },
+            18,
+            600,
+            ink,
+            true,
+        );
+        s.text(
+            [x, mid + 18, w, 26],
+            if !empty {
+                "Попробуйте другое название"
+            } else if a.private {
+                "Список исчезнет при закрытии приватного окна"
+            } else {
+                "Здесь появятся скачанные файлы и ход загрузки"
+            },
+            13,
+            400,
+            dim,
+            true,
+        );
+        return;
+    }
+    let cap = ((h - 102) / 88).max(1) as usize;
+    s.maxscroll = entries.len().saturating_sub(cap);
+    let start = a.scroll.min(s.maxscroll);
+    for (i, e) in entries.iter().skip(start).take(cap).enumerate() {
+        let y = y + 54 + i as i32 * 88;
+        let (main, extra) = e.actions();
+        let color = match e.state {
+            State::Running => highlight,
+            State::Done => {
+                if light {
+                    0x147352
+                } else {
+                    0x86dfb8
+                }
+            }
+            State::Error(_) => {
+                if light {
+                    0xb5393a
+                } else {
+                    0xff9797
+                }
+            }
+            _ => dim,
+        };
+        s.rect([x, y, w, 80], 12, base);
+        s.rect([x + 12, y + 17, 42, 42], 11, field);
+        s.glyph(
+            x + 33,
+            y + 38,
+            24,
+            match e.state {
+                State::Paused => icons::PAUSE,
+                State::Done => icons::DOCUMENT,
+                _ => icons::DOWNLOAD,
+            },
+            color,
+        );
+        let name = e.path.rsplit(['/', '\\']).next().unwrap_or("");
+        let label_w = w - if main.is_some() { 226 } else { 125 };
+        s.text(
+            [x + 66, y + 12, label_w, 23],
+            &clean(name),
+            15,
+            600,
+            ink,
+            false,
+        );
+        s.text(
+            [x + 66, y + 37, w - 125, 22],
+            &e.label(),
+            12,
+            400,
+            color,
+            false,
+        );
+        if e.active() {
+            s.rect([x + 66, y + 65, w - 85, 3], 2, field);
+            if e.total > 0 {
+                let done = ((w - 85) as f64 * (e.received as f64 / e.total as f64).min(1.)) as i32;
+                if done > 0 {
+                    s.rect([x + 66, y + 65, done, 3], 2, color)
+                }
+            }
+        }
+        if let Some(cmd) = main {
+            let (text, icon) = match cmd {
+                Reveal => ("В папке", icons::FOLDER),
+                Pause => ("Пауза", icons::PAUSE),
+                _ => ("Продолжить", icons::PLAY),
+            };
+            let b = [x + w - 159, y + 6, 113, 30];
+            s.hitbox(b, Act::Transfer(e.id, cmd), a);
+            s.glyph(b[0] + 15, y + 21, 17, icon, ink);
+            s.text([b[0] + 30, y + 6, 83, 30], text, 13, 500, ink, false)
+        }
+        let b = [x + w - 40, y + 6, 30, 30];
+        s.hitbox(b, Act::Transfer(e.id, extra), a);
+        s.glyph(b[0] + 15, y + 21, 16, icons::CLOSE, dim)
+    }
+    let footer = y + h - 43;
+    s.text(
+        [x, footer, w - 110, 29],
+        &format!(
+            "{}–{}  /  {}{}",
+            start + 1,
+            (start + cap).min(entries.len()),
+            entries.len(),
+            if a.private {
+                "   ·   Только в этом окне"
+            } else {
+                ""
+            }
+        ),
+        13,
+        400,
+        dim,
+        false,
+    );
+    if s.maxscroll > 0 {
+        for (j, d) in [-1, 1].into_iter().enumerate() {
+            let b = [x + w - 92 + j as i32 * 48, footer, 44, 29];
+            s.rect(b, 8, base);
+            s.hitbox(b, Act::Scroll(d), a);
+            s.text(b, if d < 0 { "↑" } else { "↓" }, 17, 500, ink, true)
+        }
+    }
+}

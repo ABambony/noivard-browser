@@ -14,8 +14,15 @@ pub fn preview() {
  Item::Image([x,y,w,h],name)=>format!("<image x='{x}' y='{y}' width='{w}' height='{h}' preserveAspectRatio='none' href='assets/{name}.png'/>"),
  Item::Box([x,y,w,h],r,c)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{r}' fill='#{c:06x}'/>"),
  Item::Text([x,y,w,h],s,z,b,c,m)=>format!("<text x='{}' y='{}' text-anchor='{}' font-family='Arial' font-weight='{b}' font-size='{z}' fill='#{c:06x}'>{}</text>",if m{x+w/2}else{x},y+h/2+z/3,if m{"middle"}else{"start"},s.replace('&',"&amp;").replace('<',"&lt;")),
- Item::Line(p,w,c)=>format!("<polyline fill='none' stroke='#{c:06x}' stroke-width='{w}' points='{}'/>",pts(p)),
- Item::Poly(p,c)=>format!("<polygon fill='#{c:06x}' points='{}'/>",pts(p))
+ Item::Glyph([x,y,w,h],icon,c)=>{
+    use icons::Segment::*;
+    let mut path=String::new();
+    for &seg in icon {path+=&match seg {
+        M(a,b)=>format!("M{a} {b}"),L(a,b)=>format!("L{a} {b}"),
+        C(a,b,c,d,e,f)=>format!("C{a} {b} {c} {d} {e} {f}"), Z=>"Z".into()
+    }}
+    format!("<svg x='{x}' y='{y}' width='{w}' height='{h}' viewBox='0 0 24 24'><path d='{path}' fill='none' stroke='#{c:06x}' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>")
+ }
  }
         }
         out+="<text x='184' y='64' fill='#9797a1' font-family='Arial' font-size='13'>Поиск или адрес сайта</text>";
@@ -25,7 +32,4 @@ pub fn preview() {
         out += "</svg>";
         fs::write(format!("view{mode}.svg"), out).unwrap()
     }
-}
-fn pts(p: Vec<(i32, i32)>) -> String {
-    p.into_iter().map(|(x, y)| format!("{x},{y} ")).collect()
 }

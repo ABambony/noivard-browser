@@ -80,9 +80,93 @@ pub unsafe fn draw(dc: H, name: &'static str, [x, y, w, h]: [i32; 4]) {
     }
     let mut g=0;
     if GdipCreateFromHDC(dc,&mut g)==0{
+        GdipSetPixelOffsetMode(g,4);
         GdipSetInterpolationMode(g,if w>600 {3} else {7});
         GdipDrawImageRectI(g,cache.images[name].0,x,y,w,h);
         GdipDeleteGraphics(g);
     }
  })
+}
+
+#[link(name = "gdiplus")]
+extern "system" {
+    fn GdipSetPixelOffsetMode(g: H, m: i32) -> i32;
+    fn GdipSetSmoothingMode(g: H, m: i32) -> i32;
+    fn GdipCreatePen1(color: u32, width: f32, unit: i32, pen: *mut H) -> i32;
+    fn GdipSetPenStartCap(p: H, cap: i32) -> i32;
+    fn GdipSetPenEndCap(p: H, cap: i32) -> i32;
+    fn GdipSetPenLineJoin(p: H, join: i32) -> i32;
+    fn GdipDeletePen(p: H) -> i32;
+    fn GdipCreatePath(mode: i32, path: *mut H) -> i32;
+    fn GdipStartPathFigure(p: H) -> i32;
+    fn GdipClosePathFigure(p: H) -> i32;
+    fn GdipAddPathLine(p: H, x: f32, y: f32, u: f32, v: f32) -> i32;
+    fn GdipAddPathBezier(
+        p: H,
+        x: f32,
+        y: f32,
+        a: f32,
+        b: f32,
+        c: f32,
+        d: f32,
+        u: f32,
+        v: f32,
+    ) -> i32;
+    fn GdipDrawPath(g: H, pen: H, path: H) -> i32;
+    fn GdipDeletePath(path: H) -> i32;
+}
+pub unsafe fn glyph(dc: H, [x, y, w, _]: [i32; 4], icon: crate::icons::Icon, col: u32) {
+    use crate::icons::Segment::*;
+    if !CACHE.with(|c| c.borrow().token != 0) {
+        return;
+    }
+    let scale = w as f32 / 24.;
+    let xx = |n: u8| x as f32 + n as f32 * scale;
+    let yy = |n: u8| y as f32 + n as f32 * scale;
+    let (mut g, mut pen, mut path) = (0, 0, 0);
+    if GdipCreateFromHDC(dc, &mut g) == 0 {
+        GdipSetSmoothingMode(g, 4);
+        if GdipCreatePen1(0xff000000 | col, 1.9 * scale, 2, &mut pen) == 0 {
+            GdipSetPenStartCap(pen, 2);
+            GdipSetPenEndCap(pen, 2);
+            GdipSetPenLineJoin(pen, 2);
+            if GdipCreatePath(0, &mut path) == 0 {
+                let mut pos = (0., 0.);
+                for &seg in icon {
+                    pos = match seg {
+                        M(u, v) => {
+                            GdipStartPathFigure(path);
+                            (xx(u), yy(v))
+                        }
+                        L(u, v) => {
+                            GdipAddPathLine(path, pos.0, pos.1, xx(u), yy(v));
+                            (xx(u), yy(v))
+                        }
+                        C(a, b, c, d, u, v) => {
+                            GdipAddPathBezier(
+                                path,
+                                pos.0,
+                                pos.1,
+                                xx(a),
+                                yy(b),
+                                xx(c),
+                                yy(d),
+                                xx(u),
+                                yy(v),
+                            );
+                            (xx(u), yy(v))
+                        }
+                        Z => {
+                            GdipClosePathFigure(path);
+                            pos
+                        }
+                    }
+                }
+                GdipDrawPath(g, pen, path);
+                GdipDeletePath(path);
+            }
+            GdipDeletePen(pen);
+        }
+        GdipDeleteGraphics(g);
+    }
 }
