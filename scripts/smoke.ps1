@@ -40,7 +40,7 @@ New-Item -ItemType Directory -Path $root | Out-Null
 # Serve only the generated document, never the project directory.
 $www = New-Item -ItemType Directory -Path "$root/www"
 Set-Content -Path "$www/index.html" -Encoding utf8 -Value '<!doctype html><title>Initial</title><script>document.title="Ready-"+(20+22)</script>'
-$server = Start-Process python -ArgumentList @('-m','http.server','17836','--bind','127.0.0.1') -WorkingDirectory $www.FullName -PassThru
+$server = Start-Process python -ArgumentList ('"' + (Resolve-Path ./scripts/slow_download.py).Path + '"') -WorkingDirectory $www.FullName -PassThru
 try {
     Start-Sleep -Seconds 2
     if ($server.HasExited) { throw 'Local test server failed' }
@@ -90,6 +90,72 @@ try {
         if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) { throw 'Close after download failed' }
     } finally {
         if (!$page.HasExited) { $page.Kill() }
+    }
+    # Exercise the installed UI through normal mouse messages, with no test hooks in the app.
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class BrowserWindow {
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect r);
+    struct Rect { public int x,y,w,h; }
+    public static void Click(IntPtr h, string button) {
+        Rect r;
+        if (!GetClientRect(h, out r)) throw new Exception("Missing window");
+        double scale=GetDpiForWindow(h)/96.0;
+        int width=(int)(r.w/scale);
+        int side=width<830?184:216;
+        int panel=Math.Min(820,width-side-58);
+        int right=side+(width-side-panel)/2+panel;
+        int x=button=="list"?width-56:right-(button=="cancel"?25:100);
+        int y=button=="list"?59:231;
+        IntPtr point=(IntPtr)(((int)(y*scale)<<16)|(int)(x*scale));
+        PostMessage(h,0x201,(IntPtr)1,point);
+        PostMessage(h,0x202,IntPtr.Zero,point);
+    }
+}
+'@
+    function Wait-Title($page, $pattern) {
+        for ($i=0; $i -lt 60; $i++) {
+            Start-Sleep -Milliseconds 150
+            $page.Refresh()
+            if ($page.HasExited) {throw 'Browser exited unexpectedly'}
+            if ($page.MainWindowTitle -like $pattern) {
+                Write-Host "Download UI $($page.MainWindowTitle)"
+                return
+            }
+        }
+        throw "Expected $pattern, got $($page.MainWindowTitle)"
+    }
+    foreach ($name in 'slow','cancel') {
+        $html = '<title>Transfer</title><a id="save" href="NAME.txt" download>test</a><script>document.getElementById("save").click()</script>'
+        Set-Content "$www/$name.html" -Value $html.Replace('NAME',$name)
+        $page = Start-Process $exe -ArgumentList "http://127.0.0.1:17836/$name.html" -PassThru
+        try {
+            Wait-Title $page 'Transfer*'
+            [BrowserWindow]::Click($page.MainWindowHandle, 'list')
+            Wait-Title $page 'Загрузки*загружается*'
+            if ($name -eq 'slow') {
+                [BrowserWindow]::Click($page.MainWindowHandle, 'pause')
+                Wait-Title $page 'Загрузки*на паузе*'
+                Start-Sleep -Seconds 1
+                [BrowserWindow]::Click($page.MainWindowHandle, 'resume')
+                Wait-Title $page 'Загрузки*загружается*'
+                for ($i=0; $i -lt 100 -and !(Test-Path "$target/slow.txt"); $i++) {Start-Sleep -Milliseconds 250}
+                if ((Get-Item "$target/slow.txt").Length -ne 8388608) {throw 'Incomplete resumed download'}
+            } else {
+                [BrowserWindow]::Click($page.MainWindowHandle, 'cancel')
+            }
+            Wait-Title $page 'Загрузки — NOIVARD'
+            if (Test-Path "$target/cancel.txt") {throw 'Cancel failed'}
+            if (@(Get-ChildItem "$profileDir/downloads/*.json").Count -ne 2) {throw 'Unexpected saved history'}
+            [BrowserWindow]::Click($page.MainWindowHandle, 'list')
+            Wait-Title $page 'Transfer*'
+            if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close after transfer failed'}
+        } finally {
+            if (!$page.HasExited) { $page.Kill() }
+        }
     }
     $prefs = [IO.File]::ReadAllText($profileFile)
     if (!$prefs.Contains("O`t20`t1`n")) { throw 'JavaScript setting not found' }

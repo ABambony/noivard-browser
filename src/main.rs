@@ -4,6 +4,7 @@ mod downloads;
 mod icons;
 mod privacy;
 mod profile;
+mod suggestions;
 #[cfg(test)]
 use privacy::block;
 mod ui;
@@ -459,6 +460,7 @@ impl Tab {
     }
 }
 struct App {
+    suggestions: suggestions::Suggestions,
     downloads: Vec<downloads::Entry>,
     baseline: Prefs,
     prefs: Prefs,
@@ -503,6 +505,7 @@ impl App {
     fn new(prefs: Prefs, private: bool, dir: PathBuf) -> Self {
         let mut a = Self {
             baseline: prefs.clone(),
+            suggestions: Default::default(),
             downloads: downloads::load(&dir, private),
             tabs: vec![],
             at: 0,
@@ -572,6 +575,7 @@ impl App {
         self.at = self.tabs.iter().position(|t| t.id == current).unwrap();
     }
     fn select(&mut self, i: usize) {
+        self.suggestions = Default::default();
         if i >= self.tabs.len() {
             return;
         }
@@ -638,6 +642,7 @@ impl App {
         })
     }
     fn open_panel(&mut self, i: usize) {
+        self.suggestions = Default::default();
         self.edit_pin = None;
         self.from = None;
         self.page = Some(i);

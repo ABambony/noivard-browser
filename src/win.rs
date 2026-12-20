@@ -226,6 +226,9 @@ pub enum Event {
     Enter(H),
     Esc,
     Change,
+    Address,
+    Arrow(i32),
+    Blur,
     Loc,
     Zoom(i32),
     Tools,
@@ -286,6 +289,7 @@ unsafe fn paint(h: H) {
         GetClientRect(h, &mut r);
         if !s.hits.iter().any(|(_, a)| *a == Act::Do(29))
             && s.field.is_none()
+            && !s.hits.iter().any(|(_, a)| matches!(a, Act::Suggest(_)))
             && s.list.len() < 100
             && s.hits.iter().all(|(_, a)| !matches!(a, Act::Dismiss))
         {
@@ -427,6 +431,10 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
                 GetStockObject(0)
             });
         }
+        0x111 if (w >> 16) == 0x300 && !IGNORE.with(Cell::get) && ED.with(Cell::get)[0] == l => {
+            signal(Event::Address)
+        }
+        0x111 if (w >> 16) == 0x200 && ED.with(Cell::get)[0] == l => signal(Event::Blur),
         0x111 if matches!(w >> 16, 0x100 | 0x200) && ED.with(Cell::get)[1] == l => {
             signal(Event::Resize)
         }
@@ -513,6 +521,10 @@ pub unsafe fn pump(keys: bool) -> bool {
         {
             let ed = ED.with(Cell::get);
             focus(ed[if m.hw == ed[1] { 2 } else { 1 }]);
+            return true;
+        }
+        if matches!(m.w, 38 | 40) && ED.with(Cell::get)[0] == m.hw && GetKeyState(17) >= 0 {
+            signal(Event::Arrow(if m.w == 38 { -1 } else { 1 }));
             return true;
         }
         if m.w == 13 {
@@ -670,7 +682,6 @@ struct Frame {
     previous: Rect,
     wasmax: bool,
     field_mode: usize,
-    lasturl: String,
     checking: Option<update::Check>,
     download: Option<update::Download>,
     declined: String,
@@ -739,9 +750,8 @@ impl Frame {
                     set(e, "");
                     self.field_mode = mode
                 }
-                if i == 0 && (activate || self.lasturl != a.tab().link.url || GetFocus() != e) {
+                if i == 0 && (activate || GetFocus() != e) {
                     set(e, &a.tab().link.url);
-                    self.lasturl = a.tab().link.url.clone()
                 }
                 SendMessageW(e, 0x1501, 1, wide(&cue).as_ptr() as H);
                 SendMessageW(
@@ -768,7 +778,7 @@ impl Frame {
                 }
             }
         }
-        r.t = px(a.top());
+        r.t = px(a.top() + a.suggestions.height());
         self.web.layout(a, r, activate);
         if activate && (a.home() || a.page.is_some()) {
             if regions[1].is_some() {
@@ -778,11 +788,30 @@ impl Frame {
             }
         }
         let title = if a.page == Some(DOWNLOADS) {
-            if a.private {
-                "Загрузки — NOIVARD • Приватно".into()
+            let running = a
+                .downloads
+                .iter()
+                .filter(|e| e.state == downloads::State::Running)
+                .count();
+            let status = if running > 0 {
+                format!(" · загружается: {running}")
+            } else if a
+                .downloads
+                .iter()
+                .any(|e| e.state == downloads::State::Paused)
+            {
+                " · на паузе".into()
             } else {
-                "Загрузки — NOIVARD".into()
-            }
+                String::new()
+            };
+            format!(
+                "Загрузки{status} — NOIVARD{}",
+                if a.private {
+                    " • Приватно"
+                } else {
+                    ""
+                }
+            )
         } else if a.private {
             "NOIVARD • Приватно".into()
         } else {
@@ -803,6 +832,7 @@ impl Frame {
         true
     }
     unsafe fn go(&mut self, a: &mut App, url: String) {
+        a.suggestions = Default::default();
         if !web(&url) || !self.ensure(a) {
             return;
         }
@@ -1330,6 +1360,20 @@ impl Frame {
             self.fullscreen(a)
         }
         match act {
+            Act::Suggest(i) => {
+                let choices = std::mem::take(&mut a.suggestions);
+                if let Some(choice) = choices.list.get(i) {
+                    if let Some(idx) = choice
+                        .tab
+                        .and_then(|id| a.tabs.iter().position(|t| t.id == id))
+                    {
+                        a.select(idx);
+                        self.wake(a)
+                    } else {
+                        self.go(a, choice.link.url.clone())
+                    }
+                }
+            }
             Act::Transfer(id, cmd) => self.transfer(a, id, cmd),
             Act::Exit => {
                 if !self.transfers.is_empty()
@@ -1585,6 +1629,9 @@ impl Frame {
                     }
                 }
                 Event::Key(act) => {
+                    if !matches!(act, Act::Suggest(_)) {
+                        a.suggestions = Default::default()
+                    }
                     if !self.action(a, act) {
                         break;
                     }
@@ -1813,7 +1860,27 @@ impl Frame {
                     focus_edit(self.ed[0]);
                     continue;
                 }
+                Event::Address => {
+                    if GetFocus() != self.ed[0] {
+                        continue;
+                    }
+                    a.page = None;
+                    a.suggest(&text(self.ed[0]));
+                }
+                Event::Blur => {
+                    if a.suggestions.list.is_empty() {
+                        continue;
+                    }
+                    a.suggestions = Default::default();
+                }
+                Event::Arrow(dir) => {
+                    if a.suggestions.list.is_empty() {
+                        continue;
+                    }
+                    a.suggestions.step(dir);
+                }
                 Event::Esc => {
+                    a.suggestions = Default::default();
                     if a.full {
                         self.fullscreen(a)
                     } else if a.page.is_some() {
@@ -1825,6 +1892,12 @@ impl Frame {
                     focus = true
                 }
                 Event::Enter(e) => {
+                    if e == self.ed[0] {
+                        if let Some(i) = a.suggestions.selected {
+                            signal(Event::Key(Act::Suggest(i)));
+                            continue;
+                        }
+                    }
                     if e == self.ed[1] && a.page == Some(TABS) {
                         if let Some((i, _)) = a.matching_tabs().nth(a.scroll) {
                             signal(Event::Key(Act::Tab(i)))
@@ -2043,7 +2116,6 @@ pub unsafe fn start() {
         previous: Rect::default(),
         wasmax: false,
         field_mode: 1000,
-        lasturl: String::new(),
         checking: None,
         download: None,
         declined: String::new(),

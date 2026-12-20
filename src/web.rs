@@ -698,16 +698,12 @@ impl Engine {
         };
         match idx {
             40 | 41 => get(p.v, idx - 2) != 0 && call!(p.v, idx) >= 0,
-            91 | 114 => {
-                let q = qi(p.v, if idx == 91 { _9 } else { _16 });
+            114 => {
+                let q = qi(p.v, _16);
                 if q == 0 {
                     return false;
                 }
-                let hr = if idx == 91 {
-                    call!(q, 91)
-                } else {
-                    call!(q,114,i32=>0)
-                };
+                let hr = call!(q,114,i32=>0);
                 dropref(q);
                 hr >= 0
             }

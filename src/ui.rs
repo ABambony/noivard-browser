@@ -26,6 +26,7 @@ pub enum Act {
     Add,
     Scroll(i32),
     Transfer(u64, downloads::Command),
+    Suggest(usize),
 }
 pub enum Item {
     Image(R, &'static str),
@@ -890,6 +891,63 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     false,
                 )
             }
+        }
+    }
+
+    if !a.suggestions.list.is_empty() {
+        let height = a.suggestions.height();
+        if s.field.is_some_and(|(r, _, _)| r[1] < t + height) {
+            s.field = None
+        }
+        let width = (w - 294).max(440);
+        let x = (w - width) / 2;
+        s.rect([0, t, w, height], 0, base);
+        for (i, item) in a.suggestions.list.iter().enumerate() {
+            let y = t + 4 + i as i32 * 46;
+            let b = [x, y, width, 44];
+            if a.suggestions.selected == Some(i) {
+                s.rect(b, 8, active)
+            }
+            s.hitbox(b, Act::Suggest(i), a);
+            if let Some(icon) = site_icon(&item.link.url) {
+                s.list.push(Item::Image([x + 13, y + 13, 18, 18], icon))
+            } else {
+                s.glyph(
+                    x + 22,
+                    y + 22,
+                    18,
+                    if item.tab.is_some() {
+                        icons::FORWARD
+                    } else {
+                        icons::SEARCH
+                    },
+                    dim,
+                )
+            }
+            s.text(
+                [x + 45, y + 2, width - 160, 21],
+                &item.link.label,
+                14,
+                600,
+                ink,
+                false,
+            );
+            s.text(
+                [x + 45, y + 22, width - 160, 19],
+                &clean(&item.link.url),
+                12,
+                400,
+                dim,
+                false,
+            );
+            s.text(
+                [x + width - 104, y, 100, 44],
+                item.source,
+                12,
+                400,
+                accent,
+                true,
+            )
         }
     }
     if a.until > Instant::now() && !a.notice.is_empty() {

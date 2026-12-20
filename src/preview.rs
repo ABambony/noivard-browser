@@ -1,10 +1,20 @@
 pub fn preview() {
     let mut app = App::new(Prefs::default(), false, PathBuf::new());
-    for mode in [0, 1, 2, 3, 4] {
+    for mode in [0, 1, 2, 3, 4, 5, 6] {
+        if mode==5{
+            use downloads::State::*;
+            for (i,(name,state)) in [("NOIVARD-Setup.exe",Running),("Архив фотографий.zip",Paused),("Отчёт.pdf",Done),("Обои.jpg",Error(14))].into_iter().enumerate(){
+                let mut e=downloads::Entry::new(0,name.into());
+                e.update(state,i==1,5242880,12582912);
+                app.downloads.push(e);
+            }
+        }
+        if mode==6{app.suggest("g")}
         app.prefs.v[6]=match mode{3=>0,4=>1,_=>2};
         app.page = match mode {
             1 => Some(0),
             2 => Some(2),
+            5=>Some(DOWNLOADS),
             _ => None,
         };
         let mut out =
