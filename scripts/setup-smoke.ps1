@@ -76,6 +76,24 @@ function Save-Panel([IntPtr]$window, [string]$name) {
             } finally { $canvas.ReleaseHdc($dc) }
         } finally { $canvas.Dispose() }
         $image.Save((Join-Path $screens.FullName "$name.png"), [Drawing.Imaging.ImageFormat]::Png)
+        # Check the real composited controls. A native erase between paints used
+        # to leave a white rectangle in place of the secondary button.
+        $scale = $image.Width / 864.0
+        if ($image.GetPixel([int](460*$scale),[int](432*$scale)).R -lt 190) {
+            throw "Missing primary action on $name"
+        }
+        if ($image.GetPixel([int](460*$scale),[int](485*$scale)).R -gt 80) {
+            throw "Secondary action background flashed white on $name"
+        }
+        if ($name -ne '09-removed') {
+            $ink = 0
+            for ($y = 475; $y -le 498; $y+=2) {
+                for ($x = 590; $x -le 664; $x+=2) {
+                    if ($image.GetPixel([int]($x*$scale),[int]($y*$scale)).R -gt 100) { $ink++ }
+                }
+            }
+            if ($ink -lt 5) { throw "Missing secondary label on $name" }
+        }
     } finally { $image.Dispose() }
 }
 

@@ -83,62 +83,84 @@ struct Picture {
     }
 };
 
+// Share a fully painted frame between the parent and its child buttons.
+// Repainting a child must not erase or render the entire window again.
+struct Surface {
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ original = nullptr;
+    bool create(HDC target, int width, int height) {
+        dc = CreateCompatibleDC(target);
+        bitmap = CreateCompatibleBitmap(target, width, height);
+        if (!dc || !bitmap) {
+            reset();
+            return false;
+        }
+        original = SelectObject(dc, bitmap);
+        if (!original) {
+            reset();
+            return false;
+        }
+        return true;
+    }
+    void reset() {
+        if (original)
+            SelectObject(dc, original);
+        if (bitmap)
+            DeleteObject(bitmap);
+        if (dc)
+            DeleteDC(dc);
+        original = nullptr;
+        bitmap = nullptr;
+        dc = nullptr;
+    }
+    ~Surface() { reset(); }
+};
 struct Window {
     Page page = Welcome;
-    bool blocked = false, keyboard = false, runtime = false;
+    bool blocked = false, keyboard = false, runtime = false, dirty = true;
     int copied = 0;
     int step = 0, hot = 0, down = 0;
     float scale = 1;
     Picture mark, word;
-    HDC art = nullptr;
-    HBITMAP bitmap = nullptr;
-    HGDIOBJ original = nullptr;
+    Surface art, frame;
     int px(int n) const { return static_cast<int>(std::lround(scale * n)); }
-    void resetArt() {
-        if (art) {
-            SelectObject(art, original);
-            DeleteObject(bitmap);
-            DeleteDC(art);
-            art = nullptr;
-        }
-    }
-    ~Window() { resetArt(); }
 };
 Window *ui; // UI thread only
 #include "paint.h"
 
 void paint(HWND h, HDC dc, int control = 0) {
-    // Render the whole scene to one back buffer, including owner-drawn controls.
-    // Even a window printed off-screen by an accessibility tool is complete.
     int width = ui->px(Width), height = ui->px(Height);
-    HDC buffer = CreateCompatibleDC(dc);
-    HBITMAP frame = CreateCompatibleBitmap(dc, width, height);
-    auto previous = SelectObject(buffer, frame);
-    if (!ui->art) {
-        ui->art = CreateCompatibleDC(dc);
-        ui->bitmap = CreateCompatibleBitmap(dc, ui->px(Divide), height);
-        ui->original = SelectObject(ui->art, ui->bitmap);
-        Graphics g(ui->art);
+    auto &art = ui->art;
+    auto &frame = ui->frame;
+    if (!art.dc) {
+        if (!art.create(dc, ui->px(Divide), height))
+            return;
+        Graphics g(art.dc);
         prepare(g);
         artwork(g);
+        ui->dirty = true;
     }
-    BitBlt(buffer, 0, 0, ui->px(Divide), height, ui->art, 0, 0, SRCCOPY);
-    {
-        Graphics g(buffer);
+    if (!frame.dc && !frame.create(dc, width, height))
+        return;
+    if (ui->dirty) {
+        BitBlt(frame.dc, 0, 0, ui->px(Divide), height, art.dc, 0, 0, SRCCOPY);
+        Graphics g(frame.dc);
         prepare(g);
         content(h, g);
+        ui->dirty = false;
     }
     Box box = {0, 0, Width, Height};
     for (auto &c : Controls)
         if (c.id == control)
             box = c.area;
-    BitBlt(dc, 0, 0, ui->px(box.x + box.w) - ui->px(box.x), ui->px(box.y + box.h) - ui->px(box.y), buffer,
+    BitBlt(dc, 0, 0, ui->px(box.x + box.w) - ui->px(box.x), ui->px(box.y + box.h) - ui->px(box.y), frame.dc,
            ui->px(box.x), ui->px(box.y), SRCCOPY);
-    SelectObject(buffer, previous);
-    DeleteObject(frame);
-    DeleteDC(buffer);
 }
-void redraw() { InvalidateRect(job.window, nullptr, FALSE); }
+void redraw() {
+    ui->dirty = true;
+    InvalidateRect(job.window, nullptr, FALSE);
+}
 void layout(HWND h) {
     for (const auto &c : Controls) {
         auto r = c.area;
@@ -151,10 +173,12 @@ void layout(HWND h) {
     auto region = CreateRoundRectRgn(0, 0, ui->px(Width) + 1, ui->px(Height) + 1, radius, radius);
     if (!SetWindowRgn(h, region, TRUE))
         DeleteObject(region);
-    ui->resetArt();
+    ui->art.reset();
+    ui->frame.reset();
     redraw();
 }
 void refresh(HWND h) {
+    ui->dirty = true;
     wchar_t title[128];
     const auto state = ui->page;
     const auto caption = state == Done      ? L"Готово"
@@ -240,7 +264,7 @@ void act(HWND h, int id) {
         redraw();
     } else if (id >= Graphite && id <= Ember && job.chooseTheme) {
         job.theme = id - Graphite;
-        ui->resetArt();
+        ui->art.reset();
         refresh(h);
     } else if (id == CopyFolder) {
         ui->copied = copyFolder(h) ? 1 : -1;
@@ -253,6 +277,19 @@ void act(HWND h, int id) {
 }
 LRESULT CALLBACK buttonProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
     switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PRINT:
+    case WM_PRINTCLIENT:
+        paint(job.window, reinterpret_cast<HDC>(w), id);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        paint(job.window, dc, id);
+        EndPaint(h, &ps);
+        return 0;
+    }
     case WM_MOUSEMOVE:
         if (ui->hot != int(id)) {
             ui->hot = int(id);
@@ -307,6 +344,8 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         EndPaint(h, &ps);
         return 0;
     }
+    case WM_CTLCOLORBTN:
+        return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
     case WM_DRAWITEM: {
         auto item = reinterpret_cast<DRAWITEMSTRUCT *>(l);
         paint(h, item->hDC, item->CtlID);
