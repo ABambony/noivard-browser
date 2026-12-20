@@ -461,6 +461,8 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
             84 => Act::New,
             87 => Act::Close(usize::MAX),
             78 => Act::Do(if shift { 2 } else { 1 }),
+            33 => Act::Tab(usize::MAX - 1),
+            34 => Act::Tab(usize::MAX),
             9 => Act::Tab(if shift { usize::MAX - 1 } else { usize::MAX }),
             57 => Act::Tab(usize::MAX - 2),
             49..=56 => Act::Tab(k as usize - 49),
@@ -480,6 +482,7 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
         }
     } else if GetKeyState(18) < 0 {
         match k {
+            68 => return Some(Event::Loc),
             70 => Act::Do(21),
             37 => Act::Back,
             39 => Act::Forward,
@@ -802,6 +805,7 @@ impl Frame {
                 Ok(Err(err)) => err.into(),
                 Err(_) => "Не удалось проверить".into(),
             };
+            let _ = fs::write(a.dir.join("last-update.txt"), &a.status);
             return true;
         }
         if !a.private

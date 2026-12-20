@@ -79,6 +79,8 @@ mod native {
     };
     type H = isize;
     type W = *const u16;
+    const WINHTTP_FLAG_SECURE: u32 = 0x00800000;
+    const WINHTTP_FLAG_REFRESH: u32 = 0x00000100;
     #[link(name = "winhttp")]
     extern "system" {
         fn WinHttpOpen(agent: W, mode: u32, proxy: W, bypass: W, flags: u32) -> H;
@@ -164,7 +166,7 @@ mod native {
                 null(),
                 null(),
                 null(),
-                0x80800000,
+                WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
             ))?;
             if WinHttpSendRequest(q.0, null(), 0, 0, 0, 0, 0) == 0
                 || WinHttpReceiveResponse(q.0, 0) == 0

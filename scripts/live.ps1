@@ -20,7 +20,7 @@ try {
         if ((Test-Path $pending) -and (Get-Item $pending).Length -eq [long]$size) { break }
         Start-Sleep -Milliseconds 500
     }
-    if (!(Test-Path $pending)) { throw 'Client did not stage release' }
+    if (!(Test-Path $pending)) { Get-ChildItem $profileDir -Filter last-update.txt -Recurse | Get-Content; throw 'Client did not stage release' }
     Start-Sleep -Seconds 3
     if ((Get-FileHash $pending).Hash -ne $hash) { throw 'Wrong download' }
     $p.Refresh()
