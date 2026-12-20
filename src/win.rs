@@ -1,0 +1,1698 @@
+// Minimal Win32 bindings for 64-bit Windows. Native controls are confined to this UI thread.
+#![allow(non_snake_case)]
+use super::*;
+use crate::web::Engine;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
+    mem::size_of,
+};
+pub type H = isize;
+type W = *const u16;
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+pub struct Rect {
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+}
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Msg {
+    hw: H,
+    m: u32,
+    w: H,
+    l: H,
+    time: u32,
+    p: Point,
+    private: u32,
+}
+#[repr(C)]
+struct Wc {
+    style: u32,
+    proc: unsafe extern "system" fn(H, u32, H, H) -> H,
+    cls: i32,
+    win: i32,
+    inst: H,
+    icon: H,
+    cursor: H,
+    bg: H,
+    menu: W,
+    name: W,
+}
+#[repr(C)]
+struct Paint {
+    dc: H,
+    erase: i32,
+    r: Rect,
+    restore: i32,
+    more: i32,
+    pad: [u8; 32],
+}
+#[repr(C)]
+struct Monitor {
+    size: u32,
+    screen: Rect,
+    work: Rect,
+    flags: u32,
+}
+#[repr(C)]
+struct FileName {
+    size: u32,
+    h: H,
+    inst: H,
+    filter: W,
+    custom: W,
+    max: u32,
+    index: u32,
+    file: *mut u16,
+    cap: u32,
+    title: W,
+    n: u32,
+    dir: W,
+    caption: W,
+    flags: u32,
+    offset: u16,
+    ext: u16,
+    def: W,
+    data: H,
+    hook: H,
+    temp: W,
+    reserved: H,
+    dw: u32,
+    extra: u32,
+}
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(o: *mut FileName) -> i32;
+    fn GetSaveFileNameW(o: *mut FileName) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(p: W) -> H;
+    fn GetLocalTime(p: *mut [u16; 8]);
+}
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(w: *const Wc) -> u16;
+    fn CreateWindowExW(
+        e: u32,
+        n: W,
+        t: W,
+        s: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: H,
+        menu: H,
+        inst: H,
+        p: H,
+    ) -> H;
+    fn ShowWindow(h: H, s: i32) -> i32;
+    fn GetMessageW(m: *mut Msg, h: H, min: u32, max: u32) -> i32;
+    fn DispatchMessageW(m: *const Msg) -> H;
+    fn TranslateMessage(m: *const Msg) -> i32;
+    fn PostMessageW(h: H, m: u32, w: H, l: H) -> i32;
+    fn DefWindowProcW(h: H, m: u32, w: H, l: H) -> H;
+    fn PostQuitMessage(code: i32);
+    fn DestroyWindow(h: H) -> i32;
+    fn GetWindowRect(h: H, r: *mut Rect) -> i32;
+    fn GetClientRect(h: H, r: *mut Rect) -> i32;
+    fn SetWindowPos(h: H, after: H, x: i32, y: i32, w: i32, b: i32, flags: u32) -> i32;
+    fn IsZoomed(h: H) -> i32;
+    fn IsIconic(h: H) -> i32;
+    fn SetProcessDpiAwarenessContext(c: H) -> i32;
+    fn GetDpiForWindow(h: H) -> u32;
+    fn GetDpiForSystem() -> u32;
+    fn MonitorFromWindow(h: H, f: u32) -> H;
+    fn GetMonitorInfoW(h: H, p: *mut Monitor) -> i32;
+    fn LoadIconW(i: H, id: W) -> H;
+    fn LoadCursorW(i: H, id: W) -> H;
+    fn SetTimer(h: H, id: usize, time: u32, f: H) -> usize;
+    fn SetWindowTextW(h: H, t: W) -> i32;
+    fn GetWindowTextW(h: H, s: *mut u16, n: i32) -> i32;
+    fn SendMessageW(h: H, m: u32, w: H, l: H) -> H;
+    fn GetFocus() -> H;
+    fn SetFocus(h: H) -> H;
+    fn SetCapture(h: H) -> H;
+    fn ReleaseCapture() -> i32;
+    fn GetKeyState(v: i32) -> i16;
+    fn MessageBoxW(h: H, t: W, title: W, flags: u32) -> i32;
+    fn BeginPaint(h: H, p: *mut Paint) -> H;
+    fn EndPaint(h: H, p: *const Paint) -> i32;
+    fn InvalidateRect(h: H, r: *const Rect, erase: i32) -> i32;
+    fn UpdateWindow(h: H) -> i32;
+    fn DrawTextW(dc: H, s: W, len: i32, r: *mut Rect, fmt: u32) -> i32;
+    fn CreatePopupMenu() -> H;
+    fn AppendMenuW(m: H, f: u32, id: usize, t: W) -> i32;
+    fn TrackPopupMenu(m: H, f: u32, x: i32, y: i32, n: i32, h: H, r: H) -> i32;
+    fn DestroyMenu(m: H) -> i32;
+    fn GetCursorPos(p: *mut Point) -> i32;
+}
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(dc: H) -> H;
+    fn CreateCompatibleBitmap(dc: H, w: i32, h: i32) -> H;
+    fn DeleteDC(dc: H) -> i32;
+    fn DeleteObject(o: H) -> i32;
+    fn SelectObject(dc: H, o: H) -> H;
+    fn GetStockObject(i: i32) -> H;
+    fn BitBlt(d: H, x: i32, y: i32, w: i32, h: i32, from: H, sx: i32, sy: i32, op: u32) -> i32;
+    fn CreateFontW(
+        h: i32,
+        w: i32,
+        e: i32,
+        o: i32,
+        wt: i32,
+        it: u32,
+        u: u32,
+        s: u32,
+        c: u32,
+        out: u32,
+        clip: u32,
+        q: u32,
+        p: u32,
+        n: W,
+    ) -> H;
+    fn SetBkMode(d: H, m: i32) -> i32;
+    fn SetBkColor(d: H, c: u32) -> u32;
+    fn SetTextColor(d: H, c: u32) -> u32;
+    fn SetDCBrushColor(d: H, c: u32) -> u32;
+    fn CreatePen(m: i32, w: i32, c: u32) -> H;
+    fn RoundRect(d: H, x: i32, y: i32, r: i32, b: i32, rx: i32, ry: i32) -> i32;
+    fn Rectangle(d: H, x: i32, y: i32, r: i32, b: i32) -> i32;
+    fn Polyline(d: H, p: *const Point, n: i32) -> i32;
+    fn Polygon(d: H, p: *const Point, n: i32) -> i32;
+}
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+pub unsafe fn readw(p: W) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut i = 0;
+    while *p.add(i) != 0 {
+        i += 1
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, i))
+}
+fn rgb(v: u32) -> u32 {
+    v.swap_bytes() >> 8
+}
+pub enum Event {
+    Key(Act),
+    Note(&'static str),
+    Update(usize, Link, bool, bool),
+    Busy(usize, bool),
+    Sound(usize, bool),
+    Open(String, bool),
+    SaveAs(H, H, String),
+    Resize,
+    Tick,
+    Move,
+    Click(i32, i32, u32),
+    Wheel(i32),
+    Enter(H),
+    Esc,
+    Change,
+    Loc,
+    Zoom(i32),
+    Tools,
+    Mouse(i32, i32),
+    Release,
+}
+thread_local! {
+ static QUEUE:RefCell<VecDeque<Event>>=Default::default();static HOST:Cell<H>=const{Cell::new(0)};
+ static SCALE:Cell<i32>=const{Cell::new(96)}; static DRAG:Cell<R>=const{Cell::new([0;4])};
+ static SCENE:RefCell<Option<Scene>>=const{RefCell::new(None)};static ED:Cell<[H;2]>=const{Cell::new([0;2])};
+ static FONTS:RefCell<HashMap<(i32,i32),H>>=RefCell::new(HashMap::new());
+ static FULL:Cell<bool>=const{Cell::new(false)};static IGNORE:Cell<bool>=const{Cell::new(false)};
+}
+pub fn signal(e: Event) {
+    QUEUE.with(|q| q.borrow_mut().push_back(e));
+    unsafe {
+        PostMessageW(HOST.with(Cell::get), 0x8001, 0, 0);
+    }
+}
+fn px(x: i32) -> i32 {
+    SCALE.with(|s| (x * s.get() + 48) / 96)
+}
+fn dp(x: i32) -> i32 {
+    SCALE.with(|s| x * 96 / s.get())
+}
+unsafe fn font(size: i32, weight: i32) -> H {
+    FONTS.with(|m| {
+        *m.borrow_mut().entry((size, weight)).or_insert_with(|| {
+            CreateFontW(
+                -px(size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Segoe UI").as_ptr(),
+            )
+        })
+    })
+}
+unsafe fn paint(h: H) {
+    let mut ps: Paint = std::mem::zeroed();
+    let screen = BeginPaint(h, &mut ps);
+    SCENE.with(|c| {
+        let c = c.borrow();
+        let Some(s) = c.as_ref() else { return };
+        if s.list.is_empty() {
+            return;
+        }
+        let mut r = Rect::default();
+        GetClientRect(h, &mut r);
+        if s.field.is_none()
+            && s.list.len() < 100
+            && s.hits.iter().all(|(_, a)| !matches!(a, Act::Dismiss))
+        {
+            if let Some((input, _, _)) = s.input {
+                r.b = r.b.min(px(input[1] + 80));
+            }
+        }
+        let d = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, r.r, r.b);
+        let old = SelectObject(d, bitmap);
+        SelectObject(d, GetStockObject(8));
+        SelectObject(d, GetStockObject(18));
+        SetBkMode(d, 1);
+        for item in &s.list {
+            match item {
+                Item::Box([x, y, w, b], rad, col) => {
+                    SetDCBrushColor(d, rgb(*col));
+                    let rr = px(*rad * 2);
+                    if rr == 0 {
+                        Rectangle(d, px(*x), px(*y), px(x + w) + 1, px(y + b) + 1);
+                    } else {
+                        RoundRect(d, px(*x), px(*y), px(x + w), px(y + b), rr, rr);
+                    }
+                }
+                Item::Text([x, y, w, b], v, z, wt, col, center) => {
+                    SelectObject(d, font(*z, *wt));
+                    SetTextColor(d, rgb(*col));
+                    let mut area = Rect {
+                        l: px(*x),
+                        t: px(*y),
+                        r: px(x + w),
+                        b: px(y + b),
+                    };
+                    DrawTextW(
+                        d,
+                        wide(v).as_ptr(),
+                        -1,
+                        &mut area,
+                        0x8824 | u32::from(*center),
+                    );
+                }
+                Item::Poly(p, col) | Item::Line(p, _, col) => {
+                    let pts: Vec<_> = p
+                        .iter()
+                        .map(|(x, y)| Point {
+                            x: px(*x),
+                            y: px(*y),
+                        })
+                        .collect();
+                    if let Item::Line(_, width, _) = item {
+                        let pen = CreatePen(0, px(*width), rgb(*col));
+                        let prev = SelectObject(d, pen);
+                        Polyline(d, pts.as_ptr(), pts.len() as _);
+                        SelectObject(d, prev);
+                        DeleteObject(pen);
+                    } else {
+                        SetDCBrushColor(d, rgb(*col));
+                        Polygon(d, pts.as_ptr(), pts.len() as _);
+                    }
+                }
+            }
+        }
+        BitBlt(screen, 0, 0, r.r, r.b, d, 0, 0, 0xcc0020);
+        SelectObject(d, old);
+        DeleteObject(bitmap);
+        DeleteDC(d);
+    });
+    EndPaint(h, &ps);
+}
+unsafe fn monitor(h: H) -> Monitor {
+    let mut m: Monitor = std::mem::zeroed();
+    m.size = size_of::<Monitor>() as _;
+    GetMonitorInfoW(MonitorFromWindow(h, 2), &mut m);
+    m
+}
+unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
+    let x = l as i16 as i32;
+    let y = (l >> 16) as i16 as i32;
+    match m {
+        0x83 => {
+            if w != 0 && IsZoomed(h) != 0 && !FULL.with(Cell::get) {
+                *(l as *mut Rect) = monitor(h).work
+            }
+            return 0;
+        }
+        0x85 => return 0,
+        0x86 => return DefWindowProcW(h, m, w, -1),
+        0x84 => {
+            if FULL.with(Cell::get) {
+                return 1;
+            }
+            let mut r = Rect::default();
+            GetWindowRect(h, &mut r);
+            let x = dp(x - r.l);
+            let y = dp(y - r.t);
+            if IsZoomed(h) == 0 {
+                let (right, bottom) = (x >= dp(r.r - r.l) - 5, y >= dp(r.b - r.t) - 5);
+                let left = x < 5;
+                if y < 5 {
+                    return if left {
+                        13
+                    } else if right {
+                        14
+                    } else {
+                        12
+                    };
+                }
+                if bottom {
+                    return if left {
+                        16
+                    } else if right {
+                        17
+                    } else {
+                        15
+                    };
+                }
+                if left {
+                    return 10;
+                }
+                if right {
+                    return 11;
+                }
+            }
+            return if inside(DRAG.with(Cell::get), x, y) {
+                2
+            } else {
+                1
+            };
+        }
+        0x24 if l != 0 => {
+            let p = l as *mut Point;
+            *p.add(3) = Point {
+                x: px(660),
+                y: px(510),
+            };
+        }
+        0xf => paint(h),
+        0x14 => return 1,
+        0x133 => {
+            let idx = if ED.with(Cell::get)[0] == l { 0 } else { 1 };
+            return SCENE.with(|s| {
+                if let Some(s) = s.borrow().as_ref() {
+                    if let Some((_, bg, fg)) = if idx == 0 { s.input } else { s.field } {
+                        SetTextColor(w, rgb(fg));
+                        SetBkColor(w, rgb(bg));
+                        SetDCBrushColor(w, rgb(bg));
+                        return GetStockObject(18);
+                    }
+                }
+                GetStockObject(0)
+            });
+        }
+        0x111 if (w >> 16) == 0x300 && !IGNORE.with(Cell::get) && ED.with(Cell::get)[1] == l => {
+            signal(Event::Change)
+        }
+        0x10 => signal(Event::Key(Act::Exit)),
+        2 => PostQuitMessage(0),
+        5 => signal(Event::Resize),
+        3 => signal(Event::Move),
+        0x113 => signal(Event::Tick),
+        0x201 | 0x204 | 0x207 => signal(Event::Click(dp(x), dp(y), m)),
+        0x202 | 0x215 => signal(Event::Release),
+        0x200 => signal(Event::Mouse(dp(x), dp(y))),
+        0x20a => signal(Event::Wheel(if (w >> 16) as i16 > 0 { -1 } else { 1 })),
+        _ => return DefWindowProcW(h, m, w, l),
+    }
+    0
+}
+pub unsafe fn shortcut(k: i32) -> Option<Event> {
+    let shift = GetKeyState(16) < 0;
+    let act = if GetKeyState(17) < 0 {
+        match k {
+            46 if shift => Act::Panel(PRIV),
+            76 => return Some(Event::Loc),
+            84 if shift => Act::Do(3),
+            84 => Act::New,
+            87 => Act::Close(usize::MAX),
+            78 => Act::Do(if shift { 2 } else { 1 }),
+            9 => Act::Tab(if shift { usize::MAX - 1 } else { usize::MAX }),
+            57 => Act::Tab(usize::MAX - 2),
+            49..=56 => Act::Tab(k as usize - 49),
+            68 => Act::Star,
+            72 => Act::Panel(HIST),
+            66 if shift => Act::Set(10),
+            66 => Act::Panel(BOOK),
+            74 => Act::Do(6),
+            80 => Act::Do(4),
+            82 => Act::Reload,
+            83 if shift => Act::Do(7),
+            187 | 107 => return Some(Event::Zoom(1)),
+            189 | 109 => return Some(Event::Zoom(-1)),
+            48 => return Some(Event::Zoom(0)),
+            188 => Act::Panel(GENERAL),
+            _ => return None,
+        }
+    } else if GetKeyState(18) < 0 {
+        match k {
+            70 => Act::Do(21),
+            37 => Act::Back,
+            39 => Act::Forward,
+            36 => Act::Home,
+            _ => return None,
+        }
+    } else {
+        match k {
+            116 => Act::Reload,
+            122 => Act::Do(5),
+            123 => return Some(Event::Tools),
+            27 => return Some(Event::Esc),
+            _ => return None,
+        }
+    };
+    Some(Event::Key(act))
+}
+pub unsafe fn pump(keys: bool) -> bool {
+    let mut m = Msg::default();
+    if GetMessageW(&mut m, 0, 0, 0) <= 0 {
+        PostQuitMessage(0);
+        return false;
+    }
+    if keys
+        && matches!(m.m, 0x100 | 0x104)
+        && (ED.with(Cell::get).contains(&m.hw) || HOST.with(Cell::get) == m.hw)
+    {
+        if m.w == 13 {
+            signal(Event::Enter(m.hw));
+            return true;
+        }
+        if m.w == 65 && GetKeyState(17) < 0 {
+            SendMessageW(m.hw, 0xb1, 0, -1);
+            return true;
+        }
+        if let Some(e) = shortcut(m.w as i32) {
+            signal(e);
+            return true;
+        }
+    }
+    TranslateMessage(&m);
+    DispatchMessageW(&m);
+    true
+}
+unsafe fn set(h: H, t: &str) {
+    IGNORE.with(|v| v.set(true));
+    SetWindowTextW(h, wide(t).as_ptr());
+    IGNORE.with(|v| v.set(false))
+}
+unsafe fn text(h: H) -> String {
+    let mut buf = [0; 32768];
+    let n = GetWindowTextW(h, buf.as_mut_ptr(), 32768);
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+unsafe fn focus(h: H) {
+    SetFocus(h);
+    SendMessageW(h, 0xb1, 0, -1);
+}
+unsafe fn dialog(h: H, save: bool, name: &str, ext: &str) -> Option<String> {
+    let mut buf = [0u16; 32768];
+    let n = wide(name);
+    if n.len() >= buf.len() {
+        return None;
+    }
+    buf[..n.len()].copy_from_slice(&n);
+    let mut f: FileName = std::mem::zeroed();
+    f.size = size_of::<FileName>() as u32;
+    f.h = h;
+    f.file = buf.as_mut_ptr();
+    f.cap = 32768;
+    let suffix = wide(ext);
+    f.def = if ext.is_empty() {
+        std::ptr::null()
+    } else {
+        suffix.as_ptr()
+    };
+    f.flags = 0x80808 | if save { 2 } else { 0x1000 };
+    if (if save {
+        GetSaveFileNameW(&mut f)
+    } else {
+        GetOpenFileNameW(&mut f)
+    }) != 0
+    {
+        Some(readw(buf.as_ptr()))
+    } else {
+        None
+    }
+}
+unsafe fn confirm(h: H, s: &str) -> bool {
+    MessageBoxW(h, wide(s).as_ptr(), wide("NOIVARD").as_ptr(), 0x124) == 6
+}
+unsafe fn menu(h: H, items: &[&str]) -> i32 {
+    let m = CreatePopupMenu();
+    for (i, n) in items.iter().enumerate() {
+        AppendMenuW(
+            m,
+            if n.is_empty() { 0x800 } else { 0 },
+            i + 1,
+            wide(n).as_ptr(),
+        );
+    }
+    let mut p = Point::default();
+    GetCursorPos(&mut p);
+    let i = TrackPopupMenu(m, 0x102, p.x, p.y, 0, h, 0);
+    DestroyMenu(m);
+    i - 1
+}
+fn now(a: &mut App) {
+    let mut t = [0; 8];
+    unsafe { GetLocalTime(&mut t) };
+    a.time = format!("{:02}:{:02}", t[4], t[5]);
+    a.date = format!(
+        "{}, {} {}",
+        [
+            "воскресенье",
+            "понедельник",
+            "вторник",
+            "среда",
+            "четверг",
+            "пятница",
+            "суббота"
+        ][t[2] as usize],
+        t[3],
+        [
+            "",
+            "января",
+            "февраля",
+            "марта",
+            "апреля",
+            "мая",
+            "июня",
+            "июля",
+            "августа",
+            "сентября",
+            "октября",
+            "ноября",
+            "декабря"
+        ][t[1] as usize]
+    );
+}
+struct Frame {
+    h: H,
+    ed: [H; 2],
+    web: Engine,
+    previous: Rect,
+    wasmax: bool,
+    field_mode: usize,
+    lasturl: String,
+    checking: Option<update::Check>,
+    pending: Option<update::Pending>,
+    next_check: Instant,
+    dragging: Option<usize>,
+}
+impl Frame {
+    unsafe fn show(&mut self, a: &mut App, activate: bool) {
+        if IsIconic(self.h) != 0 {
+            return;
+        }
+        let mut r = Rect::default();
+        GetClientRect(self.h, &mut r);
+        if r.r < 1 || r.b < 1 {
+            return;
+        }
+        let (w, h) = (dp(r.r), dp(r.b));
+        let cap = ((w - if a.private { 306 } else { 227 }) / 112).max(1) as usize;
+        if a.at < a.first {
+            a.first = a.at
+        }
+        if a.at >= a.first + cap {
+            a.first = a.at + 1 - cap
+        }
+        a.blocked = web::count();
+        let scene = render(a, w, h);
+        a.scroll = a.scroll.min(scene.maxscroll);
+        DRAG.with(|d| d.set(scene.drag));
+        let regions = [scene.input, scene.field];
+        SCENE.with(|s| s.replace(Some(scene)));
+        for (i, reg) in regions.into_iter().enumerate() {
+            let e = self.ed[i];
+            if let Some(([x, y, ww, hh], _, _)) = reg {
+                let mode = if i == 0 { 100 } else { a.page.unwrap_or(101) };
+                let cue = if i == 0 {
+                    "Поиск или адрес сайта".into()
+                } else if mode == ADD {
+                    "example.org".into()
+                } else if mode == 101 {
+                    format!("Поиск в {} или адрес сайта", ENGINES[a.prefs.v[0]])
+                } else {
+                    "Фильтр по названию или адресу".into()
+                };
+                if i == 1 && self.field_mode != mode {
+                    set(e, "");
+                    self.field_mode = mode
+                }
+                if i == 0 && (activate || self.lasturl != a.tab().link.url || GetFocus() != e) {
+                    set(e, &a.tab().link.url);
+                    self.lasturl = a.tab().link.url.clone()
+                }
+                SendMessageW(e, 0x1501, 1, wide(&cue).as_ptr() as H);
+                SendMessageW(e, 0x30, font(if i == 0 { 13 } else { 14 }, 400), 0);
+                SetWindowPos(e, 0, px(x), px(y), px(ww), px(hh), 0x54);
+                InvalidateRect(e, std::ptr::null(), 1);
+            } else {
+                ShowWindow(e, 0);
+                if i == 1 {
+                    self.field_mode = 1000
+                }
+            }
+        }
+        r.t = px(a.top());
+        self.web.layout(a, r, activate);
+        if activate && (a.home() || a.page.is_some()) {
+            if regions[1].is_some() {
+                focus(self.ed[1])
+            } else {
+                SetFocus(self.h);
+            }
+        }
+        let title = if a.private {
+            "NOIVARD • Приватно".into()
+        } else {
+            format!("{} — NOIVARD", a.tab().link.label)
+        };
+        SetWindowTextW(self.h, wide(&title).as_ptr());
+        InvalidateRect(self.h, std::ptr::null(), 0);
+        UpdateWindow(self.h);
+    }
+    unsafe fn ensure(&mut self, a: &mut App) -> bool {
+        let id = a.tab().id;
+        if !self.web.create(id, a) {
+            MessageBoxW(self.h,wide("Не удалось запустить веб-движок. Проверьте наличие WebView2Loader.dll рядом с NOIVARD.exe и установленного Microsoft Edge WebView2 Runtime.").as_ptr(),wide("NOIVARD").as_ptr(),16);
+            return false;
+        }
+        true
+    }
+    unsafe fn go(&mut self, a: &mut App, url: String) {
+        if !web(&url) || !self.ensure(a) {
+            return;
+        }
+        if self.web.navigate(a.tab().id, &url) {
+            a.page = None;
+            let t = &mut a.tabs[a.at];
+            t.live = true;
+            t.busy = true;
+            t.link = Link::new(host(&url).unwrap_or("Сайт"), &url);
+            set(self.ed[1], "");
+        } else {
+            a.note("Сайт не открылся")
+        }
+    }
+    unsafe fn wake(&mut self, a: &mut App) {
+        if !a.tab().live && web(&a.tab().link.url) {
+            self.go(a, a.tab().link.url.clone());
+            if !a.tab().live {
+                a.add(Link::new("Новая вкладка", ""), true)
+            }
+        }
+    }
+    unsafe fn fullscreen(&mut self, a: &mut App) {
+        if !a.full {
+            self.wasmax = IsZoomed(self.h) != 0;
+            if self.wasmax {
+                ShowWindow(self.h, 9);
+            }
+            GetWindowRect(self.h, &mut self.previous);
+        }
+        a.full = !a.full;
+        FULL.with(|f| f.set(a.full));
+        let q = if a.full {
+            monitor(self.h).screen
+        } else {
+            self.previous
+        };
+        SetWindowPos(self.h, 0, q.l, q.t, q.r - q.l, q.b - q.t, 0x24);
+        if !a.full && self.wasmax {
+            ShowWindow(self.h, 3);
+        }
+    }
+    fn unload(&mut self, a: &mut App, force: bool) {
+        let mut n = 0;
+        for (i, t) in a.tabs.iter_mut().enumerate() {
+            if i != a.at
+                && t.live
+                && !t.pinned
+                && !t.busy
+                && !(t.playing && a.prefs.v[13] > 0)
+                && (force || t.sleepy(&a.prefs))
+            {
+                self.web.remove(t.id);
+                t.live = false;
+                n += 1
+            }
+        }
+        if force || n > 0 {
+            a.note(&format!("Выгружено вкладок: {n}"))
+        }
+    }
+    fn check(&mut self, a: &mut App) {
+        if a.private {
+            a.status = "Доступно в обычном окне".into();
+            return;
+        }
+        if self.checking.is_some() || self.pending.is_some() {
+            return;
+        }
+        self.next_check = Instant::now() + Duration::from_secs(21600);
+        self.checking = Some(update::check());
+        a.status = "Идёт проверка…".into();
+    }
+    fn poll(&mut self, a: &mut App) -> bool {
+        if self.checking.as_ref().is_some_and(|j| j.is_finished()) {
+            a.status = match self.checking.take().unwrap().join() {
+                Ok(Ok(Some(file))) => {
+                    let status = format!("{} • при выходе", file.tag);
+                    self.pending = Some(file);
+                    a.note("Обновление установится при закрытии браузера");
+                    status
+                }
+                Ok(Ok(None)) => "Установлена последняя версия".into(),
+                Ok(Err(err)) => err.into(),
+                Err(_) => "Не удалось проверить".into(),
+            };
+            return true;
+        }
+        if !a.private
+            && a.prefs.v[29] > 0
+            && self.pending.is_none()
+            && self.checking.is_none()
+            && Instant::now() >= self.next_check
+        {
+            self.check(a);
+            return true;
+        }
+        false
+    }
+    unsafe fn browser_menu(&mut self, a: &mut App) {
+        let zoom = format!("Масштаб  {}%\tCtrl+0", a.tab().zoom);
+        let opts = [
+            ("Новая вкладка\tCtrl+T", Act::New),
+            ("Новое окно\tCtrl+N", Act::Do(1)),
+            ("Приватное окно\tCtrl+Shift+N", Act::Do(2)),
+            ("Вернуть вкладку\tCtrl+Shift+T", Act::Do(3)),
+            ("", Act::Do(99)),
+            ("История\tCtrl+H", Act::Panel(HIST)),
+            ("Загрузки\tCtrl+J", Act::Do(6)),
+            ("Закладки\tCtrl+B", Act::Panel(BOOK)),
+            (
+                if a.prefs.v[10] == 0 {
+                    "Показать панель закладок\tCtrl+Shift+B"
+                } else {
+                    "Скрыть панель закладок\tCtrl+Shift+B"
+                },
+                Act::Set(10),
+            ),
+            ("", Act::Do(99)),
+            (zoom.as_str(), Act::Do(23)),
+            ("Увеличить\tCtrl++", Act::Do(24)),
+            ("Уменьшить\tCtrl+−", Act::Do(25)),
+            ("Полный экран\tF11", Act::Do(5)),
+            ("Печать\tCtrl+P", Act::Do(4)),
+            ("Снимок страницы\tCtrl+Shift+S", Act::Do(7)),
+            ("", Act::Do(99)),
+            ("Настройки\tCtrl+,", Act::Panel(GENERAL)),
+            ("Производительность", Act::Panel(SMART)),
+            ("О NOIVARD и обновления", Act::Panel(ABOUT)),
+            ("Выход", Act::Exit),
+        ];
+        let names: Vec<_> = opts.iter().map(|o| o.0).collect();
+        let choice = menu(self.h, &names);
+        if let Some((_, act)) = opts.get(choice as usize) {
+            signal(Event::Key(*act))
+        }
+    }
+    unsafe fn op(&mut self, a: &mut App, k: usize) {
+        let h = self.h;
+        let id = a.tab().id;
+        match k {
+            0 => signal(Event::Key(Act::New)),
+            1 | 2 => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut cmd = std::process::Command::new(exe);
+                    if k == 2 || a.private {
+                        cmd.arg("--private");
+                    }
+                    let _ = cmd.spawn();
+                }
+                a.page = None
+            }
+            3 => {
+                if let Some(l) = a.closed.pop() {
+                    a.add(l, true);
+                    self.wake(a)
+                } else {
+                    a.note("Нет закрытых вкладок")
+                }
+            }
+            4 | 5 | 7 => {
+                a.page = None;
+                if !a.tab().live {
+                    a.note("Сначала открой сайт");
+                    return;
+                }
+                if k == 5 {
+                    self.fullscreen(a);
+                    return;
+                }
+                self.show(a, true);
+                if k == 4 {
+                    if !self.web.action(id, 114) {
+                        a.note("Печать недоступна")
+                    }
+                } else if let Some(path) = dialog(h, true, "Page.png", "png") {
+                    if !self.web.capture(id, &path) {
+                        a.note("Не удалось сохранить снимок")
+                    }
+                }
+            }
+            6 => {
+                if self.ensure(a) {
+                    a.page = None;
+                    if !a.tab().live {
+                        let t = &mut a.tabs[a.at];
+                        t.live = true;
+                        t.link = Link::new("Загрузки", "about:blank");
+                    }
+                    self.show(a, true);
+                    if !self.web.action(id, 91) {
+                        a.note("Список загрузок недоступен")
+                    }
+                }
+            }
+            8 => {
+                a.open_panel(ADD);
+                a.from = Some(GENERAL)
+            }
+            9 | 10 | 11 => {
+                if !confirm(h,match k{9=>"Удалить cookies и хранилища сайтов? Потребуется снова войти в аккаунты.",10=>"Очистить дисковый кэш сайтов?",_=>"Удалить историю посещений NOIVARD и историю движка?"}){return}
+                if k == 11 {
+                    a.prefs.history.clear();
+                    a.closed.clear();
+                    a.filter.clear();
+                    set(self.ed[1], "");
+                }
+                if self.ensure(a)
+                    && !self.web.clear(match k {
+                        9 => 128,
+                        10 => 256,
+                        _ => 4096,
+                    })
+                {
+                    a.note("Движок не поддерживает очистку")
+                }
+            }
+            12 => self.unload(a, true),
+            13 => {
+                let p = SHBrowse::folder(h);
+                if let Some(p) = p {
+                    a.prefs.folder = p;
+                    self.web.apply(a)
+                }
+            }
+            14 | 18 => {
+                let path = if k == 18 {
+                    a.dir.clone()
+                } else if a.prefs.folder.is_empty() {
+                    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
+                        .join("Downloads")
+                } else {
+                    a.prefs.folder.clone().into()
+                };
+                if path.is_absolute() && path.is_dir() {
+                    let _ = std::process::Command::new(
+                        PathBuf::from(
+                            std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()),
+                        )
+                        .join("explorer.exe"),
+                    )
+                    .arg(path)
+                    .spawn();
+                } else {
+                    a.note("Папка не найдена")
+                }
+            }
+            15 => {
+                if let Some(path) = dialog(h, true, "Bookmarks.html", "html") {
+                    if fs::write(path, export(&a.prefs.stars)).is_ok() {
+                        a.note("Закладки сохранены")
+                    } else {
+                        a.note("Ошибка записи")
+                    }
+                }
+            }
+            16 => {
+                if let Some(path) = dialog(h, false, "", "html") {
+                    if fs::metadata(&path).is_ok_and(|x| x.len() < 16_000_000) {
+                        if let Ok(s) = fs::read_to_string(path) {
+                            let n = import(&mut a.prefs.stars, &s);
+                            a.note(&format!("Добавлено закладок: {n}"));
+                            return;
+                        }
+                    }
+                    a.note("Ожидается HTML в UTF-8 до 16 МБ")
+                }
+            }
+            17 => {
+                if confirm(
+                    h,
+                    "Вернуть настройки и ярлыки по умолчанию? Закладки и история сохранятся.",
+                ) {
+                    let p = Prefs::default();
+                    a.prefs.v = p.v;
+                    a.prefs.pins = p.pins;
+                    a.prefs.home = p.home;
+                    a.prefs.folder.clear();
+                    for t in &mut a.tabs {
+                        t.zoom = 100
+                    }
+                    self.web.apply(a);
+                    a.note("Настройки сброшены")
+                }
+            }
+            20 => self.check(a),
+            21 => self.browser_menu(a),
+            22 => signal(Event::Open(
+                "https://github.com/ABambony/noivard-browser".into(),
+                true,
+            )),
+            23..=25 => signal(Event::Zoom([0, 1, -1][k - 23])),
+            19 => {
+                let Some(url) = address(&text(self.ed[1])) else {
+                    a.note("Введи корректный адрес сайта");
+                    return;
+                };
+                if a.from.take() == Some(GENERAL) {
+                    a.prefs.home = url;
+                    a.prefs.v[4] = 1;
+                    a.open_panel(GENERAL)
+                } else {
+                    let name = host(&url)
+                        .unwrap()
+                        .trim_start_matches("www.")
+                        .split('.')
+                        .next()
+                        .unwrap();
+                    a.prefs.pins.push(Link::new(name, &url));
+                    a.page = None
+                }
+                set(self.ed[1], "");
+            }
+            _ => {}
+        }
+    }
+    unsafe fn action(&mut self, a: &mut App, act: Act) -> bool {
+        let h = self.h;
+        let id = a.tab().id;
+        if a.full
+            && matches!(
+                act,
+                Act::New | Act::Close(_) | Act::Panel(_) | Act::Home | Act::Tab(_)
+            )
+        {
+            self.fullscreen(a)
+        }
+        match act {
+            Act::Exit => {
+                if a.tabs.len() == 1
+                    || a.prefs.v[27] == 0
+                    || confirm(h, "Закрыть окно со всеми вкладками?")
+                {
+                    a.save();
+                    return false;
+                }
+            }
+            Act::Min => {
+                ShowWindow(h, 6);
+            }
+            Act::Max => {
+                ShowWindow(h, if IsZoomed(h) != 0 { 9 } else { 3 });
+            }
+            Act::Tab(i) => {
+                let n = a.tabs.len();
+                a.select(if i == usize::MAX {
+                    (a.at + 1) % n
+                } else if i == usize::MAX - 1 {
+                    (a.at + n - 1) % n
+                } else {
+                    i.min(n - 1)
+                });
+                self.wake(a)
+            }
+            Act::New => {
+                a.add(Link::new("Новая вкладка", ""), true);
+                set(self.ed[1], "")
+            }
+            Act::Close(i) => {
+                let i = if i == usize::MAX { a.at } else { i };
+                if i < a.tabs.len() {
+                    if a.tabs.len() == 1 && a.prefs.v[3] == 0 {
+                        a.save();
+                        return false;
+                    }
+                    let t = a.tabs.remove(i);
+                    self.web.remove(t.id);
+                    if web(&t.link.url) {
+                        a.closed.push(t.link);
+                        if a.closed.len() > 24 {
+                            a.closed.remove(0);
+                        }
+                    }
+                    if a.tabs.is_empty() {
+                        a.add(Link::new("Новая вкладка", ""), true)
+                    } else {
+                        a.select(if i < a.at {
+                            a.at - 1
+                        } else {
+                            a.at.min(a.tabs.len() - 1)
+                        });
+                        self.wake(a)
+                    }
+                }
+            }
+            Act::Dismiss => {
+                a.page = None;
+                a.from = None;
+            }
+            Act::Panel(i) => {
+                if a.page == Some(i) && i == MENU {
+                    a.page = None
+                } else {
+                    a.open_panel(i);
+                    self.field_mode = 1000
+                }
+            }
+            Act::Home => {
+                if a.prefs.v[4] == 1 {
+                    self.go(a, a.prefs.home.clone())
+                } else if !a.home() {
+                    a.add(Link::new("Новая вкладка", ""), true)
+                }
+            }
+            Act::Back if a.page.is_some() => a.page = None,
+            Act::Back | Act::Forward | Act::Reload => {
+                if a.tab().live {
+                    a.page = None;
+                    self.web.action(
+                        id,
+                        match act {
+                            Act::Back => 40,
+                            Act::Forward => 41,
+                            _ if a.tab().busy => 43,
+                            _ => 31,
+                        },
+                    );
+                }
+            }
+            Act::Star => {
+                if a.tab().live {
+                    a.prefs.star(a.tab().link.clone())
+                }
+            }
+            Act::Go => signal(Event::Enter(self.ed[1])),
+            Act::Add => {
+                a.from = None;
+                a.open_panel(ADD)
+            }
+            Act::Open(p, i) | Act::Del(p, i) => {
+                let list = match p {
+                    ADD => &mut a.prefs.pins,
+                    BOOK => &mut a.prefs.stars,
+                    _ => &mut a.prefs.history,
+                };
+                if let Some(l) = list.get(i) {
+                    if matches!(act, Act::Del(..)) {
+                        list.remove(i);
+                    } else {
+                        let url = l.url.clone();
+                        self.go(a, url)
+                    }
+                }
+            }
+            Act::Scroll(v) => a.scroll = a.scroll.saturating_add_signed(v as isize),
+            Act::Set(i) => {
+                let opts = OPTS[i].2;
+                let v = if opts.is_empty() {
+                    1 - a.prefs.v[i]
+                } else {
+                    let v = menu(h, opts);
+                    if v < 0 {
+                        return true;
+                    }
+                    v as usize
+                };
+                a.prefs.v[i] = v;
+                if i == 29 {
+                    if v == 0 {
+                        self.checking.take();
+                        self.pending.take();
+                        a.status = "Проверить вручную".into()
+                    } else {
+                        self.check(a)
+                    }
+                }
+                if i == 19 {
+                    for t in &mut a.tabs {
+                        t.zoom = ZOOMS[v]
+                    }
+                }
+                if i == 11 && v > 0 {
+                    a.note("После выгрузки несохранённые формы могут пропасть")
+                }
+                if matches!(i, 15 | 20 | 21) {
+                    a.note("Изменения применятся после перезагрузки сайта")
+                }
+                self.web.apply(a)
+            }
+            Act::Do(n) => self.op(a, n),
+        }
+        true
+    }
+    unsafe fn run(&mut self, a: &mut App) {
+        loop {
+            let next = QUEUE.with(|q| q.borrow_mut().pop_front());
+            let Some(e) = next else {
+                if !pump(true) {
+                    break;
+                }
+                continue;
+            };
+            let mut focus = false;
+            let mut save = false;
+            match e {
+                Event::Resize => {
+                    a.max = IsZoomed(self.h) != 0;
+                }
+                Event::Move => {
+                    self.web.move_window();
+                    continue;
+                }
+                Event::Note(n) => a.note(n),
+                Event::Sound(id, play) => {
+                    if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
+                        t.playing = play
+                    }
+                }
+                Event::Busy(id, b) => {
+                    if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
+                        t.busy = b
+                    }
+                }
+                Event::Open(u, select) => {
+                    a.add(Link::new(host(&u).unwrap_or("Сайт"), &u), select);
+                    if select {
+                        self.wake(a);
+                        focus = true
+                    } else {
+                        let id = a.tabs.last().unwrap().id;
+                        if self.web.create(id, a) && self.web.navigate(id, &u) {
+                            let t = a.tabs.last_mut().unwrap();
+                            t.live = true;
+                            t.busy = true
+                        }
+                    }
+                    save = true
+                }
+                Event::Update(id, l, done, ok) => {
+                    if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id && t.live) {
+                        t.link = l.clone();
+                        if done {
+                            t.busy = false;
+                            if ok && !a.private {
+                                a.prefs.visit(l);
+                                save = true
+                            }
+                        }
+                    }
+                }
+                Event::SaveAs(p, d, s) => {
+                    let file = Path::new(&s)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("download");
+                    web::save_as(p, d, dialog(self.h, true, file, ""));
+                    continue;
+                }
+                Event::Key(act) => {
+                    if !self.action(a, act) {
+                        break;
+                    }
+                    focus = !matches!(act, Act::Scroll(_) | Act::Set(_) | Act::Del(..));
+                    save = !matches!(act, Act::Scroll(_) | Act::Min | Act::Max | Act::Panel(_));
+                }
+                Event::Release => {
+                    if self.dragging.take().is_some() {
+                        ReleaseCapture();
+                        a.save()
+                    }
+                    continue;
+                }
+                Event::Mouse(x, y) => {
+                    if let Some(id) = self.dragging {
+                        let dest = SCENE.with(|s| {
+                            s.borrow().as_ref().and_then(|s| {
+                                s.hits.iter().find_map(|(r, act)| match act {
+                                    Act::Tab(i) if inside(*r, x, y) => Some(*i),
+                                    _ => None,
+                                })
+                            })
+                        });
+                        if let (Some(i), Some(j)) = (a.tabs.iter().position(|t| t.id == id), dest) {
+                            if i != j {
+                                a.move_tab(i, j);
+                                self.show(a, false);
+                            }
+                        }
+                        continue;
+                    }
+                    let idx = SCENE.with(|s| s.borrow().as_ref().map_or(-1, |s| s.hit(x, y)));
+                    if idx == a.hover {
+                        continue;
+                    }
+                    a.hover = idx;
+                    let mut rect = Rect::default();
+                    GetClientRect(self.h, &mut rect);
+                    if rect.r < 10 || rect.b < 10 {
+                        continue;
+                    }
+                    let hover_scene = render(a, dp(rect.r), dp(rect.b));
+                    SCENE.with(|s| s.replace(Some(hover_scene)));
+                    InvalidateRect(self.h, std::ptr::null(), 0);
+                    continue;
+                }
+                Event::Wheel(d) => {
+                    if a.page.is_some() {
+                        a.scroll = a.scroll.saturating_add_signed((d * 2) as isize)
+                    } else {
+                        let mut pt = Point::default();
+                        let mut rc = Rect::default();
+                        GetCursorPos(&mut pt);
+                        GetWindowRect(self.h, &mut rc);
+                        if dp(pt.y - rc.t) < 40 {
+                            signal(Event::Key(Act::Tab(if d < 0 {
+                                usize::MAX - 1
+                            } else {
+                                usize::MAX
+                            })))
+                        }
+                        continue;
+                    }
+                }
+                Event::Click(x, y, m) => {
+                    let act = SCENE.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .and_then(|s| s.hits.get(s.hit(x, y) as usize).map(|h| h.1))
+                    });
+                    if let Some(act) = act {
+                        if m == 0x201 {
+                            if let Act::Tab(i) = act {
+                                if let Some(t) = a.tabs.get(i) {
+                                    self.dragging = Some(t.id);
+                                    SetCapture(self.h);
+                                }
+                            }
+                            signal(Event::Key(act));
+                            continue;
+                        }
+                        match act {
+                            Act::Tab(i) if i < a.tabs.len() => {
+                                if m == 0x207 {
+                                    signal(Event::Key(Act::Close(i)));
+                                    continue;
+                                }
+                                match menu(
+                                    self.h,
+                                    &[
+                                        if a.tabs[i].pinned {
+                                            "Открепить"
+                                        } else {
+                                            "Закрепить"
+                                        },
+                                        if a.tabs[i].muted {
+                                            "Включить звук"
+                                        } else {
+                                            "Выключить звук"
+                                        },
+                                        "Дублировать",
+                                        "Переместить влево",
+                                        "Переместить вправо",
+                                        "Закрыть остальные",
+                                        "Закрыть",
+                                    ],
+                                ) {
+                                    0 => {
+                                        let current = a.tab().id;
+                                        a.tabs[i].pinned = !a.tabs[i].pinned;
+                                        a.tabs.sort_by_key(|t| !t.pinned);
+                                        a.at = a.tabs.iter().position(|t| t.id == current).unwrap();
+                                    }
+                                    1 => a.tabs[i].muted = !a.tabs[i].muted,
+                                    2 => {
+                                        a.add(a.tabs[i].link.clone(), true);
+                                        self.wake(a);
+                                        focus = true;
+                                    }
+                                    d @ 3..=4 => {
+                                        let j = if d == 3 {
+                                            i.saturating_sub(1)
+                                        } else {
+                                            (i + 1).min(a.tabs.len() - 1)
+                                        };
+                                        a.move_tab(i, j);
+                                    }
+                                    5 => {
+                                        if confirm(self.h, "Закрыть остальные вкладки?")
+                                        {
+                                            let t = a.tabs.remove(i);
+                                            for t in a.tabs.drain(..) {
+                                                self.web.remove(t.id)
+                                            }
+                                            a.tabs.push(t);
+                                            a.select(0);
+                                            self.wake(a)
+                                        }
+                                    }
+                                    6 => signal(Event::Key(Act::Close(i))),
+                                    _ => {}
+                                }
+                                save = true
+                            }
+                            Act::Open(p, i) => {
+                                let selection = if m == 0x204 {
+                                    menu(self.h, &["Открыть в новой вкладке", "Удалить"])
+                                } else {
+                                    0
+                                };
+                                if selection == 1 {
+                                    signal(Event::Key(Act::Del(p, i)))
+                                } else if selection == 0 {
+                                    let list = if p == BOOK {
+                                        &a.prefs.stars
+                                    } else if p == ADD {
+                                        &a.prefs.pins
+                                    } else {
+                                        &a.prefs.history
+                                    };
+                                    if let Some(l) = list.get(i) {
+                                        signal(Event::Open(l.url.clone(), false))
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                Event::Tick => {
+                    let changed = self.poll(a);
+                    let prev = a.time.clone();
+                    now(a);
+                    self.unload(a, false);
+                    if a.notice.is_empty() || Instant::now() < a.until {
+                        if !changed && (prev == a.time || !a.home()) {
+                            continue;
+                        }
+                    } else {
+                        a.notice.clear()
+                    }
+                }
+                Event::Loc => {
+                    if a.full {
+                        self.fullscreen(a);
+                        self.show(a, false)
+                    }
+                    focus_edit(self.ed[0]);
+                    continue;
+                }
+                Event::Esc => {
+                    if a.full {
+                        self.fullscreen(a)
+                    } else if a.page.is_some() {
+                        a.page = None
+                    } else {
+                        set(self.ed[0], &a.tab().link.url);
+                        set(self.ed[1], "")
+                    }
+                    focus = true
+                }
+                Event::Enter(e) => {
+                    if e == self.ed[1] && a.page == Some(ADD) {
+                        self.op(a, 19);
+                        save = true;
+                        focus = true
+                    } else if e == self.ed[1] && a.page.is_some() {
+                        continue;
+                    } else if let Some(url) = dest(&text(e), a.prefs.v[0]) {
+                        self.go(a, url);
+                        focus = true;
+                        save = true
+                    } else {
+                        a.note("Проверь адрес страницы")
+                    }
+                }
+                Event::Change => {
+                    if !matches!(a.page, Some(BOOK | HIST)) {
+                        continue;
+                    }
+                    a.filter = text(self.ed[1]).to_lowercase();
+                    a.scroll = 0;
+                }
+                Event::Zoom(d) => {
+                    let z = if d == 0 {
+                        ZOOMS[a.prefs.v[19]]
+                    } else {
+                        (a.tab().zoom + d * 10).clamp(30, 400)
+                    };
+                    a.tabs[a.at].zoom = z;
+                    a.note(&format!("Масштаб: {z}%"))
+                }
+                Event::Tools => {
+                    self.web.action(a.tab().id, 51);
+                    continue;
+                }
+            }
+            if save {
+                a.save()
+            }
+            self.show(a, focus);
+        }
+    }
+}
+unsafe fn focus_edit(h: H) {
+    focus(h)
+}
+struct SHBrowse;
+impl SHBrowse {
+    unsafe fn folder(h: H) -> Option<String> {
+        #[repr(C)]
+        struct Info {
+            h: H,
+            root: H,
+            display: *mut u16,
+            title: W,
+            flags: u32,
+            callback: H,
+            param: H,
+            img: i32,
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHBrowseForFolderW(p: *mut Info) -> H;
+            fn SHGetPathFromIDListW(p: H, s: *mut u16) -> i32;
+        }
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoTaskMemFree(p: H);
+        }
+        let mut buf = [0u16; 512];
+        let title = wide("Папка загрузок");
+        let mut i = Info {
+            h,
+            root: 0,
+            display: buf.as_mut_ptr(),
+            title: title.as_ptr(),
+            flags: 0x51,
+            callback: 0,
+            param: 0,
+            img: 0,
+        };
+        let p = SHBrowseForFolderW(&mut i);
+        if p == 0 {
+            return None;
+        }
+        let ok = SHGetPathFromIDListW(p, buf.as_mut_ptr());
+        CoTaskMemFree(p);
+        (ok != 0).then(|| readw(buf.as_ptr()))
+    }
+}
+pub unsafe fn start() {
+    if update::helper() {
+        return;
+    }
+    let since = Instant::now();
+    SetProcessDpiAwarenessContext(-2);
+    SCALE.with(|s| s.set(GetDpiForSystem().max(96) as i32));
+    let inst = GetModuleHandleW(std::ptr::null());
+    let name = wide("NOIVARDWindow");
+    let wc = Wc {
+        style: 0,
+        proc,
+        cls: 0,
+        win: 0,
+        inst,
+        icon: LoadIconW(inst, 1 as W),
+        cursor: LoadCursorW(0, 32512 as W),
+        bg: 0,
+        menu: std::ptr::null(),
+        name: name.as_ptr(),
+    };
+    RegisterClassW(&wc);
+    let h = CreateWindowExW(
+        0,
+        name.as_ptr(),
+        wide("NOIVARD").as_ptr(),
+        0x02cf0000,
+        i32::MIN,
+        i32::MIN,
+        px(1120),
+        px(735),
+        0,
+        0,
+        inst,
+        0,
+    );
+    if h == 0 {
+        return;
+    }
+    HOST.with(|s| s.set(h));
+    SCALE.with(|s| s.set(GetDpiForWindow(h).max(96) as i32));
+    let m = monitor(h).work;
+    let w = px(1190).min(m.r - m.l);
+    let b = px(770).min(m.b - m.t);
+    SetWindowPos(h, 0, (m.l + m.r - w) / 2, (m.t + m.b - b) / 2, w, b, 0x24);
+    let mut ed = [0; 2];
+    for (i, e) in ed.iter_mut().enumerate() {
+        *e = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide("").as_ptr(),
+            0x40000080,
+            0,
+            0,
+            1,
+            1,
+            h,
+            101 + i as H,
+            inst,
+            0,
+        );
+        SendMessageW(*e, 0xc5, 32767, 0);
+    }
+    ED.with(|v| v.set(ed));
+    let private = std::env::args_os().any(|arg| arg == "--private");
+    let Some(root) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let legacy = PathBuf::from(&root).join("ValeBrowser");
+    let dir = if legacy.join("profile.txt").exists() {
+        legacy
+    } else {
+        PathBuf::from(root).join("NOIVARD Studio").join("Browser")
+    };
+    let _ = fs::create_dir_all(&dir);
+    let mut prefs = fs::read_to_string(dir.join("profile.txt"))
+        .map(|s| Prefs::decode(&s))
+        .unwrap_or_default();
+    if private {
+        prefs.history.clear();
+        prefs.session.clear();
+        prefs.v[14] = 0;
+        prefs.v[17] = 0;
+        prefs.v[18] = 0;
+    }
+    let mut a = App::new(prefs, private, dir);
+    if let Some(url) = std::env::args_os()
+        .skip(1)
+        .filter_map(|s| s.into_string().ok())
+        .find(|s| web(s))
+    {
+        if a.home() {
+            a.tabs[a.at].link = Link::new("Сайт", &url)
+        } else {
+            a.add(Link::new("Сайт", &url), true)
+        }
+    }
+    now(&mut a);
+    let mut f = Frame {
+        h,
+        ed,
+        web: Engine::new(h),
+        previous: Rect::default(),
+        wasmax: false,
+        field_mode: 1000,
+        lasturl: String::new(),
+        checking: None,
+        pending: None,
+        next_check: Instant::now() + Duration::from_secs(5),
+        dragging: None,
+    };
+    f.show(&mut a, false);
+    ShowWindow(h, 5);
+    f.show(&mut a, true);
+    a.timing = format!("{:.2} мс", since.elapsed().as_secs_f64() * 1000.);
+    SetTimer(h, 1, 1000, 0);
+    if !a.home() {
+        f.wake(&mut a);
+        f.show(&mut a, true)
+    }
+    if !private && update::cleanup() {
+        a.note("Обновление не установлено. Закройте другие окна");
+        a.status = "Повторить проверку".into();
+    }
+    f.run(&mut a);
+    if let Some(pkg) = f.pending.take() {
+        if pkg.apply().is_err() {
+            MessageBoxW(
+                h,
+                wide("Не удалось установить обновление. Текущая версия сохранена.").as_ptr(),
+                wide("NOIVARD").as_ptr(),
+                16,
+            );
+        }
+    }
+    drop(f);
+    DestroyWindow(h);
+}

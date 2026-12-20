@@ -1,0 +1,611 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
+mod ui;
+mod update;
+#[cfg(windows)]
+use std::path::Path;
+#[cfg(windows)]
+mod web;
+#[cfg(windows)]
+mod win;
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+#[cfg(windows)]
+use ui::*;
+#[cfg(windows)]
+fn main() {
+    unsafe { win::start() }
+}
+#[cfg(not(windows))]
+fn main() {
+    ui::preview()
+}
+const GENERAL: usize = 0;
+const LOOK: usize = 1;
+const SMART: usize = 2;
+const PRIV: usize = 3;
+const SITES: usize = 4;
+const FILES: usize = 5;
+const ABOUT: usize = 6;
+const BOOK: usize = 7;
+const HIST: usize = 8;
+const MENU: usize = 9;
+const ADD: usize = 10;
+
+const PAGES: [&str; 12] = [
+    "Основные",
+    "Оформление",
+    "Производительность",
+    "Конфиденциальность",
+    "Сайты",
+    "Загрузки и данные",
+    "О браузере",
+    "Закладки",
+    "История",
+    "Меню",
+    "Новый ярлык",
+    "Запрос доступа",
+];
+const ENGINES: [&str; 4] = ["Google", "DuckDuckGo", "Bing", "Яндекс"];
+const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
+const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
+const OPTS: [(&str, usize, &[&str], usize); 30] = [
+    ("Поисковая система", GENERAL, &ENGINES, 0),
+    (
+        "При запуске",
+        GENERAL,
+        &["Новая вкладка", "Прошлые вкладки", "Домашний сайт"],
+        0,
+    ),
+    (
+        "Открывать новые ссылки",
+        GENERAL,
+        &["На переднем плане", "В фоне"],
+        0,
+    ),
+    (
+        "Последняя вкладка",
+        GENERAL,
+        &["Закрыть окно", "Открыть стартовую"],
+        0,
+    ),
+    ("Домой", GENERAL, &["Новая вкладка", "Мой сайт"], 0),
+    ("Цвет интерфейса", LOOK, &["Тёмный", "Светлый"], 0),
+    (
+        "Фон новой вкладки",
+        LOOK,
+        &["Фьорд", "Закат", "Однотонный"],
+        2,
+    ),
+    ("Размер панели", LOOK, &["Обычный", "Компактный"], 0),
+    ("Часы и дата", LOOK, &[], 1),
+    ("Быстрые ссылки", LOOK, &[], 1),
+    ("Панель закладок", LOOK, &[], 0),
+    (
+        "Выгрузка вкладок через",
+        SMART,
+        &["Никогда", "2 мин", "5 мин", "15 мин", "30 мин"],
+        3,
+    ),
+    ("Приостанавливать фоновые вкладки", SMART, &[], 1),
+    ("Защищать вкладки со звуком", SMART, &[], 1),
+    ("Записывать историю посещений", PRIV, &[], 1),
+    ("Блокировать известные трекеры", PRIV, &[], 1),
+    ("Блокировать всплывающие окна", PRIV, &[], 1),
+    ("Предлагать сохранение паролей", PRIV, &[], 0),
+    ("Автозаполнение форм", PRIV, &[], 0),
+    (
+        "Масштаб страниц",
+        SITES,
+        &[
+            "67%", "75%", "90%", "100%", "110%", "125%", "150%", "175%", "200%",
+        ],
+        3,
+    ),
+    ("JavaScript", SITES, &[], 1),
+    ("Изображения", SITES, &[], 1),
+    ("Камера", SITES, &["Спрашивать", "Запретить"], 0),
+    ("Микрофон", SITES, &["Спрашивать", "Запретить"], 0),
+    ("Местоположение", SITES, &["Спрашивать", "Запретить"], 0),
+    ("Уведомления", SITES, &["Спрашивать", "Запретить"], 1),
+    ("Спрашивать, куда сохранить файл", FILES, &[], 1),
+    ("Подтверждать закрытие нескольких вкладок", GENERAL, &[], 1),
+    ("Фоновый звук", SMART, &["Разрешить", "Отключить"], 0),
+    ("Автообновление через GitHub", ABOUT, &[], 1),
+];
+#[derive(Clone, Debug, PartialEq)]
+struct Link {
+    label: String,
+    url: String,
+}
+impl Link {
+    fn new(label: &str, url: &str) -> Self {
+        Self {
+            label: clean(label).chars().take(120).collect(),
+            url: url.to_string(),
+        }
+    }
+}
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(*c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+fn host(s: &str) -> Option<&str> {
+    let (scheme, rest) = s.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || s.chars().any(|c| c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let a = rest.split(['/', '?', '#']).next()?;
+    if a.is_empty() || a.contains(['@', '%']) || a.contains(char::is_whitespace) {
+        return None;
+    }
+    let (h, port) = if a.starts_with('[') {
+        let i = a.find(']')?;
+        a[1..i].parse::<std::net::Ipv6Addr>().ok()?;
+        a.split_at(i + 1)
+    } else {
+        a.split_at(a.find(':').unwrap_or(a.len()))
+    };
+    if !port.is_empty() {
+        port.strip_prefix(':')?.parse::<u16>().ok()?;
+    }
+    if h.is_empty() || h.starts_with('.') || h.contains("..") {
+        None
+    } else {
+        Some(h)
+    }
+}
+fn web(s: &str) -> bool {
+    host(s).is_some()
+}
+fn address(s: &str) -> Option<String> {
+    let s = s.trim();
+    if web(s) {
+        return Some(s.to_string());
+    }
+    let h = s.split(['/', '?', '#']).next()?.split(':').next()?;
+    let local = h == "localhost"
+        || s.starts_with("[::1]")
+        || h.parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|i| i.is_loopback());
+    if !local && !h.contains('.') {
+        return None;
+    }
+    let url = format!("{}://{s}", if local { "http" } else { "https" });
+    web(&url).then_some(url)
+}
+fn dest(s: &str, engine: usize) -> Option<String> {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 32768 || s.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(u) = address(s) {
+        return Some(u);
+    }
+    let first = s.split('/').next()?;
+    if (first.contains(':') || first.contains('@')) && !first.contains(' ') {
+        return None;
+    }
+    let mut url = [
+        "https://www.google.com/search?q=",
+        "https://duckduckgo.com/?q=",
+        "https://www.bing.com/search?q=",
+        "https://yandex.com/search/?text=",
+    ][engine]
+        .to_owned();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            url.push(b as char)
+        } else {
+            url.push_str(&format!("%{b:02X}"))
+        }
+    }
+    Some(url)
+}
+const TRACKERS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "google-analytics.com",
+    "analytics.tiktok.com",
+    "ads.twitter.com",
+    "ads.linkedin.com",
+    "adnxs.com",
+    "scorecardresearch.com",
+    "hotjar.com",
+    "criteo.com",
+    "taboola.com",
+    "outbrain.com",
+    "adsrvr.org",
+    "quantserve.com",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "openx.net",
+    "moatads.com",
+    "ads.yahoo.com",
+    "clarity.ms",
+    "bat.bing.com",
+    "analytics.pinterest.com",
+    "adform.net",
+    "casalemedia.com",
+    "demdex.net",
+    "smartadserver.com",
+    "teads.tv",
+    "yieldmo.com",
+    "adroll.com",
+    "segment.io",
+    "advertising.com",
+];
+fn within(host: &str, name: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    h == name || h.strip_suffix(name).is_some_and(|p| p.ends_with('.'))
+}
+fn block(url: &str, origin: &str) -> bool {
+    let Some(h) = host(url) else { return false };
+    let h = h.to_ascii_lowercase();
+    TRACKERS
+        .iter()
+        .any(|d| within(&h, d) && !within(&host(origin).unwrap_or("").to_ascii_lowercase(), d))
+}
+struct Prefs {
+    v: [usize; 30],
+    pins: Vec<Link>,
+    stars: Vec<Link>,
+    history: Vec<Link>,
+    home: String,
+    folder: String,
+    session: Vec<Link>,
+    selected: usize,
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            v: std::array::from_fn(|i| OPTS[i].3),
+            pins: [
+                ("YouTube", "www.youtube.com"),
+                ("Gmail", "mail.google.com"),
+                ("ChatGPT", "chatgpt.com"),
+                ("GitHub", "github.com"),
+                ("Reddit", "www.reddit.com"),
+            ]
+            .iter()
+            .map(|(n, s)| Link::new(n, &format!("https://{s}/")))
+            .collect(),
+            stars: vec![],
+            history: vec![],
+            home: "https://www.google.com/".into(),
+            folder: String::new(),
+            session: vec![],
+            selected: 0,
+        }
+    }
+}
+impl Prefs {
+    fn visit(&mut self, l: Link) {
+        if self.v[14] == 0 || !web(&l.url) {
+            return;
+        }
+        self.history.retain(|e| e.url != l.url);
+        self.history.insert(0, l);
+        self.history.truncate(500)
+    }
+    fn star(&mut self, l: Link) {
+        if !web(&l.url) {
+            return;
+        }
+        if let Some(i) = self.stars.iter().position(|e| e.url == l.url) {
+            self.stars.remove(i);
+        } else {
+            self.stars.insert(0, l)
+        }
+    }
+    fn encode(&self) -> String {
+        let mut s = format!(
+            "NOIVARD4\nH\t{}\nD\t{}\nA\t{}\n",
+            clean(&self.home),
+            clean(&self.folder),
+            self.selected
+        );
+        for (i, n) in self.v.iter().enumerate() {
+            s += &format!("O\t{i}\t{n}\n")
+        }
+        for (kind, list) in [
+            ("P", &self.pins),
+            ("B", &self.stars),
+            ("V", &self.history),
+            ("T", &self.session),
+        ] {
+            for l in list {
+                if web(&l.url) {
+                    s += &format!("{kind}\t{}\t{}\n", clean(&l.label), l.url)
+                }
+            }
+        }
+        s
+    }
+    fn decode(s: &str) -> Self {
+        let mut p = Self::default();
+        if !s.starts_with("VALE3\n") && !s.starts_with("NOIVARD4\n") {
+            return p;
+        }
+        p.pins.clear();
+        for line in s.lines() {
+            let mut a = line.split('\t');
+            let kind = a.next().unwrap_or("");
+            let k = a.next().unwrap_or("");
+            let val = a.next().unwrap_or("");
+            match kind {
+                "H" if web(k) => p.home = k.into(),
+                "D" => p.folder = clean(k),
+                "A" => p.selected = k.parse().unwrap_or(0),
+                "O" => {
+                    if let (Ok(i), Ok(v)) = (k.parse::<usize>(), val.parse::<usize>()) {
+                        if i < OPTS.len() && v < OPTS[i].2.len().max(2) {
+                            p.v[i] = v
+                        }
+                    }
+                }
+                _ if web(val) => {
+                    let l = Link::new(k, val);
+                    match kind {
+                        "P" if p.pins.len() < 8 => p.pins.push(l),
+                        "B" => p.stars.push(l),
+                        "V" if p.history.len() < 500 => p.history.push(l),
+                        "T" if p.session.len() < 100 => p.session.push(l),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        p
+    }
+}
+struct Tab {
+    id: usize,
+    link: Link,
+    live: bool,
+    busy: bool,
+    pinned: bool,
+    muted: bool,
+    playing: bool,
+    zoom: i32,
+    last: Instant,
+}
+impl Tab {
+    fn new(id: usize, zoom: i32) -> Self {
+        Self {
+            id,
+            link: Link::new("Новая вкладка", ""),
+            live: false,
+            busy: false,
+            pinned: false,
+            muted: false,
+            playing: false,
+            zoom,
+            last: Instant::now(),
+        }
+    }
+    fn sleepy(&self, p: &Prefs) -> bool {
+        self.live
+            && !self.pinned
+            && !self.busy
+            && !(self.playing && p.v[13] > 0)
+            && p.v[11] > 0
+            && self.last.elapsed() >= Duration::from_secs(SLEEP[p.v[11]] * 60)
+    }
+}
+struct App {
+    prefs: Prefs,
+    tabs: Vec<Tab>,
+    at: usize,
+    next: usize,
+    page: Option<usize>,
+    from: Option<usize>,
+    scroll: usize,
+    first: usize,
+    closed: Vec<Link>,
+    filter: String,
+    notice: String,
+    until: Instant,
+    private: bool,
+    max: bool,
+    full: bool,
+    time: String,
+    date: String,
+    timing: String,
+    status: String,
+    blocked: u64,
+    hover: i32,
+    dir: PathBuf,
+}
+impl App {
+    fn new(prefs: Prefs, private: bool, dir: PathBuf) -> Self {
+        let mut a = Self {
+            tabs: vec![],
+            at: 0,
+            next: 0,
+            page: None,
+            from: None,
+            scroll: 0,
+            first: 0,
+            closed: vec![],
+            filter: String::new(),
+            notice: String::new(),
+            until: Instant::now(),
+            private,
+            max: false,
+            full: false,
+            time: "10:24".into(),
+            date: "воскресенье, 20 декабря".into(),
+            timing: "".into(),
+            status: "Проверить сейчас".into(),
+            blocked: 0,
+            hover: -1,
+            dir,
+            prefs,
+        };
+        if !private && a.prefs.v[1] == 1 {
+            for link in a.prefs.session.clone() {
+                a.add(link, false)
+            }
+            a.at = a.prefs.selected.min(a.tabs.len().saturating_sub(1))
+        }
+        if a.tabs.is_empty() {
+            let link = if !private && a.prefs.v[1] == 2 {
+                Link::new("Домой", &a.prefs.home)
+            } else {
+                Link::new("Новая вкладка", "")
+            };
+            a.add(link, true)
+        }
+        a
+    }
+    fn add(&mut self, l: Link, select: bool) {
+        self.next += 1;
+        let mut t = Tab::new(self.next, ZOOMS[self.prefs.v[19]]);
+        t.link = l;
+        self.tabs.push(t);
+        if select {
+            self.select(self.tabs.len() - 1)
+        }
+    }
+    fn move_tab(&mut self, i: usize, j: usize) {
+        if i >= self.tabs.len()
+            || j >= self.tabs.len()
+            || i == j
+            || self.tabs[i].pinned != self.tabs[j].pinned
+        {
+            return;
+        }
+        let current = self.tab().id;
+        let t = self.tabs.remove(i);
+        self.tabs.insert(j, t);
+        self.at = self.tabs.iter().position(|t| t.id == current).unwrap();
+    }
+    fn select(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if let Some(t) = self.tabs.get_mut(self.at) {
+            t.last = Instant::now()
+        }
+        self.at = i;
+        self.page = None;
+        self.filter.clear();
+        self.scroll = 0;
+    }
+    fn note(&mut self, s: &str) {
+        self.notice = s.into();
+        self.until = Instant::now() + Duration::from_secs(3)
+    }
+    fn save(&mut self) {
+        if self.private {
+            return;
+        }
+        self.prefs.session.clear();
+        self.prefs.selected = 0;
+        if self.prefs.v[1] == 1 {
+            for (i, t) in self.tabs.iter().enumerate() {
+                if web(&t.link.url) {
+                    if i == self.at {
+                        self.prefs.selected = self.prefs.session.len()
+                    }
+                    self.prefs.session.push(t.link.clone());
+                }
+            }
+        }
+        let tmp = self.dir.join(format!("{}.tmp", std::process::id()));
+        if fs::write(&tmp, self.prefs.encode())
+            .and_then(|_| fs::rename(&tmp, self.dir.join("profile.txt")))
+            .is_err()
+        {
+            self.note("Не удалось записать профиль")
+        }
+    }
+    fn tab(&self) -> &Tab {
+        &self.tabs[self.at]
+    }
+    fn home(&self) -> bool {
+        self.page.is_none() && self.tab().link.url.is_empty()
+    }
+    fn top(&self) -> i32 {
+        (if self.full && self.page.is_none() && !self.home() {
+            0
+        } else {
+            if self.prefs.v[7] == 1 {
+                60
+            } else {
+                68
+            }
+        }) + if self.prefs.v[10] > 0 && !self.full {
+            30
+        } else {
+            0
+        }
+    }
+    fn open_panel(&mut self, i: usize) {
+        self.from = None;
+        self.page = Some(i);
+        self.full = false;
+        self.scroll = 0;
+        self.filter.clear()
+    }
+}
+fn export(list: &[Link]) -> String {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let mut out=String::from("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n");
+    for l in list {
+        if web(&l.url) {
+            out += &format!("<DT><A HREF=\"{}\">{}</A>\n", esc(&l.url), esc(&l.label))
+        }
+    }
+    out += "</DL><p>";
+    out
+}
+fn import(list: &mut Vec<Link>, s: &str) -> usize {
+    let decode = |s: &str| {
+        s.replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    };
+    let before = list.len();
+    for line in s.lines() {
+        let low = line.to_ascii_lowercase();
+        let Some(pos) = low.find("href=\"") else {
+            continue;
+        };
+        let Some((url, t)) = line[pos + 6..].split_once('"') else {
+            continue;
+        };
+        let url = decode(url);
+        if web(&url) && !list.iter().any(|l| l.url == url) {
+            let title = t
+                .split_once('>')
+                .and_then(|(_, s)| s.split('<').next())
+                .unwrap_or(&url);
+            list.push(Link::new(&decode(title), &url))
+        }
+        if list.len() >= 10000 {
+            break;
+        }
+    }
+    list.len() - before
+}
+
+#[cfg(test)]
+mod tests;

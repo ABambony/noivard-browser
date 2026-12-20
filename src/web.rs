@@ -1,0 +1,611 @@
+// Windows x64 COM ABI. Slot numbers follow Microsoft WebView2 SDK 1.0.2903.40.
+// All browser objects are used on one STA. Callbacks enqueue work for the UI thread.
+use super::*;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::atomic::{AtomicU32, Ordering},
+};
+use win::{readw, signal, wide, Event, Rect, H};
+#[path = "ids.rs"]
+mod ids;
+use ids::*;
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(a: H, b: u32) -> i32;
+    fn CoTaskMemFree(p: H);
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryExW(p: *const u16, f: H, flags: u32) -> H;
+    fn GetProcAddress(p: H, f: *const u8) -> H;
+}
+#[link(name = "shlwapi")]
+extern "system" {
+    fn SHCreateStreamOnFileEx(
+        path: *const u16,
+        mode: u32,
+        attrs: u32,
+        create: i32,
+        template: H,
+        out: *mut H,
+    ) -> i32;
+}
+unsafe fn slot<T: Copy>(p: H, i: usize) -> T {
+    assert!(p != 0);
+    std::mem::transmute_copy(&*(*(p as *const *const H)).add(i))
+}
+macro_rules! call{($p:expr,$i:expr $(,$ty:ty=>$v:expr)*)=>{{let p=$p;slot::<unsafe extern "system" fn(H,$($ty),*)->i32>(p,$i)(p,$($v),*)}}}
+unsafe fn dropref(p: H) {
+    if p != 0 {
+        slot::<unsafe extern "system" fn(H) -> u32>(p, 2)(p);
+    }
+}
+unsafe fn addref(p: H) {
+    if p != 0 {
+        slot::<unsafe extern "system" fn(H) -> u32>(p, 1)(p);
+    }
+}
+fn guid(n: u128) -> [u8; 16] {
+    let mut a = n.to_be_bytes();
+    a[..4].reverse();
+    a[4..6].reverse();
+    a[6..8].reverse();
+    a
+}
+unsafe fn qi(p: H, n: u128) -> H {
+    let mut r = 0;
+    if p != 0 {
+        call!(p,0,*const u8=>guid(n).as_ptr(),*mut H=>&mut r);
+    }
+    r
+}
+unsafe fn obj(p: H, i: usize) -> H {
+    let mut r = 0;
+    call!(p,i,*mut H=>&mut r);
+    r
+}
+unsafe fn get(p: H, i: usize) -> i32 {
+    let mut v = 0;
+    call!(p,i,*mut i32=>&mut v);
+    v
+}
+unsafe fn strval(p: H, i: usize) -> String {
+    let v = obj(p, i);
+    if v == 0 {
+        return String::new();
+    }
+    let s = readw(v as _);
+    CoTaskMemFree(v);
+    s
+}
+thread_local! {
+ static READY:Cell<Option<H>>=const{Cell::new(None)};
+ static POLICY:Cell<[usize;30]>=const{Cell::new([0;30])};
+ static ORIGINS:RefCell<HashMap<usize,String>>=RefCell::new(HashMap::new());
+ static COUNT:Cell<u64>=const{Cell::new(0)};
+}
+pub fn count() -> u64 {
+    COUNT.with(Cell::get)
+}
+#[repr(C)]
+struct Handler {
+    table: *const [H; 4],
+    vt: [H; 4],
+    refs: AtomicU32,
+    iid: [u8; 16],
+    tab: usize,
+    kind: u128,
+    env: H,
+}
+unsafe extern "system" fn query(s: *mut Handler, i: *const [u8; 16], out: *mut H) -> i32 {
+    if out.is_null() || i.is_null() {
+        return -2147467261;
+    }
+    *out = 0;
+    if *i == (*s).iid || *i == guid(0x0000000000000000c000000000000046) {
+        *out = s as H;
+        retain(s);
+        0
+    } else {
+        -2147467262
+    }
+}
+unsafe extern "system" fn retain(s: *mut Handler) -> u32 {
+    (*s).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn release(s: *mut Handler) -> u32 {
+    let n = (*s).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if n == 0 {
+        drop(Box::from_raw(s))
+    }
+    n
+}
+unsafe extern "system" fn created(_s: *mut Handler, hr: i32, p: H) -> i32 {
+    let v = if hr >= 0 { p } else { 0 };
+    addref(v);
+    READY.with(|q| q.set(Some(v)));
+    0
+}
+unsafe extern "system" fn result(s: *mut Handler, hr: i32) -> i32 {
+    let m = if hr < 0 {
+        "Операция не выполнена"
+    } else if (*s).kind == ClearBrowsingDataCompletedHandler {
+        "Данные очищены"
+    } else {
+        "Снимок сохранён"
+    };
+    signal(Event::Note(m));
+    0
+}
+unsafe extern "system" fn suspended(_: H, _: i32, _: i32) -> i32 {
+    0
+}
+struct Callback(H);
+impl Drop for Callback {
+    fn drop(&mut self) {
+        unsafe { dropref(self.0) }
+    }
+}
+fn cb(kind: u128, tab: usize, env: H) -> Callback {
+    let f = if kind == CreateCoreWebView2EnvironmentCompletedHandler
+        || kind == CreateCoreWebView2ControllerCompletedHandler
+    {
+        created as *const ()
+    } else if kind == TrySuspendCompletedHandler {
+        suspended as *const ()
+    } else if kind == ClearBrowsingDataCompletedHandler || kind == CapturePreviewCompletedHandler {
+        result as *const ()
+    } else {
+        invoke as *const ()
+    };
+    let mut b = Box::new(Handler {
+        table: std::ptr::null(),
+        vt: [
+            query as *const () as H,
+            retain as *const () as H,
+            release as *const () as H,
+            f as H,
+        ],
+        refs: AtomicU32::new(1),
+        iid: guid(kind),
+        tab,
+        kind,
+        env,
+    });
+    b.table = &b.vt;
+    Callback(Box::into_raw(b) as H)
+}
+unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
+    let h = &*s;
+    let id = h.tab;
+    let cfg = POLICY.with(Cell::get);
+    if v == 0 {
+        return 0;
+    }
+    if h.kind == DocumentTitleChangedEventHandler
+        || h.kind == SourceChangedEventHandler
+        || h.kind == NavigationCompletedEventHandler
+    {
+        let u = strval(v, 4);
+        let title = strval(v, 48);
+        if web(&u) {
+            ORIGINS.with(|q| q.borrow_mut().insert(id, u.clone()));
+            signal(Event::Update(
+                id,
+                Link::new(
+                    if title.is_empty() {
+                        host(&u).unwrap_or("")
+                    } else {
+                        &title
+                    },
+                    &u,
+                ),
+                h.kind == NavigationCompletedEventHandler,
+                a != 0 && h.kind == NavigationCompletedEventHandler && get(a, 3) != 0,
+            ));
+        } else if h.kind == NavigationCompletedEventHandler {
+            signal(Event::Busy(id, false))
+        }
+    } else if h.kind == IsDocumentPlayingAudioChangedEventHandler {
+        let q = qi(v, _8);
+        if q != 0 {
+            signal(Event::Sound(id, get(q, 87) != 0));
+            dropref(q)
+        }
+    } else if a != 0 {
+        if h.kind == NavigationStartingEventHandler {
+            let url = strval(a, 3);
+            if !web(&url) && url != "about:blank" {
+                call!(a,8,i32=>1);
+            } else {
+                signal(Event::Busy(id, true))
+            }
+        } else if h.kind == NewWindowRequestedEventHandler {
+            call!(a,6,i32=>1);
+            let u = strval(a, 3);
+            if (cfg[16] == 0 || get(a, 8) != 0) && web(&u) {
+                signal(Event::Open(u, cfg[2] == 0))
+            }
+        } else if h.kind == PermissionRequestedEventHandler {
+            let i = match get(a, 4) {
+                1 => 23,
+                2 => 22,
+                3 => 24,
+                4 => 25,
+                _ => 29,
+            };
+            if i < 29 && cfg[i] != 0 {
+                call!(a,7,i32=>2);
+            }
+        } else if h.kind == AcceleratorKeyPressedEventHandler {
+            if matches!(get(a, 3), 0 | 2) {
+                if let Some(e) = win::shortcut(get(a, 4)) {
+                    call!(a,8,i32=>1);
+                    signal(e)
+                }
+            }
+        } else if h.kind == WebResourceRequestedEventHandler {
+            let k = get(a, 7);
+            if k > 1 && (cfg[15] != 0 || cfg[21] == 0) {
+                let mut deny = k == 3 && cfg[21] == 0;
+                if !deny && cfg[15] != 0 {
+                    let req = obj(a, 3);
+                    if req != 0 {
+                        let u = strval(req, 3);
+                        dropref(req);
+                        deny = ORIGINS.with(|o| {
+                            block(&u, o.borrow().get(&id).map(String::as_str).unwrap_or(""))
+                        });
+                    }
+                }
+                if deny {
+                    let mut r = 0;
+                    call!(h.env,4,H=>0,i32=>403,*const u16=>wide("Blocked").as_ptr(),*const u16=>wide("Cache-Control: no-store").as_ptr(),*mut H=>&mut r);
+                    if r != 0 {
+                        call!(a,5,H=>r);
+                        dropref(r);
+                        COUNT.with(|q| q.set(q.get() + 1));
+                    }
+                }
+            }
+        } else if h.kind == DownloadStartingEventHandler && cfg[26] != 0 {
+            let d = obj(a, 10);
+            if d != 0 {
+                addref(a);
+                signal(Event::SaveAs(a, d, strval(a, 6)))
+            } else {
+                call!(a,5,i32=>1);
+            }
+        }
+    }
+    0
+}
+pub unsafe fn save_as(a: H, d: H, path: Option<String>) {
+    if let Some(s) = path {
+        if call!(a,7,*const u16=>wide(&s).as_ptr()) < 0 {
+            call!(a,5,i32=>1);
+        }
+    } else {
+        call!(a,5,i32=>1);
+    }
+    call!(d, 3);
+    dropref(d);
+    dropref(a)
+}
+unsafe fn listen(p: H, idx: usize, kind: u128, id: usize, env: H) {
+    let c = cb(kind, id, env);
+    let mut token = 0i64;
+    call!(p,idx,H=>c.0,*mut i64=>&mut token);
+}
+unsafe fn wait(hr: i32) -> H {
+    if hr < 0 {
+        return 0;
+    }
+    loop {
+        if let Some(x) = READY.with(Cell::take) {
+            return x;
+        }
+        if !win::pump(false) {
+            return 0;
+        }
+    }
+}
+struct Page {
+    c: H,
+    v: H,
+    audio: H,
+    suspend: H,
+    shown: bool,
+    asleep: bool,
+    zoom: i32,
+}
+impl Drop for Page {
+    fn drop(&mut self) {
+        unsafe {
+            call!(self.c, 24);
+            for p in [self.audio, self.suspend, self.v, self.c] {
+                dropref(p)
+            }
+        }
+    }
+}
+pub struct Engine {
+    dll: H,
+    env: H,
+    pages: HashMap<usize, Page>,
+    h: H,
+    profile: H,
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.pages.clear();
+        unsafe {
+            dropref(self.profile);
+            dropref(self.env)
+        }
+    }
+}
+impl Engine {
+    pub unsafe fn new(h: H) -> Self {
+        CoInitializeEx(0, 2);
+        Self {
+            dll: 0,
+            env: 0,
+            pages: HashMap::new(),
+            h,
+            profile: 0,
+        }
+    }
+    unsafe fn init(&mut self, dir: &Path) -> bool {
+        if self.env != 0 {
+            return true;
+        }
+        let Some(path) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|v| v.join("WebView2Loader.dll")))
+        else {
+            return false;
+        };
+        if self.dll == 0 {
+            self.dll = LoadLibraryExW(wide(&path.to_string_lossy()).as_ptr(), 0, 0x900);
+        }
+        let dll = self.dll;
+        if dll == 0 {
+            return false;
+        }
+        let f = GetProcAddress(dll, b"CreateCoreWebView2EnvironmentWithOptions\0".as_ptr());
+        if f == 0 {
+            return false;
+        }
+        let create: unsafe extern "system" fn(H, *const u16, H, H) -> i32 = std::mem::transmute(f);
+        let callback = cb(CreateCoreWebView2EnvironmentCompletedHandler, 0, 0);
+        self.env = wait(create(
+            0,
+            wide(&dir.join("Web").to_string_lossy()).as_ptr(),
+            0,
+            callback.0,
+        ));
+        self.env != 0
+    }
+    pub unsafe fn create(&mut self, id: usize, a: &App) -> bool {
+        if self.pages.contains_key(&id) {
+            return true;
+        }
+        if !self.init(&a.dir) {
+            return false;
+        }
+        let callback = cb(CreateCoreWebView2ControllerCompletedHandler, id, 0);
+        let c = if a.private {
+            let e = qi(self.env, Environment10);
+            if e == 0 {
+                return false;
+            }
+            let opts = obj(e, 20);
+            let val = if opts == 0 || call!(opts,6,i32=>1) < 0 {
+                0
+            } else {
+                wait(call!(e,21,H=>self.h,H=>opts,H=>callback.0))
+            };
+            dropref(opts);
+            dropref(e);
+            val
+        } else {
+            wait(call!(self.env,3,H=>self.h,H=>callback.0))
+        };
+        if c == 0 {
+            return false;
+        }
+        call!(c,4,i32=>0);
+        let v = obj(c, 25);
+        if v == 0 {
+            dropref(c);
+            return false;
+        }
+        listen(c, 19, AcceleratorKeyPressedEventHandler, id, self.env);
+        for (idx, kind) in [
+            (7, NavigationStartingEventHandler),
+            (11, SourceChangedEventHandler),
+            (15, NavigationCompletedEventHandler),
+            (23, PermissionRequestedEventHandler),
+            (44, NewWindowRequestedEventHandler),
+            (46, DocumentTitleChangedEventHandler),
+            (55, WebResourceRequestedEventHandler),
+        ] {
+            listen(v, idx, kind, id, self.env)
+        }
+        call!(v,57,*const u16=>wide("*").as_ptr(),i32=>0);
+        let dl = qi(v, _4);
+        if dl != 0 {
+            listen(dl, 75, DownloadStartingEventHandler, id, self.env);
+            dropref(dl)
+        }
+        let audio = qi(v, _8);
+        if audio != 0 {
+            listen(
+                audio,
+                85,
+                IsDocumentPlayingAudioChangedEventHandler,
+                id,
+                self.env,
+            )
+        }
+        if self.profile == 0 {
+            let q = qi(v, _13);
+            if q != 0 {
+                self.profile = obj(q, 105);
+                dropref(q)
+            }
+        }
+        self.pages.insert(
+            id,
+            Page {
+                c,
+                v,
+                audio,
+                suspend: qi(v, _3),
+                shown: false,
+                asleep: false,
+                zoom: 0,
+            },
+        );
+        self.apply(a);
+        true
+    }
+    pub unsafe fn apply(&self, a: &App) {
+        let cfg = a.prefs.v;
+        POLICY.with(|q| q.set(cfg));
+        for p in self.pages.values() {
+            let s = obj(p.v, 3);
+            if s == 0 {
+                continue;
+            }
+            call!(s,4,i32=>cfg[20] as i32);
+            call!(s,6,i32=>0);
+            call!(s,16,i32=>0);
+            let q = qi(s, Settings4);
+            if q != 0 {
+                call!(q,26,i32=>(!a.private&&cfg[17]==1)as i32);
+                call!(q,28,i32=>(!a.private&&cfg[18]==1)as i32);
+                dropref(q)
+            }
+            dropref(s)
+        }
+        if self.profile != 0 && !a.prefs.folder.is_empty() {
+            call!(self.profile,7,*const u16=>wide(&a.prefs.folder).as_ptr());
+        }
+    }
+    pub unsafe fn navigate(&self, id: usize, url: &str) -> bool {
+        if !web(url) {
+            return false;
+        }
+        let Some(p) = self.pages.get(&id) else {
+            return false;
+        };
+        ORIGINS.with(|o| o.borrow_mut().insert(id, url.into()));
+        call!(p.v,5,*const u16=>wide(url).as_ptr()) >= 0
+    }
+    pub fn remove(&mut self, id: usize) {
+        self.pages.remove(&id);
+        if self.pages.is_empty() {
+            unsafe {
+                dropref(self.profile);
+                dropref(self.env);
+            }
+            self.profile = 0;
+            self.env = 0;
+        }
+        ORIGINS.with(|o| o.borrow_mut().remove(&id));
+    }
+    pub unsafe fn layout(&mut self, a: &App, r: Rect, focus: bool) {
+        for t in &a.tabs {
+            let Some(p) = self.pages.get_mut(&t.id) else {
+                continue;
+            };
+            let show = a.page.is_none() && a.tab().id == t.id && t.live;
+            if show != p.shown {
+                call!(p.c,4,i32=>show as i32);
+                p.shown = show
+            }
+            let sleep = !show
+                && a.prefs.v[12] > 0
+                && !t.playing
+                && !t.pinned
+                && !t.busy
+                && t.id != a.tab().id;
+            if p.suspend != 0 && sleep != p.asleep {
+                if sleep {
+                    let cb = cb(TrySuspendCompletedHandler, t.id, 0);
+                    call!(p.suspend,68,H=>cb.0);
+                } else {
+                    call!(p.suspend, 69);
+                }
+                p.asleep = sleep;
+            }
+            if p.audio != 0 {
+                call!(p.audio,84,i32=>(t.muted||(t.id!=a.tab().id&&a.prefs.v[28]==1))as i32);
+            }
+            if show {
+                call!(p.c,6,Rect=>r);
+                if p.zoom != t.zoom {
+                    call!(p.c,8,f64=>t.zoom as f64/100.);
+                    p.zoom = t.zoom
+                }
+                if focus {
+                    call!(p.c,12,i32=>0);
+                }
+            }
+        }
+    }
+    pub unsafe fn move_window(&self) {
+        for p in self.pages.values() {
+            call!(p.c, 23);
+        }
+    }
+    pub unsafe fn action(&self, id: usize, idx: usize) -> bool {
+        let Some(p) = self.pages.get(&id) else {
+            return false;
+        };
+        match idx {
+            40 | 41 => get(p.v, idx - 2) != 0 && call!(p.v, idx) >= 0,
+            91 | 114 => {
+                let q = qi(p.v, if idx == 91 { _9 } else { _16 });
+                if q == 0 {
+                    return false;
+                }
+                let hr = if idx == 91 {
+                    call!(q, 91)
+                } else {
+                    call!(q,114,i32=>0)
+                };
+                dropref(q);
+                hr >= 0
+            }
+            31 | 43 | 51 => call!(p.v, idx) >= 0,
+            _ => false,
+        }
+    }
+    pub unsafe fn clear(&self, kind: i32) -> bool {
+        let q = qi(self.profile, Profile2);
+        if q == 0 {
+            return false;
+        }
+        let c = cb(ClearBrowsingDataCompletedHandler, 0, 0);
+        let hr = call!(q,10,i32=>kind,H=>c.0);
+        dropref(q);
+        hr >= 0
+    }
+    pub unsafe fn capture(&self, id: usize, path: &str) -> bool {
+        let Some(p) = self.pages.get(&id) else {
+            return false;
+        };
+        let mut stream = 0;
+        if SHCreateStreamOnFileEx(wide(path).as_ptr(), 0x1011, 0x80, 1, 0, &mut stream) < 0 {
+            return false;
+        }
+        let c = cb(CapturePreviewCompletedHandler, id, 0);
+        let hr = call!(p.v,30,i32=>0,H=>stream,H=>c.0);
+        dropref(stream);
+        hr >= 0
+    }
+}
