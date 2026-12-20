@@ -64,6 +64,17 @@ function Wait-Panel([string]$page, [string]$name) {
 }
 
 function Save-Panel([IntPtr]$window, [string]$name) {
+    # PrintWindow can return before the runner's first composited frame.
+    # Retain all pixel assertions and allow up to one second for painting.
+    for ($attempt=0; ; $attempt++) {
+        try { Save-ReadyPanel $window $name; return }
+        catch {
+            if ($attempt -ge 4) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+function Save-ReadyPanel([IntPtr]$window, [string]$name) {
     # Capture only our own client, even when the runner covers it with another window.
     $size = [SetupWindow]::Size($window)
     # GDI does not set alpha when painting into the destination DC.

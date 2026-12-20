@@ -148,6 +148,7 @@ void paint(HWND h, HDC dc, int control = 0) {
         Graphics g(frame.dc);
         prepare(g);
         content(h, g);
+        g.Flush(FlushIntentionSync);
         ui->dirty = false;
     }
     Box box = {0, 0, Width, Height};
