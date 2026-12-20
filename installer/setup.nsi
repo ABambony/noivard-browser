@@ -1,6 +1,6 @@
 Unicode true
 !include "LogicLib.nsh"
-!include "nsDialogs.nsh"
+!addplugindir /x86-unicode "${PAYLOAD}"
 !include "x64.nsh"
 !include "WordFunc.nsh"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NOIVARDBrowser"
@@ -15,6 +15,7 @@ InstallDir "${ROOT}"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 ManifestDPIAware true
+ManifestDPIAwareness PerMonitorV2,PerMonitor
 Icon "../assets/app.ico"
 UninstallIcon "../assets/app.ico"
 VIProductVersion "${VERSION}.0"
@@ -24,25 +25,34 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "NOIVARD Browser Setup"
 VIAddVersionKey "LegalCopyright" "NOIVARD Studio"
+AutoCloseWindow true
 ShowInstDetails nevershow
-InstallColors F5F5F8 18181C
+ShowUninstDetails nevershow
+AllowSkipFiles off
 LoadLanguageFile "${NSISDIR}/Contrib/Language files/Russian.nlf"
 Var DesktopLink
 Var Launch
-Var Banner
 Var Old
-Var Dialog
-Var Heading
-Var Runtime
-Page custom Welcome OptionsLeave
-Page instfiles
-Page custom Ready FinishLeave
-UninstPage uninstConfirm
-UninstPage instfiles
-UninstallText "Удалить NOIVARD Browser и ярлыки? Ваш профиль, закладки и загрузки останутся на компьютере."
-Function .onInit
+Var Interactive
+Var FirstRun
+Var Theme
+Var TempExe
+
+; /S bypasses the window completely. In interactive mode only the native
+; plug-in owns a window. Keep it loaded until the UI thread has finished.
+!macro Init mode
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "Требуется 64-разрядная Windows." /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+  ; The process owns this handle for its lifetime, including the final page.
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\NOIVARDBrowserSetup") p.r1 ?e'
+  Pop $0
+  ${If} $1 == 0
+  ${OrIf} $0 == 183
+    MessageBox MB_ICONEXCLAMATION "Установщик NOIVARD уже запущен или недоступен." /SD IDOK
+    SetErrorLevel 2
     Abort
   ${EndIf}
   SetRegView 64
@@ -52,107 +62,108 @@ Function .onInit
     ${VersionCompare} "$Old" "${VERSION}" $0
     ${If} $0 == 1
       MessageBox MB_ICONSTOP "Уже установлена более новая версия NOIVARD Browser." /SD IDOK
+      SetErrorLevel 2
       Abort
     ${EndIf}
   ${EndIf}
-  StrCpy $DesktopLink 0
-  IfFileExists "$DESKTOP\NOIVARD Browser.lnk" 0 +2
-  StrCpy $DesktopLink 1
+  StrCpy $Interactive 0
   StrCpy $Launch 0
-  InitPluginsDir
-  File /oname=$PLUGINSDIR\banner.bmp "banner.bmp"
-  CreateFont $Heading "Segoe UI" 13 600
-FunctionEnd
-Function Brand
-  nsDialogs::Create 1018
-  Pop $Dialog
-  ${If} $Dialog == error
-    Abort
+  StrCpy $DesktopLink 0
+  StrCpy $FirstRun 0
+  ${If} ${FileExists} "$DESKTOP\NOIVARD Browser.lnk"
+    StrCpy $DesktopLink 1
   ${EndIf}
-  SetCtlColors $Dialog F5F5F8 19191D
-  ${NSD_CreateBitmap} 0 0 100% 46% ""
-  Pop $0
-  ${NSD_SetStretchedImage} $0 "$PLUGINSDIR\banner.bmp" $Banner
-FunctionEnd
-Function RuntimeLink
-  ExecShell "open" "https://developer.microsoft.com/microsoft-edge/webview2/"
-FunctionEnd
-Function Welcome
-  Call Brand
-  ${If} $Old == ""
-    StrCpy $1 "Установить NOIVARD Browser"
-    StrCpy $2 "Установка для текущего пользователя без прав администратора."
-  ${Else}
-    StrCpy $1 "Обновить NOIVARD до ${VERSION}"
-    StrCpy $2 "Версия $Old. Закройте все окна NOIVARD. Профиль сохранится."
+  ${IfNot} ${Silent}
+    SetSilent silent
+    !if "${mode}" == "install"
+      ${If} $Old == ""
+      ${AndIfNot} ${FileExists} "$LOCALAPPDATA\NOIVARD Studio\Browser\profile.txt"
+      ${AndIfNot} ${FileExists} "$LOCALAPPDATA\NOIVARD Studio\Browser\preferences.json"
+      ${AndIfNot} ${FileExists} "$LOCALAPPDATA\ValeBrowser\profile.txt"
+      ${AndIfNot} ${FileExists} "$LOCALAPPDATA\ValeBrowser\preferences.json"
+        StrCpy $FirstRun 1
+      ${EndIf}
+    !endif
+    ClearErrors
+    Noivard::Begin /NOUNLOAD "${mode}" "${VERSION}" "$Old" "$DesktopLink" "$INSTDIR" "$FirstRun"
+    StrCpy $DesktopLink ""
+    Pop $DesktopLink
+    Pop $Theme
+    ${If} $DesktopLink == "cancel"
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+    ${If} $DesktopLink == "1"
+    ${OrIf} $DesktopLink == "0"
+      StrCpy $Interactive 1
+    ${Else}
+      MessageBox MB_ICONSTOP "Не удалось открыть окно установки NOIVARD."
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
   ${EndIf}
-  ${NSD_CreateLabel} 4% 49% 94% 15% "$1"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $Heading 1
-  SetCtlColors $0 F5F5F8 19191D
-  ${NSD_CreateLabel} 4% 65% 92% 13% "$2"
-  Pop $0
-  SetCtlColors $0 C8C8D0 19191D
-  ${NSD_CreateCheckbox} 4% 81% 55% 13% "Ярлык на рабочем столе"
-  Pop $0
-  SetCtlColors $0 F5F5F8 19191D
-  ${NSD_SetState} $0 $DesktopLink
-  StrCpy $DesktopLink $0
-  ${NSD_CreateLink} 62% 82% 37% 13% "Скачать WebView2"
-  Pop $Runtime
-  SetCtlColors $Runtime B4DFFF 19191D
-  ${NSD_OnClick} $Runtime RuntimeLink
-  nsDialogs::Show
-  ${NSD_FreeBitmap} $Banner
+  ClearErrors
+!macroend
+
+Function .onInit
+  !insertmacro Init install
 FunctionEnd
-Function OptionsLeave
-  ${NSD_GetState} $DesktopLink $DesktopLink
+Function un.onInit
+  !insertmacro Init remove
 FunctionEnd
-Function Ready
-  Call Brand
-  ${NSD_CreateLabel} 4% 52% 92% 16% "NOIVARD Browser установлен"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $Heading 1
-  SetCtlColors $0 F5F5F8 19191D
-  ${NSD_CreateLabel} 4% 69% 92% 12% "Версия ${VERSION}    /    Браузер доступен в меню «Пуск»."
-  Pop $0
-  SetCtlColors $0 C8C8D0 19191D
-  ${NSD_CreateCheckbox} 4% 83% 90% 12% "Запустить NOIVARD Browser"
-  Pop $Launch
-  SetCtlColors $Launch F5F5F8 19191D
-  ${NSD_Check} $Launch
-  nsDialogs::Show
-  ${NSD_FreeBitmap} $Banner
-FunctionEnd
-Function .onInstSuccess
-  IfSilent end
-  ${If} $Launch == 1
-    Exec '"$INSTDIR\NOIVARD.exe"'
+
+!macro Step number
+  ${If} $Interactive == 1
+    Noivard::Step /NOUNLOAD "${number}"
   ${EndIf}
-  end:
-FunctionEnd
-Function FinishLeave
-  ${NSD_GetState} $Launch $Launch
-FunctionEnd
-!macro RequireClosed
-  retry:
-  FindWindow $0 "NOIVARDWindow"
-  ${If} $0 != 0
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Закройте все окна NOIVARD и нажмите «Повторить»." /SD IDCANCEL IDRETRY retry
-    Abort
+  ClearErrors
+!macroend
+!macro Finish result
+  ${If} $Interactive == 1
+    StrCpy $Interactive 0
+    Noivard::Finish /NOUNLOAD "${result}"
+    Pop $Launch
   ${EndIf}
 !macroend
+!macro Failed
+  !insertmacro Finish error
+  SetErrorLevel 2
+!macroend
+; Also handle automatic aborts from NSIS, e.g. extraction failures.
+Function .onInstFailed
+  ${If} $TempExe != ""
+    Delete "$TempExe"
+  ${EndIf}
+  !insertmacro Failed
+FunctionEnd
+Function un.onUninstFailed
+  !insertmacro Failed
+FunctionEnd
+
 Section
-  !insertmacro RequireClosed
-  StrCpy $INSTDIR "${ROOT}"
+  ; Recheck after confirmation, including silent installs.
+  FindWindow $0 "NOIVARDWindow"
+  StrCmp $0 0 0 failed
+  !insertmacro Step 1
   SetOutPath "$INSTDIR"
+  IfErrors failed
+  ; Extract beside the target and replace only a fully written executable.
+  GetTempFileName $TempExe "$INSTDIR"
+  IfErrors failed
+  File "/oname=$TempExe" "${PAYLOAD}/NOIVARD.exe"
   File "${PAYLOAD}/WebView2Loader.dll"
   File "${PAYLOAD}/LICENSE.txt"
   File "${PAYLOAD}/NOTICE.txt"
   File "${PAYLOAD}/ThirdParty.txt"
   File "../assets/AdAway.txt"
-  File "${PAYLOAD}/NOIVARD.exe"
+  IfErrors failed
+  System::Call 'kernel32::MoveFileExW(w "$TempExe", w "$INSTDIR\NOIVARD.exe", i 1) i.r0'
+  StrCmp $0 1 0 failed
+  StrCpy $TempExe ""
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors failed
+
+  !insertmacro Step 2
   WriteRegStr HKCU "${KEY}" "DisplayName" "NOIVARD Browser"
   WriteRegStr HKCU "${KEY}" "Publisher" "NOIVARD Studio"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
@@ -175,29 +186,78 @@ Section
   WriteRegStr HKCU "${URLCLASS}\DefaultIcon" "" '"$INSTDIR\NOIVARD.exe",0'
   WriteRegStr HKCU "${URLCLASS}\shell\open\command" "" '"$INSTDIR\NOIVARD.exe" "%1"'
   WriteRegStr HKCU "Software\RegisteredApplications" "NOIVARD Browser" "${CLIENT}\Capabilities"
+  IfErrors failed
+
+  !insertmacro Step 3
   CreateShortcut "$SMPROGRAMS\NOIVARD Browser.lnk" "$INSTDIR\NOIVARD.exe"
   ${If} $DesktopLink == 1
     CreateShortcut "$DESKTOP\NOIVARD Browser.lnk" "$INSTDIR\NOIVARD.exe"
-  ${Else}
+  ${ElseIf} $Interactive == 1
+  ${AndIf} $Old != ""
+  ${AndIf} ${FileExists} "$DESKTOP\NOIVARD Browser.lnk"
     Delete "$DESKTOP\NOIVARD Browser.lnk"
   ${EndIf}
+  IfErrors failed
+  ${If} $FirstRun == 1
+    ${If} $Theme == "mono"
+    ${OrIf} $Theme == "ice"
+    ${OrIf} $Theme == "ember"
+      FileOpen $0 "$INSTDIR\initial-theme.txt" w
+      IfErrors failed
+      FileWrite $0 "$Theme"
+      FileClose $0
+      IfErrors failed
+    ${EndIf}
+  ${EndIf}
+  !insertmacro Finish ok
+  ${If} $Launch == 1
+    ClearErrors
+    Exec '"$INSTDIR\NOIVARD.exe"'
+    ${If} ${Errors}
+      MessageBox MB_ICONEXCLAMATION "Не удалось запустить NOIVARD. Откройте браузер через меню «Пуск»."
+    ${EndIf}
+  ${EndIf}
+  Goto done
+  failed:
+    !insertmacro Failed
+    Abort
+  done:
 SectionEnd
+
 Section "Uninstall"
-  SetRegView 64
-  StrCpy $INSTDIR "${ROOT}"
-  !insertmacro RequireClosed
+  FindWindow $0 "NOIVARDWindow"
+  StrCmp $0 0 0 failed
+  !insertmacro Step 1
   Delete "$INSTDIR\NOIVARD.exe"
+  IfErrors failed
   Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\NOTICE.txt"
   Delete "$INSTDIR\ThirdParty.txt"
   Delete "$INSTDIR\AdAway.txt"
+  ${If} ${FileExists} "$INSTDIR\initial-theme.txt"
+    Delete "$INSTDIR\initial-theme.txt"
+  ${EndIf}
   Delete "$INSTDIR\Uninstall.exe"
-  Delete "$SMPROGRAMS\NOIVARD Browser.lnk"
-  Delete "$DESKTOP\NOIVARD Browser.lnk"
+  IfErrors failed
+  !insertmacro Step 2
   DeleteRegValue HKCU "Software\RegisteredApplications" "NOIVARD Browser"
   DeleteRegKey HKCU "${CLIENT}"
   DeleteRegKey HKCU "${URLCLASS}"
   DeleteRegKey HKCU "${KEY}"
+  IfErrors failed
+  !insertmacro Step 3
+  Delete "$SMPROGRAMS\NOIVARD Browser.lnk"
+  ${If} ${FileExists} "$DESKTOP\NOIVARD Browser.lnk"
+    Delete "$DESKTOP\NOIVARD Browser.lnk"
+  ${EndIf}
+  IfErrors failed
+  ; Do not recursively remove the program directory or touch the profile.
   RMDir "$INSTDIR"
+  !insertmacro Finish ok
+  Goto done
+  failed:
+    !insertmacro Failed
+    Abort
+  done:
 SectionEnd

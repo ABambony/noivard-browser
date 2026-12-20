@@ -610,3 +610,23 @@ fn brave_search_preserves_existing_provider_indices() {
         Some("https://noivard.example")
     );
 }
+
+#[test]
+fn setup_only_supplies_the_first_background() {
+    let dir = test_dir("setup");
+    let load = |name: &str| {
+        Prefs::load_with_theme(&dir, || Some(name.to_string()))
+            .unwrap()
+            .v[6]
+    };
+    assert_eq!([load("ice"), load("ember"), load("mono")], [0, 1, 2]);
+    assert_eq!(load("unknown"), Prefs::default().v[6]);
+    assert!(!dir.join("profile.txt").exists());
+    fs::write(dir.join("preferences.json"), r#"{"theme":"ember"}"#).unwrap();
+    assert_eq!(load("ice"), 1);
+    let mut p = Prefs::default();
+    p.v[6] = 3;
+    fs::write(dir.join("profile.txt"), p.encode()).unwrap();
+    assert_eq!(load("ice"), 3);
+    fs::remove_dir_all(dir).unwrap();
+}

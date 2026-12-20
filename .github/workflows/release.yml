@@ -24,7 +24,7 @@ jobs:
       - name: Prepare cross compiler and NSIS
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix nsis
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix g++-mingw-w64-i686-posix nsis
           rustup toolchain install 1.88.0 --profile minimal --target x86_64-pc-windows-gnu
           rustup default 1.88.0
       - name: Test and package
@@ -52,6 +52,18 @@ jobs:
         with:
           name: windows-release
           path: dist
+      - name: Exercise interactive setup, upgrade, repair and removal
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+        run: ./scripts/setup-smoke.ps1
+      - name: Save installer screens for visual review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-screenshots
+          path: dist/setup-screenshots/*.png
+          if-no-files-found: warn
+          retention-days: 7
       - name: Install, open JavaScript page, reinstall and uninstall
         env:
           EXPECTED_VERSION: ${{ needs.build.outputs.version }}

@@ -4,6 +4,25 @@ use std::{collections::HashSet, io, path::Path};
 impl Prefs {
     // Prefer a native profile. Import the 0.2 JSON only on first launch.
     pub(super) fn load(dir: &Path) -> io::Result<Self> {
+        Self::load_with_theme(dir, || {
+            use io::Read;
+            let hint = std::env::current_exe()
+                .ok()?
+                .with_file_name("initial-theme.txt");
+            let mut name = String::new();
+            fs::File::open(hint)
+                .ok()?
+                .take(8)
+                .read_to_string(&mut name)
+                .ok()?;
+            Some(name)
+        })
+    }
+    // The installer's choice is a default, never an override or a profile write.
+    pub(super) fn load_with_theme(
+        dir: &Path,
+        hint: impl FnOnce() -> Option<String>,
+    ) -> io::Result<Self> {
         match fs::read_to_string(dir.join("profile.txt")) {
             Ok(s) if s.starts_with("NOIVARD4\n") || s.starts_with("VALE3\n") => {
                 return Ok(Self::decode(&s))
@@ -15,7 +34,15 @@ impl Prefs {
         let mut p = Self::default();
         let data = match fs::read(dir.join("preferences.json")) {
             Ok(v) => v,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                p.v[6] = match hint().as_deref() {
+                    Some("ice") => 0,
+                    Some("ember") => 1,
+                    Some("mono") => 2,
+                    _ => p.v[6],
+                };
+                return Ok(p);
+            }
             Err(e) => return Err(e),
         };
         let v: serde_json::Value = serde_json::from_slice(&data)?;
