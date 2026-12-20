@@ -32,6 +32,8 @@ pub struct TabSet {
     pub name: String,
     pub tabs: Vec<SavedTab>,
     pub selected: usize,
+    // Indices in tabs, in visual left/right order. Runtime IDs are window-local.
+    pub split: Option<([usize; 2], i32)>,
 }
 
 #[derive(Default)]
@@ -112,11 +114,23 @@ impl Library {
             if selected >= tabs.len() {
                 return None;
             }
+            // Old sets have no layout. Ignore an unusable layout without losing the tabs.
+            let split = row.get("split").and_then(|layout| {
+                let left = usize::try_from(layout["left"].as_u64()?).ok()?;
+                let right = usize::try_from(layout["right"].as_u64()?).ok()?;
+                let ratio = layout["ratio"].as_i64()?.clamp(20, 80) as i32;
+                (left != right
+                    && left < tabs.len()
+                    && right < tabs.len()
+                    && [left, right].contains(&selected))
+                .then_some(([left, right], ratio))
+            });
             data.sets.push(TabSet {
                 id: id(row)?,
                 name: clean(row["name"].as_str()?),
                 tabs,
                 selected,
+                split,
             });
         }
         Some(data)
@@ -147,8 +161,11 @@ impl Library {
                         })
                     })
                     .collect();
+                let split = set.split.map(
+                    |([left, right], ratio)| json!({"left": left, "right": right, "ratio": ratio}),
+                );
                 json!({
-                    "id": set.id, "name": set.name,
+                    "id": set.id, "name": set.name, "split": split,
                     "selected": set.selected, "tabs": tabs
                 })
             })
@@ -253,12 +270,24 @@ impl Library {
         })
     }
 
-    pub fn save_set(&mut self, name: &str, tabs: &[Tab], at: usize) -> Result {
+    pub fn save_set(
+        &mut self,
+        name: &str,
+        tabs: &[Tab],
+        at: usize,
+        split: Option<([usize; 2], i32)>,
+    ) -> Result {
         let mut saved = Vec::new();
-        let mut selected = 0;
+        let mut selected = None;
+        let mut panes = [None; 2];
         for (i, t) in tabs.iter().enumerate().filter(|(_, t)| web(&t.link.url)) {
             if i == at {
-                selected = saved.len()
+                selected = Some(saved.len())
+            }
+            if let Some((ids, _)) = split {
+                if let Some(side) = ids.iter().position(|&id| id == t.id) {
+                    panes[side] = Some(saved.len());
+                }
             }
             saved.push(SavedTab {
                 link: t.link.clone(),
@@ -270,6 +299,12 @@ impl Library {
         if saved.is_empty() {
             return Err("Нет открытых сайтов для сохранения");
         }
+        let split = split.and_then(|(_, ratio)| {
+            let pair = [panes[0]?, panes[1]?];
+            pair.contains(&selected?)
+                .then_some((pair, ratio.clamp(20, 80)))
+        });
+        let selected = selected.unwrap_or(0);
         let name = clean(name);
         let name = [
             name.trim(),
@@ -300,6 +335,7 @@ impl Library {
                     name,
                     tabs: saved,
                     selected,
+                    split,
                 },
             );
             Ok(())
@@ -336,11 +372,11 @@ fn lock(path: &Path) -> Result<fs::File> {
     Err("Библиотека занята другим окном")
 }
 
-// Leave existing tabs open. Only the selected page needs to wake immediately.
+// Leave existing tabs open. The caller wakes the visible page or pair.
 pub fn restore(a: &mut App, id: u64) -> Result {
     a.library.refresh()?;
     let set = a.library.sets.iter().find(|s| s.id == id).ok_or(MISSING)?;
-    let selected = a.tabs.len() + set.selected;
+    let start = a.tabs.len();
     for saved in &set.tabs {
         a.next += 1;
         let mut tab = Tab::new(a.next, saved.zoom);
@@ -349,7 +385,11 @@ pub fn restore(a: &mut App, id: u64) -> Result {
         tab.muted = saved.muted;
         a.tabs.push(tab);
     }
-    a.select(selected);
+    if let Some((pair, ratio)) = set.split {
+        a.split = Some(pair.map(|index| a.tabs[start + index].id));
+        a.ratio = ratio;
+    }
+    a.select(start + set.selected);
     let current = a.tab().id;
     a.tabs.sort_by_key(|t| !t.pinned);
     a.at = a.tabs.iter().position(|t| t.id == current).unwrap();
@@ -405,15 +445,15 @@ mod tests {
     fn saved_sets_keep_order_flags_and_active_tab_without_discarding_work() {
         let dir = profile();
         let mut a = App::new(Prefs::default(), false, dir.clone());
-        assert!(a.library.save_set("", &a.tabs, 0).is_err());
+        assert!(a.library.save_set("", &a.tabs, 0, None).is_err());
         a.add(link("One"), false);
         a.tabs[1].pinned = true;
         a.add(link("Two"), true);
         a.tabs[2].zoom = 130;
         a.tabs[2].muted = true;
         a.add(link("Three"), false);
-        a.library.save_set("", &a.tabs, a.at).unwrap();
-        a.library.save_set(" two ", &a.tabs, a.at).unwrap();
+        a.library.save_set("", &a.tabs, a.at, None).unwrap();
+        a.library.save_set(" two ", &a.tabs, a.at, None).unwrap();
         let mut b = App::new(Prefs::default(), false, dir.clone());
         assert_eq!(b.library.sets[0].name, "two (2)");
         assert_eq!(b.library.sets[1].name, "Two");
@@ -436,6 +476,76 @@ mod tests {
     }
 
     #[test]
+    fn saved_split_maps_filtered_indices_to_fresh_ids_before_pinning() {
+        let dir = profile();
+        let mut a = App::new(Prefs::default(), false, dir.clone());
+        a.add(link("Right"), true);
+        a.tabs[1].pinned = true;
+        a.add(Link::new("Blank", ""), false);
+        a.add(link("Left"), false);
+        let pair = [a.tabs[3].id, a.tabs[1].id];
+        a.library
+            .save_set("Pair", &a.tabs, a.at, Some((pair, 37)))
+            .unwrap();
+        let mut b = App::new(Prefs::default(), false, dir.clone());
+        b.add(link("Existing"), true);
+        let set = &b.library.sets[0];
+        assert_eq!(set.split, Some(([1, 0], 37)));
+        let id = set.id;
+        let previous = b.next;
+        restore(&mut b, id).unwrap();
+        let ids = b.split.unwrap();
+        assert!(ids.iter().all(|id| *id > previous));
+        assert!(b.tabs[0].pinned);
+        assert_eq!(b.tabs[0].id, ids[1]);
+        assert_eq!(b.tab().id, ids[1]);
+        assert_eq!(b.tabs.last().unwrap().id, ids[0]);
+        assert_eq!(b.tabs.last().unwrap().link, link("Left"));
+        assert_eq!(b.ratio, 37);
+        fs::remove_dir_all(dir).unwrap()
+    }
+
+    #[test]
+    fn legacy_or_invalid_split_metadata_does_not_prevent_reopening_tabs() {
+        let mut data = json!({
+            "version":1, "last_id":1, "reading":[],
+            "sets":[{"id":1,"name":"Legacy","selected":0,"tabs":[
+                {"url":"https://example.org/", "label":"One", "pinned":false, "muted":false, "zoom":100}
+            ]}]
+        });
+        assert_eq!(Library::decode(&data).unwrap().sets[0].split, None);
+        data["sets"][0]["split"] = json!({"left":0,"right":99,"ratio":50});
+        assert_eq!(Library::decode(&data).unwrap().sets[0].split, None);
+    }
+
+    #[test]
+    fn ordinary_sets_ignore_missing_or_background_pairs_and_preserve_existing_split() {
+        let mut a = App::new(Prefs::default(), true, PathBuf::new());
+        a.add(link("Left"), true);
+        a.add(link("Right"), false);
+        a.add(link("Other"), false);
+        let pair = [a.tabs[1].id, a.tabs[2].id];
+        for (at, ids) in [
+            (0, pair),
+            (3, pair),
+            (1, [pair[0], a.tabs[0].id]),
+            (1, [pair[0]; 2]),
+        ] {
+            a.library
+                .save_set("Ordinary", &a.tabs, at, Some((ids, 44)))
+                .unwrap();
+            assert!(a.library.sets[0].split.is_none());
+        }
+        a.split = Some(pair);
+        a.ratio = 65;
+        let id = a.library.sets[0].id;
+        restore(&mut a, id).unwrap();
+        assert_eq!(a.split, Some(pair));
+        assert_eq!(a.ratio, 65);
+        assert_eq!(a.tab().link, link("Left"));
+    }
+
+    #[test]
     fn private_library_is_usable_and_never_reads_or_writes_profile() {
         let dir = profile();
         Library::open(&dir, false).add(link("Public")).unwrap();
@@ -445,7 +555,7 @@ mod tests {
         assert!(a.library.reading.is_empty());
         a.add(link("Secret"), true);
         a.library.add(a.tab().link.clone()).unwrap();
-        a.library.save_set("", &a.tabs, a.at).unwrap();
+        a.library.save_set("", &a.tabs, a.at, None).unwrap();
         let id = a.library.sets[0].id;
         restore(&mut a, id).unwrap();
         assert_eq!(a.tab().link, link("Secret"));

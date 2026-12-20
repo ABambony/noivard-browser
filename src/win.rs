@@ -5,6 +5,8 @@ use super::*;
 mod commands;
 #[path = "graphics.rs"]
 pub(super) mod graphics;
+#[path = "tips.rs"]
+mod tips;
 use crate::web::Engine;
 use std::{
     cell::{Cell, RefCell},
@@ -719,6 +721,7 @@ pub(super) fn pane_bounds(a: &App, id: usize, mut r: Rect) -> Rect {
     r
 }
 struct Frame {
+    tips: tips::Tips,
     dividing: bool,
     h: H,
     ed: [H; 3],
@@ -765,6 +768,7 @@ impl Frame {
         a.blocked = web::count();
         a.finder_focus = GetFocus() == self.ed[1] || (activate && a.home());
         let scene = render(a, w, h);
+        self.tips.sync(a, &scene);
         a.scroll = a.scroll.min(scene.maxscroll);
         DRAG.with(|d| d.set(scene.drag));
         let regions = [scene.input, scene.field, scene.pin_name];
@@ -2309,6 +2313,7 @@ pub unsafe fn start() {
     }
     now(&mut a);
     let mut f = Frame {
+        tips: tips::Tips::new(h),
         dividing: false,
         h,
         ed,

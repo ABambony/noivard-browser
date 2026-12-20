@@ -573,12 +573,12 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
     }
     let before = (s.list.len(), s.hits.len());
     if a.page.is_none() && a.tab().crashed {
-        let x = w / 2;
+        let x = (w + rail) / 2;
         let y = (h + t) / 2;
         s.rect([0, t, w, h - t], 0, bg);
         s.list.push(Item::Image([x - 24, y - 112, 48, 43], "mark"));
         s.text(
-            [0, y - 55, w, 36],
+            [rail, y - 55, w - rail, 36],
             "Вкладка перестала отвечать",
             22,
             600,
@@ -586,7 +586,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             true,
         );
         s.text(
-            [0, y - 11, w, 26],
+            [rail, y - 11, w - rail, 26],
             "Можно открыть страницу заново. Несохранённые данные могли пропасть.",
             13,
             400,
@@ -612,7 +612,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         s.rect([0, t, side, h - t], 0, base);
         let sy = t + 22;
         s.text(
-            [24, sy, side - 42, 30],
+            [54, sy, side - 64, 30],
             if a.private {
                 "Приватное окно"
             } else {
@@ -623,6 +623,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             ink,
             false,
         );
+        s.list.push(Item::Image([21, sy + 2, 27, 24], "mark"));
         let step = ((h - t - 91) / 14).clamp(21, 35);
         for (j, p) in [
             MENU, BOOK, HIST, DOWNLOADS, READING, SETS, SHIELD, GENERAL, LOOK, SMART, PRIV, SITES,
@@ -637,11 +638,44 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 s.rect(b, 8, active)
             }
             s.hitbox(b, Act::Panel(*p), a);
+            let selected = page == *p || (page == RULES && *p == SHIELD);
+            if selected {
+                s.rect([12, y + 4, 3, step - 10], 2, accent)
+            }
+            let icon = match *p {
+                MENU => icons::MENU_LINES,
+                BOOK => icons::BOOKMARK,
+                HIST => icons::HISTORY,
+                DOWNLOADS => icons::DOWNLOAD,
+                READING => icons::READING,
+                SETS => icons::STACK,
+                SHIELD => icons::SHIELD,
+                GENERAL => icons::SLIDERS,
+                LOOK => icons::PALETTE,
+                SMART => icons::SPEED,
+                PRIV => icons::LOCK,
+                SITES => icons::GLOBE,
+                FILES => icons::FOLDER,
+                _ => icons::INFO,
+            };
+            s.glyph(
+                31,
+                y + step / 2 - 1,
+                17,
+                icon,
+                if selected { accent } else { dim },
+            );
             s.text(
-                [24, y, side - 36, step - 2],
-                PAGES[*p],
+                [49, y, side - 64, step - 2],
+                if side < 200 && *p == PRIV {
+                    "Приватность"
+                } else if side < 200 && *p == SMART {
+                    "Быстродействие"
+                } else {
+                    PAGES[*p]
+                },
                 13,
-                400,
+                if selected { 600 } else { 400 },
                 if page == *p || (page == RULES && *p == SHIELD) {
                     accent
                 } else {
@@ -727,6 +761,18 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     .enumerate()
                     {
                         push(n, v, i)
+                    }
+                    for (label, key, act) in [
+                        ("Две страницы рядом", "F8", Act::Split(None)),
+                        ("Читать позже", "Ctrl+Shift+L", Act::SaveArticle),
+                        ("Сохранить набор вкладок", "Ctrl+Shift+D", Act::SaveSet),
+                        (
+                            "Копировать ссылку без меток",
+                            "Ctrl+Shift+C",
+                            Act::CopyClean,
+                        ),
+                    ] {
+                        rows.push((label.into(), key.into(), act))
                     }
                 }
                 GENERAL => {
@@ -1025,9 +1071,9 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         if s.field.is_some_and(|(r, _, _)| r[1] < t + height) {
             s.field = None
         }
-        let width = (w - 294).max(440);
-        let x = (w - width) / 2;
-        s.rect([0, t, w, height], 0, base);
+        let width = (w - 360).max(380).min(w - rail);
+        let x = ((w - width) / 2).max(rail);
+        s.rect([rail, t, w - rail, height], 0, base);
         for (i, item) in a.suggestions.list.iter().enumerate() {
             let y = t + 4 + i as i32 * 46;
             let b = [x, y, width, 44];

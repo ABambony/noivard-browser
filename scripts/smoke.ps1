@@ -129,6 +129,8 @@ public class BrowserWindow {
         int step=Math.Clamp((height-80-91)/14,21,35);
         int x,y;
         switch(button) {
+            case "copy": x=right-panel/6; y=250; break;
+            case "restore": x=right-180; y=270; break;
             case "vertical": x=22; y=18; break;
             case "split": x=width-189; y=59; break;
             case "resize": x=width/2; y=213; break;
@@ -186,12 +188,19 @@ public class BrowserWindow {
         }
         throw "Missing saved entry in $collection"
     }
-    $url = "$baseUrl/rule.html"
+    $url = "$baseUrl/rule.html?utm_medium=test&keep=42"
     $page = Start-Process $exe -ArgumentList $url -PassThru
     try {
         Wait-Title $page 'Blocked — NOIVARD'
         [BrowserWindow]::Click($page.MainWindowHandle, 'shield')
         Wait-Title $page 'Защита сайта — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'copy')
+        for ($i=0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 150
+            if ((Get-Clipboard -Raw) -eq "$baseUrl/rule.html?keep=42") {break}
+        }
+        if ($i -eq 30) {throw 'Clean copy failed'}
+        Write-Host 'Clean copy passed'
         [BrowserWindow]::Click($page.MainWindowHandle, 'reading')
         Wait-Title $page 'Список чтения — NOIVARD'
         [BrowserWindow]::Click($page.MainWindowHandle, 'add-article')
@@ -246,6 +255,31 @@ public class BrowserWindow {
         Wait-Width $page ($half+25) $windowWidth $true | Out-Null
         [BrowserWindow]::Click($page.MainWindowHandle, 'split')
         Wait-Width $page ($windowWidth-4) ($windowWidth+4) $false | Out-Null
+        [BrowserWindow]::Click($page.MainWindowHandle, 'split')
+        Wait-Width $page ($windowWidth*0.46) ($windowWidth*0.54) $true | Out-Null
+        [BrowserWindow]::Click($page.MainWindowHandle, 'resize')
+        Wait-Width $page ($half+25) $windowWidth $true | Out-Null
+        [BrowserWindow]::Click($page.MainWindowHandle, 'reading')
+        Wait-Title $page 'Список чтения — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'sets')
+        Wait-Title $page 'Наборы вкладок — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'save-set')
+        for ($i=0;$i -lt 50;$i++) {
+            Start-Sleep -Milliseconds 150
+            $saved = ([IO.File]::ReadAllText($libraryFile) | ConvertFrom-Json).sets[0]
+            if ($saved.split) {break}
+        }
+        if ($saved.split.ratio -ne 62 -or $saved.tabs.Count -ne 2) {throw 'Lost pane layout'}
+        if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close before restart failed'}
+        $page = Start-Process $exe -PassThru
+        Wait-Title $page '* — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'reading')
+        Wait-Title $page 'Список чтения — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'sets')
+        Wait-Title $page 'Наборы вкладок — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'restore')
+        Wait-Width $page ($half+25) $windowWidth $true | Out-Null
+        Write-Host 'Restored paired pages with custom divider after restart'
         if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close after split failed'}
     } finally {
         if (!$page.HasExited) { $page.Kill() }

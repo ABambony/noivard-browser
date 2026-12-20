@@ -78,7 +78,14 @@ pub(super) fn render(
         for (i, (title, act)) in [
             ("Свой фильтр", Act::Panel(RULES)),
             ("Настройки", Act::Panel(PRIV)),
-            ("Без меток", Act::CopyClean),
+            (
+                if w < 580 {
+                    "Без меток"
+                } else {
+                    "Копировать без меток"
+                },
+                Act::CopyClean,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -180,7 +187,15 @@ pub(super) fn render(
                         .join("   ·   ");
                     rows.push((
                         set.name.as_str(),
-                        format!("{} вкладок   ·   {sites}", set.tabs.len()),
+                        format!(
+                            "Вкладок {}{}   ·   {sites}",
+                            set.tabs.len(),
+                            if set.split.is_some() {
+                                "   ·   Две рядом"
+                            } else {
+                                ""
+                            }
+                        ),
                         Some(Act::RestoreSet(set.id)),
                         None,
                         Some(Act::RemoveSet(set.id)),
@@ -249,17 +264,34 @@ pub(super) fn render(
             s.hitbox(b, *act, a)
         }
         s.rect([x + 12, y + 12, 37, 37], 9, field);
-        s.glyph(
-            x + 30,
-            y + 30,
-            20,
-            match page {
-                READING => icons::READING,
-                SETS => icons::STACK,
-                _ => icons::SHIELD,
-            },
-            if page == SHIELD { green } else { focus },
-        );
+        let image = match open {
+            Some(Act::Article(id)) => a
+                .library
+                .reading
+                .iter()
+                .find(|v| v.id == *id)
+                .and_then(|article| s.site_image(a, &article.link.url, [x + 20, y + 20, 20, 20])),
+            _ => None,
+        };
+        if let Some(item) = image {
+            s.list.push(item)
+        } else {
+            s.glyph(
+                x + 30,
+                y + 30,
+                20,
+                match page {
+                    READING => icons::READING,
+                    SETS => icons::STACK,
+                    _ => icons::SHIELD,
+                },
+                if page == SHIELD { green } else { focus },
+            );
+        }
+        if let Some(Act::Mark(_, false)) = mark {
+            s.rect([x + 36, y + 35, 16, 16], 8, base);
+            s.glyph(x + 44, y + 43, 15, icons::DONE, green)
+        }
         let limit = w - if mark.is_some() { 208 } else { 130 };
         s.text([x + 61, y + 7, limit, 24], title, 14, 600, ink, false);
         s.text([x + 61, y + 30, limit, 23], subtitle, 12, 400, dim, false);
@@ -272,7 +304,7 @@ pub(super) fn render(
                 if *unread {
                     "В прочитанные"
                 } else {
-                    "В непрочит."
+                    "Прочитано"
                 },
                 12,
                 500,

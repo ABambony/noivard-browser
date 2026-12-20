@@ -1,6 +1,6 @@
 pub fn preview() {
     let mut app = App::new(Prefs::default(), false, PathBuf::new());
-    for mode in [0, 1, 2, 3, 4, 5, 6] {
+    for mode in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
         if mode==5{
             use downloads::State::*;
             for (i,(name,state)) in [("NOIVARD-Setup.exe",Running),("Архив фотографий.zip",Paused),("Отчёт.pdf",Done),("Обои.jpg",Error(14))].into_iter().enumerate(){
@@ -10,16 +10,37 @@ pub fn preview() {
             }
         }
         if mode==6{app.suggest("g")}
+        if mode==7{
+            app.suggestions=Default::default();
+            app.downloads.clear();
+            app.prefs.v[VERTICAL]=1;
+            for l in app.prefs.pins.clone(){
+                app.library.add(l.clone()).unwrap();
+                app.add(l,false);
+            }
+        }
+        if mode==8{
+            app.prefs.v[VERTICAL]=0;
+            app.select(1);
+            app.library.save_set("Материалы для проекта",&app.tabs,app.at,None).unwrap();
+            app.tab_blocked=13;
+            app.report=vec![privacy::BlockedHost{host:"metrics.example".into(),count:13,kinds:vec![("Скрипты",9),("Изображения",4)]}];
+        }
         app.prefs.v[6]=match mode{3=>0,4=>1,_=>2};
         app.page = match mode {
             1 => Some(0),
             2 => Some(2),
             5=>Some(DOWNLOADS),
+            8=>Some(READING),
+            9=>Some(SETS),
+            10=>Some(SHIELD),
+            11=>Some(RULES),
             _ => None,
         };
         let mut out =
             String::from("<svg xmlns='http://www.w3.org/2000/svg' width='1280' height='790'>");
-        for item in render(&app, 1280, 790).list {
+        let scene=render(&app,1280,790);
+        for item in scene.list {
             out+=&match item{
  Item::Image([x,y,w,h],name)=>format!("<image x='{x}' y='{y}' width='{w}' height='{h}' preserveAspectRatio='none' href='assets/{name}.png'/>"),
  Item::Box([x,y,w,h],r,c)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{r}' fill='#{c:06x}'/>"),
@@ -35,9 +56,13 @@ pub fn preview() {
  }
  }
         }
-        out+="<text x='184' y='64' fill='#9797a1' font-family='Arial' font-size='13'>Поиск или адрес сайта</text>";
-        if app.home() {
-            out+="<text x='375' y='406' font-size='16' font-family='Arial' fill='#a4abbd'>Найти в Google или ввести адрес</text>"
+        let address=if app.tab().link.url.is_empty(){"Поиск или адрес сайта"}else{&app.tab().link.url};
+        out+=&format!("<text x='184' y='64' fill='#9797a1' font-family='Arial' font-size='13'>{address}</text>");
+        if let Some(([x,y,_,_],_,_))=scene.field{
+            let cue=match app.page {
+                Some(READING)=>"Поиск по списку",Some(SETS)=>"Название набора",Some(RULES)=>"Домен или URL",None=>"Найти в Google или ввести адрес",_=>"Поиск"
+            };
+            out+=&format!("<text x='{x}' y='{}' font-size='14' font-family='Arial' fill='#a4abbd'>{cue}</text>",y+16)
         }
         out += "</svg>";
         fs::write(format!("view{mode}.svg"), out).unwrap()

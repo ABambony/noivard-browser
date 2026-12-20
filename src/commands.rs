@@ -34,13 +34,15 @@ impl Frame {
                 } else {
                     String::new()
                 };
-                a.library.save_set(&name, &a.tabs, a.at).map(|_| {
-                    if a.page == Some(SETS) {
-                        set(self.ed[1], "");
-                        a.scroll = 0
-                    }
-                    a.note("Набор вкладок сохранён")
-                })
+                a.library
+                    .save_set(&name, &a.tabs, a.at, a.split.map(|ids| (ids, a.ratio)))
+                    .map(|_| {
+                        if a.page == Some(SETS) {
+                            set(self.ed[1], "");
+                            a.scroll = 0
+                        }
+                        a.note("Набор вкладок сохранён")
+                    })
             }
             Act::RemoveSet(id) => {
                 if !confirm(
@@ -51,7 +53,22 @@ impl Frame {
                 }
                 a.library.remove_set(id)
             }
-            Act::RestoreSet(id) => library::restore(a, id).map(|_| self.wake(a)),
+            Act::RestoreSet(id) => library::restore(a, id).map(|_| {
+                self.wake(a);
+                if let Some(ids) = a.split.filter(|pair| pair.contains(&a.tab().id)) {
+                    let other = if ids[0] == a.tab().id { ids[1] } else { ids[0] };
+                    if let Some(i) = a.tabs.iter().position(|t| t.id == other) {
+                        let url = a.tabs[i].link.url.clone();
+                        if self.web.create(other, a) && self.web.navigate(other, &url) {
+                            a.tabs[i].live = true;
+                            a.tabs[i].busy = true;
+                        } else {
+                            a.split = None;
+                            a.note("Вторую страницу можно открыть из вкладок")
+                        }
+                    }
+                }
+            }),
             _ => return,
         };
         if let Err(msg) = result {
