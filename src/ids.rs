@@ -24,3 +24,6 @@ pub const Profile2: u128 = 0xfa740d4b5eae4344a8ad74be31925397;
 pub const ClearBrowsingDataCompletedHandler: u128 = 0xe9710a061d1d49b28234226f35846ae5;
 pub const Settings4: u128 = 0xcb56846c41684d53b04f03b6d6796ff2;
 pub const ProcessFailedEventHandler: u128 = 0x79e0aea4990b42d9aa1d0fcc2e5bc7f1;
+pub const _15: u128 = 0x517b2d1d7dae4a66a4f410352ffb9518;
+pub const FaviconChangedEventHandler: u128 = 0x2913da94833d4de08dca900fc524a1a4;
+pub const GetFaviconCompletedHandler: u128 = 0xa25083297da849d78c05fa125e4aee8d;

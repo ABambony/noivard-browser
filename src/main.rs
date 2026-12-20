@@ -459,7 +459,23 @@ impl Tab {
             && self.last.elapsed() >= Duration::from_secs(SLEEP[p.v[11]] * 60)
     }
 }
+// Scope cached icons to the full origin, including the port and protocol.
+fn icon_origin(url: &str) -> Option<&str> {
+    host(url)?;
+    let (scheme, s) = url.split_once("://")?;
+    let len = s.split(['/', '?', '#']).next()?.len();
+    Some(&url[..scheme.len() + 3 + len])
+}
+fn valid_icon(png: &[u8]) -> bool {
+    png.len() >= 24
+        && png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+        && png[16..24]
+            .chunks_exact(4)
+            .all(|v| (1..=512).contains(&u32::from_be_bytes(v.try_into().unwrap())))
+}
 struct App {
+    #[cfg(windows)]
+    favicons: std::collections::HashMap<String, std::rc::Rc<win::graphics::Picture>>,
     suggestions: suggestions::Suggestions,
     downloads: Vec<downloads::Entry>,
     baseline: Prefs,
@@ -505,6 +521,8 @@ impl App {
     fn new(prefs: Prefs, private: bool, dir: PathBuf) -> Self {
         let mut a = Self {
             baseline: prefs.clone(),
+            #[cfg(windows)]
+            favicons: Default::default(),
             suggestions: Default::default(),
             downloads: downloads::load(&dir, private),
             tabs: vec![],

@@ -39,7 +39,8 @@ $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $root | Out-Null
 # Serve only the generated document, never the project directory.
 $www = New-Item -ItemType Directory -Path "$root/www"
-Set-Content -Path "$www/index.html" -Encoding utf8 -Value '<!doctype html><title>Initial</title><script>document.title="Ready-"+(20+22)</script>'
+Copy-Item ./assets/mark.png "$www/icon.png"
+Set-Content -Path "$www/index.html" -Encoding utf8 -Value '<!doctype html><title>Initial</title><link rel="icon" href="/icon.png"><script>document.title="Ready-"+(20+22)</script>'
 $server = Start-Process python -ArgumentList ('"' + (Resolve-Path ./scripts/slow_download.py).Path + '"') -WorkingDirectory $www.FullName -PassThru
 try {
     Start-Sleep -Seconds 2
@@ -117,7 +118,7 @@ public class BrowserWindow {
 }
 '@
     function Wait-Title($page, $pattern) {
-        for ($i=0; $i -lt 60; $i++) {
+        for ($i=0; $i -lt 140; $i++) {
             Start-Sleep -Milliseconds 150
             $page.Refresh()
             if ($page.HasExited) {throw 'Browser exited unexpectedly'}
@@ -142,7 +143,7 @@ public class BrowserWindow {
                 Start-Sleep -Seconds 1
                 [BrowserWindow]::Click($page.MainWindowHandle, 'resume')
                 Wait-Title $page 'Загрузки*загружается*'
-                for ($i=0; $i -lt 100 -and !(Test-Path "$target/slow.txt"); $i++) {Start-Sleep -Milliseconds 250}
+                Wait-Title $page 'Загрузки — NOIVARD'
                 if ((Get-Item "$target/slow.txt").Length -ne 8388608) {throw 'Incomplete resumed download'}
             } else {
                 [BrowserWindow]::Click($page.MainWindowHandle, 'cancel')

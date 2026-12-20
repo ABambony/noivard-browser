@@ -28,9 +28,44 @@ unsafe fn release(p: H) {
         std::mem::transmute(*(*(p as *const *const H)).add(2));
     f(p);
 }
+pub struct Picture {
+    image: H,
+    stream: H,
+}
+impl Picture {
+    pub unsafe fn from_png(data: &[u8]) -> Option<Self> {
+        let stream = SHCreateMemStream(data.as_ptr(), data.len() as _);
+        if stream == 0 {
+            return None;
+        }
+        let mut image = 0;
+        if GdipLoadImageFromStream(stream, &mut image) != 0 {
+            release(stream);
+            return None;
+        }
+        Some(Self { image, stream })
+    }
+    pub unsafe fn draw(&self, dc: H, [x, y, w, h]: [i32; 4]) {
+        let mut g = 0;
+        if GdipCreateFromHDC(dc, &mut g) == 0 {
+            GdipSetPixelOffsetMode(g, 4);
+            GdipSetInterpolationMode(g, if w > 600 { 3 } else { 7 });
+            GdipDrawImageRectI(g, self.image, x, y, w, h);
+            GdipDeleteGraphics(g);
+        }
+    }
+}
+impl Drop for Picture {
+    fn drop(&mut self) {
+        unsafe {
+            GdipDisposeImage(self.image);
+            release(self.stream);
+        }
+    }
+}
 struct Cache {
     token: usize,
-    images: HashMap<&'static str, (H, H)>,
+    images: HashMap<&'static str, Picture>,
 }
 impl Cache {
     unsafe fn new() -> Self {
@@ -54,10 +89,7 @@ impl Cache {
 impl Drop for Cache {
     fn drop(&mut self) {
         unsafe {
-            for (_, (image, stream)) in self.images.drain() {
-                GdipDisposeImage(image);
-                release(stream);
-            }
+            self.images.clear();
             if self.token != 0 {
                 GdiplusShutdown(self.token)
             }
@@ -65,26 +97,17 @@ impl Drop for Cache {
     }
 }
 thread_local! {static CACHE:RefCell<Cache>=RefCell::new(unsafe{Cache::new()});}
-pub unsafe fn draw(dc: H, name: &'static str, [x, y, w, h]: [i32; 4]) {
+pub unsafe fn draw(dc: H, name: &'static str, r: [i32; 4]) {
     CACHE.with(|c|{
     let mut cache=c.borrow_mut();
     if cache.token==0{return}
     if !cache.images.contains_key(name){
         macro_rules! pngs {($($key:literal),*)=>{ match name {$($key=>include_bytes!(concat!("../assets/",$key,".png")).as_slice(),)* _=>return} }}
         let bytes=pngs!("mono","ice","ember","mark","word","google","gmail","youtube","reddit","github","chatgpt");
-        let stream=SHCreateMemStream(bytes.as_ptr(),bytes.len() as _);
-        if stream==0{return}
-        let mut image=0;
-        if GdipLoadImageFromStream(stream,&mut image)!=0{release(stream);return}
-        cache.images.insert(name,(image,stream));
+        let Some(pic)=Picture::from_png(bytes) else{return};
+        cache.images.insert(name,pic);
     }
-    let mut g=0;
-    if GdipCreateFromHDC(dc,&mut g)==0{
-        GdipSetPixelOffsetMode(g,4);
-        GdipSetInterpolationMode(g,if w>600 {3} else {7});
-        GdipDrawImageRectI(g,cache.images[name].0,x,y,w,h);
-        GdipDeleteGraphics(g);
-    }
+    cache.images[name].draw(dc,r);
  })
 }
 

@@ -29,6 +29,8 @@ pub enum Act {
     Suggest(usize),
 }
 pub enum Item {
+    #[cfg(windows)]
+    Favicon(R, std::rc::Rc<win::graphics::Picture>),
     Image(R, &'static str),
     Box(R, i32, C),
     Glyph(R, icons::Icon, C),
@@ -48,6 +50,13 @@ pub fn inside([x, y, w, h]: R, a: i32, b: i32) -> bool {
     a >= x && b >= y && a < x + w && b < y + h
 }
 impl Scene {
+    fn site_image(&self, _app: &App, url: &str, r: R) -> Option<Item> {
+        #[cfg(windows)]
+        if let Some(pic) = _app.favicons.get(icon_origin(url)?) {
+            return Some(Item::Favicon(r, pic.clone()));
+        }
+        site_icon(url).map(|name| Item::Image(r, name))
+    }
     pub fn hit(&self, x: i32, y: i32) -> i32 {
         self.hits
             .iter()
@@ -230,8 +239,8 @@ fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, accent: C) {
             );
             let mid = y + size / 2;
             if let Some(l) = link {
-                if let Some(name) = site_icon(&l.url) {
-                    s.list.push(Item::Image([cx - 13, mid - 13, 26, 26], name))
+                if let Some(item) = s.site_image(a, &l.url, [cx - 13, mid - 13, 26, 26]) {
+                    s.list.push(item)
                 } else {
                     s.text(
                         [x, y, size, size],
@@ -350,8 +359,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 },
                 dot,
             )
-        } else if let Some(icon) = site_icon(&tab.link.url) {
-            s.list.push(Item::Image([x + 7, dy - 8, 16, 16], icon))
+        } else if let Some(item) = s.site_image(a, &tab.link.url, [x + 7, dy - 8, 16, 16]) {
+            s.list.push(item)
         } else {
             s.rect(
                 [x + 8, dy - 8, 16, 16],
@@ -909,8 +918,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 s.rect(b, 8, active)
             }
             s.hitbox(b, Act::Suggest(i), a);
-            if let Some(icon) = site_icon(&item.link.url) {
-                s.list.push(Item::Image([x + 13, y + 13, 18, 18], icon))
+            if let Some(item) = s.site_image(a, &item.link.url, [x + 13, y + 13, 18, 18]) {
+                s.list.push(item)
             } else {
                 s.glyph(
                     x + 22,

@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 use super::*;
 #[path = "graphics.rs"]
-mod graphics;
+pub(super) mod graphics;
 use crate::web::Engine;
 use std::{
     cell::{Cell, RefCell},
@@ -227,6 +227,7 @@ pub enum Event {
     Esc,
     Change,
     Address,
+    Favicon(usize, String, Vec<u8>),
     Arrow(i32),
     Blur,
     Loc,
@@ -306,6 +307,7 @@ unsafe fn paint(h: H) {
         for item in &s.list {
             match item {
                 Item::Glyph(r, path, col) => graphics::glyph(d, r.map(px), path, *col),
+                Item::Favicon(r, pic) => pic.draw(d, r.map(px)),
                 Item::Image(r, name) => graphics::draw(d, name, r.map(px)),
                 Item::Box([x, y, w, b], rad, col) => {
                     SetDCBrushColor(d, rgb(*col));
@@ -1573,6 +1575,23 @@ impl Frame {
                         self.fullscreen(a)
                     }
                 }
+                Event::Favicon(id, origin, bytes) => {
+                    if !a
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == id && icon_origin(&t.link.url) == Some(&origin))
+                    {
+                        continue;
+                    }
+                    if let Some(pic) = graphics::Picture::from_png(&bytes) {
+                        if a.favicons.len() >= 128 && !a.favicons.contains_key(&origin) {
+                            if let Some(key) = a.favicons.keys().next().cloned() {
+                                a.favicons.remove(&key);
+                            }
+                        }
+                        a.favicons.insert(origin, std::rc::Rc::new(pic));
+                    }
+                }
                 Event::Sound(id, play) => {
                     if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id && t.live) {
                         t.playing = play
@@ -2138,6 +2157,7 @@ pub unsafe fn start() {
     f.run(&mut a);
     drop(f);
     DestroyWindow(h);
+    SCENE.with(|s| s.borrow_mut().take());
 }
 fn installed() -> bool {
     #[link(name = "advapi32")]

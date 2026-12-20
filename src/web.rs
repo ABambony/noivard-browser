@@ -101,6 +101,7 @@ struct Handler {
     iid: [u8; 16],
     tab: usize,
     kind: u128,
+    origin: Option<String>,
     env: H,
 }
 unsafe extern "system" fn query(s: *mut Handler, i: *const [u8; 16], out: *mut H) -> i32 {
@@ -143,6 +144,32 @@ unsafe extern "system" fn result(s: *mut Handler, hr: i32) -> i32 {
     signal(Event::Note(m));
     0
 }
+
+// Read the PNG produced by the runtime, without fetching any site URLs ourselves.
+unsafe extern "system" fn favicon(s: *mut Handler, hr: i32, stream: H) -> i32 {
+    if hr < 0 || stream == 0 {
+        return 0;
+    }
+    let Some(origin) = &(*s).origin else { return 0 };
+    let mut png = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let mut n = 0;
+        let hr =
+            call!(stream,3,*mut u8=>chunk.as_mut_ptr(),u32=>chunk.len() as u32,*mut u32=>&mut n);
+        if hr < 0 || n as usize > chunk.len() || png.len() + n as usize > 256 * 1024 {
+            return 0;
+        }
+        png.extend_from_slice(&chunk[..n as usize]);
+        if hr == 1 || n == 0 {
+            break;
+        }
+    }
+    if valid_icon(&png) {
+        signal(Event::Favicon((*s).tab, origin.clone(), png))
+    }
+    0
+}
 unsafe extern "system" fn suspended(_: H, _: i32, _: i32) -> i32 {
     0
 }
@@ -157,6 +184,8 @@ fn cb(kind: u128, tab: usize, env: H) -> Callback {
         || kind == CreateCoreWebView2ControllerCompletedHandler
     {
         created as *const ()
+    } else if kind == GetFaviconCompletedHandler {
+        favicon as *const ()
     } else if kind == TrySuspendCompletedHandler {
         suspended as *const ()
     } else if kind == ClearBrowsingDataCompletedHandler || kind == CapturePreviewCompletedHandler {
@@ -176,6 +205,7 @@ fn cb(kind: u128, tab: usize, env: H) -> Callback {
         iid: guid(kind),
         tab,
         kind,
+        origin: None,
         env,
     });
     b.table = &b.vt;
@@ -211,6 +241,16 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
             ));
         } else if h.kind == NavigationCompletedEventHandler {
             signal(Event::Busy(id, false))
+        }
+    } else if h.kind == FaviconChangedEventHandler {
+        if let Some(origin) = icon_origin(&strval(v, 4)) {
+            let q = qi(v, _15);
+            if q != 0 {
+                let callback = cb(GetFaviconCompletedHandler, id, 0);
+                (*(callback.0 as *mut Handler)).origin = Some(origin.into());
+                call!(q,112,i32=>0,H=>callback.0);
+                dropref(q);
+            }
         }
     } else if h.kind == IsDocumentPlayingAudioChangedEventHandler {
         let q = qi(v, _8);
@@ -541,6 +581,11 @@ impl Engine {
             listen(v, idx, kind, id, self.env)
         }
         call!(v,57,*const u16=>wide("*").as_ptr(),i32=>0);
+        let icons = qi(v, _15);
+        if icons != 0 {
+            listen(icons, 109, FaviconChangedEventHandler, id, 0);
+            dropref(icons)
+        }
         let dl = qi(v, _4);
         if dl != 0 {
             listen(dl, 75, DownloadStartingEventHandler, id, self.env);
