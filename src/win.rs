@@ -1447,7 +1447,6 @@ impl Frame {
             Act::Swap => {
                 if let Some(pair) = &mut a.split {
                     pair.swap(0, 1);
-                    a.ratio = 100 - a.ratio
                 }
             }
             Act::Collapse => {
