@@ -15,6 +15,8 @@ public class ChromeWindow {
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h,out Rect r);
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+ [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern bool SetWindowText(IntPtr h,string text);
  [StructLayout(LayoutKind.Sequential)] public struct Rect {public int x,y,w,h;}
  public static void Click(IntPtr h,int x,int y) {
   double s=GetDpiForWindow(h)/96.0;
@@ -26,11 +28,10 @@ public class ChromeWindow {
 '@
 function Wait-Popup {
  for($i=0;$i -lt 60;$i++){
-  $h=[ChromeWindow]::FindWindow('NOIVARDPopup',$null)
+  $h=[ChromeWindow]::FindWindow('NOIVARDPopup','NOIVARD — Меню')
   if($h -ne [IntPtr]::Zero){Start-Sleep -Milliseconds 200;return $h}
   Start-Sleep -Milliseconds 100
  }
- if(Test-Path "$env:TEMP/noivard-popup-check.txt"){Get-Content "$env:TEMP/noivard-popup-check.txt"|Write-Host}
  $p.Refresh()
  if (!$p.HasExited) { Save-Chrome $p.MainWindowHandle '10-menu-failure' }
  Write-Host "Browser exited $($p.HasExited), title $($p.MainWindowTitle)"
@@ -86,9 +87,15 @@ try {
  [ChromeWindow]::Key($popup,40)
  [ChromeWindow]::Key($popup,13)
  Start-Sleep -Milliseconds 250
+ [void][ChromeWindow]::SetWindowText([ChromeWindow]::GetDlgItem($window,102),'Кнопка загрузок')
+ Start-Sleep -Milliseconds 350
+ Save-Chrome $window '12-toolbar-setting'
+ [ChromeWindow]::Click($window,($bx+$bw-30),268)
+ Start-Sleep -Milliseconds 250
  if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close failed'}
  $prefs=Join-Path $profileDir profile.txt
  if(![IO.File]::ReadAllText($prefs).Contains("O`t0`t1`n")){throw 'Selector did not apply search engine'}
+ if(![IO.File]::ReadAllText($prefs).Contains("O`t36`t0`n")){throw 'Toolbar switch did not hide Downloads'}
  $text=[IO.File]::ReadAllText($prefs)
  foreach($i in 32..38){$text=$text.Replace("O`t$i`t1`n","O`t$i`t0`n")}
  [IO.File]::WriteAllText($prefs,$text)
