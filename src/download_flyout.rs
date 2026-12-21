@@ -11,11 +11,13 @@ const FULL_ID: H = 30;
 const HIDE_ID: H = 31;
 const FOLDER_ID: H = 32;
 const MORE_ID: i32 = 200;
+const HANDOFF_TIMER: usize = 1;
 type Design = (Layout, Vec<RecentRow>, Palette, usize, usize, Option<usize>);
 thread_local! {
     static WHEEL: Cell<i32> = const {Cell::new(0)};
     static SUBMENU:Cell<bool>=const {Cell::new(false)};
     static LIVE: Cell<H> = const { Cell::new(0) };
+    static HANDOFF: Cell<Option<(H, H, Instant)>> = const { Cell::new(None) };
     static DESIGN: RefCell<Option<Design>> = const {RefCell::new(None)};
     static ACTIONS: RefCell<Vec<(H, FlyAction)>> = const { RefCell::new(Vec::new()) };
 }
@@ -23,10 +25,14 @@ thread_local! {
 extern "system" {
     fn IsChild(parent: H, child: H) -> i32;
     fn IsWindowVisible(h: H) -> i32;
+    fn IsWindow(h: H) -> i32;
     fn GetDlgCtrlID(h: H) -> i32;
     fn SetWindowRgn(h: H, region: H, redraw: i32) -> i32;
     fn ScreenToClient(h: H, p: *mut Point) -> i32;
     fn SetActiveWindow(h: H) -> H;
+    fn GetWindow(h: H, command: u32) -> H;
+    fn WindowFromPoint(point: Point) -> H;
+    fn GetAsyncKeyState(key: i32) -> i16;
 }
 #[link(name = "gdi32")]
 extern "system" {
@@ -123,11 +129,79 @@ unsafe fn paint_backdrop(dc: H) {
         }
     });
 }
+unsafe fn cancel_handoff(flyout: H) {
+    HANDOFF.with(|pending| {
+        if pending.get().is_some_and(|(h, _, _)| h == flyout) {
+            pending.set(None);
+            KillTimer(flyout, HANDOFF_TIMER);
+        }
+    });
+}
+unsafe fn in_owner(owner: H, target: H) -> bool {
+    owner != 0 && target != 0 && (owner == target || IsChild(owner, target) != 0)
+}
+unsafe fn mouse_button_down() -> bool {
+    [1, 2, 4].into_iter().any(|key| GetAsyncKeyState(key) < 0)
+}
+unsafe fn deactivate(flyout: H, next: H) {
+    // WA_INACTIVE's lParam is the incoming HWND. Only an actual hit on
+    // this owner can fill in a missing target during a physical click.
+    let owner = GetWindow(flyout, 4); // GW_OWNER
+    let local = if IsWindow(next) != 0 {
+        in_owner(owner, next)
+    } else {
+        mouse_button_down() && {
+            let mut point = Point::default();
+            GetCursorPos(&mut point) != 0 && in_owner(owner, WindowFromPoint(point))
+        }
+    };
+    if local && SetTimer(flyout, HANDOFF_TIMER, 15, 0) != 0 {
+        HANDOFF.with(|pending| pending.set(Some((flyout, owner, Instant::now()))));
+    } else {
+        cancel_handoff(flyout);
+        signal(Event::HideDownloads(flyout));
+    }
+}
+unsafe fn poll_handoff(flyout: H) {
+    let Some((h, owner, started)) = HANDOFF.with(Cell::get) else {
+        return;
+    };
+    if h != flyout {
+        return;
+    }
+    let foreground = GetForegroundWindow();
+    // During activation the foreground handle can still name a destroyed window.
+    // A stale handle is a transition, not evidence that another app took focus.
+    let foreground_live = IsWindow(foreground) != 0;
+    let owner_active = foreground_live && in_owner(owner, foreground);
+    let outside_active = foreground_live && foreground != flyout && !owner_active;
+    if !layout::wait_for_owner_handoff(
+        started.elapsed().as_millis(),
+        owner_active,
+        outside_active,
+        mouse_button_down(),
+    ) {
+        cancel_handoff(flyout);
+        // Passively close: the click itself, never us, chooses where focus goes.
+        signal(Event::HideDownloads(flyout));
+    }
+}
 unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
     let p = palette();
     match m {
-        0x0006 if w & 0xffff == 0 && LIVE.with(Cell::get) == h && !SUBMENU.with(Cell::get) => {
-            signal(Event::HideDownloads(h));
+        0x0006 if LIVE.with(Cell::get) == h => {
+            if w & 0xffff == 0 && !SUBMENU.with(Cell::get) {
+                deactivate(h, l);
+                0
+            } else {
+                if w & 0xffff != 0 {
+                    cancel_handoff(h);
+                }
+                DefWindowProcW(h, m, w, l)
+            }
+        }
+        0x113 if w as usize == HANDOFF_TIMER => {
+            poll_handoff(h);
             0
         }
         0x10 => {
@@ -457,6 +531,7 @@ impl Drop for Flyout {
         DESIGN.with(|v| v.replace(None));
         ACTIONS.with(|v| v.borrow_mut().clear());
         unsafe {
+            cancel_handoff(self.h);
             DestroyWindow(self.h);
         }
     }

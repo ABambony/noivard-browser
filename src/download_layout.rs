@@ -201,6 +201,18 @@ pub fn seek(l: Layout, y: i32, total: usize) -> Option<usize> {
 pub fn eats_activation(open: bool, hit: i32, mouse: u32) -> bool {
     open && hit == 18 && matches!(mouse, 0x201 | 0x203 | 0xa1 | 0xa3)
 }
+// Only called for a positively identified handoff to the browser. Give
+// WM_MOUSEACTIVATE and the real mouse sequence time to finish. A different
+// foreground app always wins immediately; the passive wait is bounded.
+#[cfg(any(windows, test))]
+pub(crate) fn wait_for_owner_handoff(
+    elapsed_ms: u128,
+    owner_active: bool,
+    outside_active: bool,
+    button_down: bool,
+) -> bool {
+    !outside_active && elapsed_ms < 250 && (elapsed_ms < 60 || !owner_active || button_down)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +289,16 @@ mod tests {
         assert_eq!(seek(l, 1_000, 55), Some(48));
         assert!(scrollbar(l, 48, 55).unwrap()[1] > scrollbar(l, 0, 55).unwrap()[1]);
         assert_eq!(scrollbar(l, 0, 7), None);
+    }
+    #[test]
+    fn passive_dismissal_waits_for_our_input_handoff_but_never_for_another_app() {
+        assert!(wait_for_owner_handoff(0, false, false, true)); // deactivation first
+        assert!(wait_for_owner_handoff(50, true, false, false)); // still in transition
+        assert!(wait_for_owner_handoff(90, true, false, true)); // down without up
+        assert!(wait_for_owner_handoff(90, false, false, false)); // NULL/stale is not another app
+        assert!(!wait_for_owner_handoff(90, true, false, false)); // normal close
+        assert!(!wait_for_owner_handoff(1, false, true, true)); // switched apps
+        assert!(!wait_for_owner_handoff(250, false, false, true)); // bounded
     }
     #[test]
     fn repeat_activation_accepts_only_the_primary_edge() {
