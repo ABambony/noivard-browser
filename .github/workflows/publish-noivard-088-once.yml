@@ -1,0 +1,93 @@
+name: Publish approved NOIVARD 0.8.8
+on:
+  push:
+    branches: [release-noivard-088-once]
+    paths: ['.github/workflows/publish-noivard-088-once.yml']
+permissions: {}
+concurrency:
+  group: noivard-088-single-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: >-
+      github.repository == 'ABambony/noivard-browser' &&
+      github.ref == 'refs/heads/release-noivard-088-once' &&
+      github.event.before == '1a11061b01ac74d4e4049ec0bbe3bb06526b8632'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    env:
+      SOURCE: 1a11061b01ac74d4e4049ec0bbe3bb06526b8632
+      BUILD_RUN: '50880929162'
+      INSTALLER_ID: '17473321393'
+      EXPECTED_ZIP: sha256:25ca2beb163eef00a4a85ae379facdc1828840e918706467535030d6fa002c91
+      EXPECTED_EXE: e4013ba3cdce4157b450b6cd67dfda86889f5e041f77583e60a16d8e5806f8dc
+    steps:
+      - name: Verify source run and successful setup and launch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" |
+            jq -e --arg sha "$SOURCE" '.commit.sha == $sha' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
+            jq -e --arg sha "$SOURCE" '.head_sha == $sha and .head_branch == "main" and .event == "push" and .run_attempt == 1 and .status == "completed"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/jobs" |
+            jq -e 'any(.jobs[]; .name == "build" and .conclusion == "success") and
+              any(.jobs[]; .name == "smoke" and any(.steps[]; .name == "Verify source and downloaded installer before launching it" and .conclusion == "success") and
+                any(.steps[]; .name == "Exercise interactive setup, upgrade, repair and removal" and .conclusion == "success"))' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/artifacts" |
+            jq -e --argjson id "$INSTALLER_ID" --arg sha "$SOURCE" --arg digest "$EXPECTED_ZIP" 'any(.artifacts[];
+              .id == $id and .name == "windows-installer-1" and (.expired | not) and .digest == $digest and .workflow_run.head_sha == $sha)' >/dev/null
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          repository: ABambony/noivard-browser
+          run-id: 50880929162
+          artifact-ids: 17473321393
+          path: dist
+          merge-multiple: true
+      - name: Publish the exact verified installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ -f dist/NOIVARD-Setup.exe && ! -L dist/NOIVARD-Setup.exe ]]
+          printf '%s  dist/NOIVARD-Setup.exe\n' "$EXPECTED_EXE" | sha256sum --check --strict
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" |
+            jq -e --arg sha "$SOURCE" '.commit.sha == $sha' >/dev/null
+          check_absent() {
+            local status
+            status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+              --header 'Accept: application/vnd.github+json' --header "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1")
+            if [[ "$status" != 404 ]]; then echo "::error::Expected HTTP 404 for $1; got $status"; return 1; fi
+          }
+          check_absent releases/tags/v0.8.8
+          check_absent git/ref/tags/v0.8.8
+          notes=$(mktemp)
+          trap 'rm -f "$notes"' EXIT
+          cat >"$notes" <<'NOTES'
+          ### Что изменилось
+          - Обычные вкладки восстанавливаются после перезапуска; приватные вкладки в сессию не записываются.
+          - В «Переезде» можно импортировать закладки, историю и списки вкладок из поддерживаемых файлов. Перед импортом есть предпросмотр. Пароли и cookies не переносятся.
+          - Адресная строка подсказывает открытые вкладки и закладки, а не только страницы из истории.
+          - Обновлены настройки и меню загрузок. Щит блокирует рекламные запросы и скрывает известные рекламные блоки. Распакованные расширения можно добавить отдельно.
+          - Поиск по тексту работает в уже загруженных вкладках. Для перевода выделенного текста можно выбрать сервис; текст не отправляется автоматически.
+          - Добавлены игровой режим и отдельное окно для гайда. Работа поверх игры в эксклюзивном полноэкранном режиме не гарантируется.
+
+          ### Установка
+          Скачайте NOIVARD-Setup.exe для Windows x64. Для отображения сайтов нужен Microsoft Edge WebView2 Runtime.
+
+          Установка, запуск, обновление, восстановление и удаление прошли проверку на Windows. Расширенный Windows-прогон не завершён: проверка остановилась из-за ограничений тестовой среды GitHub Actions.
+          NOTES
+          gh release create v0.8.8 --repo "$GITHUB_REPOSITORY" --target "$SOURCE" \
+            --title 'NOIVARD Browser 0.8.8 · Windows x64' --notes-file "$notes" \
+            dist/NOIVARD-Setup.exe
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.8.8" |
+            jq -e --arg sha "$SOURCE" --arg digest "sha256:$EXPECTED_EXE" \
+              '.tag_name == "v0.8.8" and (.draft | not) and any(.assets[]; .name == "NOIVARD-Setup.exe" and .state == "uploaded" and .digest == $digest)' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.8.8" |
+            jq -e --arg sha "$SOURCE" '.object.type == "commit" and .object.sha == $sha' >/dev/null
