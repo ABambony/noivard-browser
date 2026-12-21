@@ -816,19 +816,22 @@ impl Flyout {
             );
             for (j, action) in [row.primary, row.secondary].into_iter().enumerate() {
                 let c = &mut controls[j + 2];
-                if let Some((action, label)) = action.filter(|_| hot == Some(i)) {
+                if let Some((action, label)) = action {
+                    let label = if width < 335
+                        && matches!(action, FlyAction::Transfer(_, downloads::Command::Reveal))
+                    {
+                        "В папке"
+                    } else {
+                        label
+                    };
                     c.put(l.action(i, j == 1), label, 14, 500);
                     choices.push((c.h, action));
                 } else {
                     c.hide();
                 }
             }
-            if hot == Some(i) {
-                more.put(l.more(i), "Действия с файлом", 18, 400);
-                choices.push((more.h, FlyAction::More(row.id)));
-            } else {
-                more.hide();
-            }
+            more.put(l.more(i), "Действия с файлом", 18, 400);
+            choices.push((more.h, FlyAction::More(row.id)));
         }
         if rows.is_empty() {
             self.empty.put(

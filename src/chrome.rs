@@ -5,28 +5,37 @@ use crate::motion::mix;
 use crate::studio_theme::{for_app as palette, Palette};
 
 pub(crate) struct Metrics {
-    strip: i32,
+    pub(crate) strip: i32,
+    shelf: i32,
     nav: i32,
     field: i32,
     pub(crate) bottom: i32,
 }
 
 pub(crate) fn metrics(a: &App) -> Metrics {
-    let (strip, nav, field, bottom) = if a.prefs.v[7] == 0 {
-        (42, 74, 36, 100)
+    let (strip, air, nav, field, bottom) = if a.prefs.v[7] == 0 {
+        (42, 8, 74, 36, 100)
     } else {
-        (32, 56, 30, 76)
+        (32, 6, 56, 30, 76)
     };
     Metrics {
         strip,
-        nav,
+        shelf: strip + air,
+        nav: nav + air,
         field,
-        bottom,
+        bottom: bottom + air,
     }
 }
 
-fn space(a: &App, w: i32) -> i32 {
-    (w - 286 - if a.private { 92 } else { 0 }).max(104)
+fn first_slot(a: &App) -> i32 {
+    if a.prefs.v[SHOW_RAIL_BUTTON] != 0 {
+        48
+    } else {
+        8
+    }
+}
+pub(crate) fn space(a: &App, w: i32) -> i32 {
+    (w - 238 - first_slot(a) - if a.private { 92 } else { 0 }).max(104)
 }
 pub fn capacity(a: &App, w: i32) -> usize {
     let mut free = space(a, w);
@@ -56,7 +65,7 @@ pub fn tabs(a: &App, w: i32, _h: i32) -> Vec<(usize, R)> {
     let pins = slice.iter().filter(|t| t.pinned).count() as i32;
     let n = (slice.len() as i32 - pins).max(1);
     let width = ((space(a, w) - 46 * pins) / n).min(245);
-    let mut x = 48;
+    let mut x = first_slot(a);
     slice
         .iter()
         .enumerate()
@@ -66,7 +75,7 @@ pub fn tabs(a: &App, w: i32, _h: i32) -> Vec<(usize, R)> {
                 x,
                 if compact { 4 } else { 6 },
                 step - 2,
-                if compact { 28 } else { 36 },
+                if compact { 26 } else { 34 },
             ];
             x += step;
             (j + first, rect)
@@ -107,29 +116,44 @@ fn button(
 }
 fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
     let mid = r / 2 + 2;
+    let height = (r - 4).min(30);
     let rail = a.rail(w);
     let privacy_width = if a.private { 92 } else { 0 };
     let right = w - 172 - privacy_width;
-    button(
-        s,
-        a,
-        [7, mid - 15, 32, 30],
-        Act::Set(VERTICAL),
-        icons::RAIL,
-        19,
-        if rail > 0 { p.accent } else { p.soft },
-        p.bg,
-        p.hover,
-    );
+    let origin = first_slot(a);
+    if a.prefs.v[SHOW_RAIL_BUTTON] != 0 {
+        button(
+            s,
+            a,
+            [7, mid - height / 2, 32, height],
+            Act::Set(VERTICAL),
+            icons::RAIL,
+            19,
+            if rail > 0 { p.accent } else { p.soft },
+            p.bg,
+            p.hover,
+        );
+    }
     if rail == 0 {
         let layout = tabs(a, w, h);
-        let mut next = 48;
+        let animated = |i: usize, goal| {
+            let [x, y, w, h] = a.motion.tab(a.tabs[i].id, goal);
+            // A switch to compact mode can inherit a taller tab in flight.
+            // Keep its outline and hit target above the channel anyway.
+            [x, y, w, h.min(r - 2 - y)]
+        };
+        let mut next = origin;
         if let Some(&(index, target)) = layout.iter().find(|(i, _)| *i == a.at) {
             let mut face = a.motion.selection(target);
-            let moving = a.motion.tab(a.tabs[index].id, target);
+            let moving = animated(index, target);
             face[1] = moving[1];
             face[3] = moving[3];
             let radius = 17.min(face[2] / 2).min(face[3] / 2);
+            s.rect(
+                [face[0] - 1, face[1] - 1, face[2] + 2, face[3] + 2],
+                radius + 1,
+                mix(p.bg, p.line, 0.74),
+            );
             s.rect(face, radius, p.active);
         }
         // Animate each tab by its persistent ID. Paint the selected label last.
@@ -139,7 +163,7 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
                     continue;
                 }
                 let t = &a.tabs[i];
-                let [x, y, tw, th] = a.motion.tab(t.id, goal);
+                let [x, y, tw, th] = animated(i, goal);
                 next = next.max(x + tw + 5);
                 let hot = a.motion.heat(Act::Tab(i)).max(a.motion.heat(Act::Close(i)));
                 let fill = if selected {
@@ -186,26 +210,40 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
                     s.glyph(cx, cy, 17, icons::GLOBE, ink)
                 }
                 if !t.pinned {
+                    // Preserve title space when ten or more tabs share the strip.
+                    // The selected tab always has a close target. On inactive
+                    // compact tabs hover exposes it without waiting for motion.
+                    let close = selected
+                        || tw >= 170
+                        || a.motion.is_hovered(Act::Tab(i))
+                        || a.motion.is_hovered(Act::Close(i));
                     let label = &t.link.label;
                     s.text(
-                        [x + 31, cy - 12, (tw - 62).max(1), 24],
+                        [
+                            x + 31,
+                            cy - 12,
+                            (tw - if close { 62 } else { 39 }).max(1),
+                            24,
+                        ],
                         label,
                         13,
                         crate::typography::tab_weight(selected),
                         ink,
                         false,
                     );
-                    button(
-                        s,
-                        a,
-                        [x + tw - 28, cy - 11, 22, 22],
-                        Act::Close(i),
-                        icons::CLOSE,
-                        14,
-                        ink,
-                        fill,
-                        p.hover,
-                    );
+                    if close {
+                        button(
+                            s,
+                            a,
+                            [x + tw - 28, cy - 11, 22, 22],
+                            Act::Close(i),
+                            icons::CLOSE,
+                            14,
+                            ink,
+                            fill,
+                            p.hover,
+                        );
+                    }
                 }
                 if !selected && t.busy {
                     s.rect([cx + 4, cy + 4, 6, 6], 3, p.accent);
@@ -215,7 +253,7 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
         if let Some(&(_, dest)) = layout.iter().find(|(i, _)| *i == a.at) {
             let [x, _, tw, _] = a.motion.selection(dest);
             let phase = 0.5 + 0.5 * a.motion.selected_phase();
-            let top = a.motion.tab(a.tabs[a.at].id, dest)[1];
+            let top = animated(a.at, dest)[1];
             let len = ((tw - 32).clamp(0, 36) as f32 * phase).round() as i32;
             if len > 0 {
                 s.rect([x + 16, top + 1, len, 2], 1, p.mark);
@@ -225,7 +263,7 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
         button(
             s,
             a,
-            [next, mid - 15, 30, 30],
+            [next, mid - height / 2, 30, height],
             Act::New,
             icons::PLUS,
             18,
@@ -235,22 +273,23 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
         );
         s.drag = [next + 32, 0, (right - next - 34).max(0), r];
     } else {
-        s.list.push(Item::Image([54, mid - 9, 20, 18], "mark"));
-        s.text([82, 0, 106, r], "NOIVARD", 14, 600, p.text, false);
+        s.list
+            .push(Item::Image([origin + 6, mid - 9, 20, 18], "mark"));
+        s.text([origin + 34, 0, 106, r], "NOIVARD", 14, 600, p.text, false);
         s.text(
-            [192, 0, right - 200, r],
+            [origin + 144, 0, right - origin - 152, r],
             &a.tab().link.label,
             13,
             400,
             p.soft,
             true,
         );
-        s.drag = [45, 0, right - 46, r];
+        s.drag = [origin - 3, 0, right - origin + 2, r];
     }
     button(
         s,
         a,
-        [right, mid - 15, 32, 30],
+        [right, mid - height / 2, 32, height],
         Act::Panel(TABS),
         icons::CHEVRON,
         18,
@@ -303,16 +342,21 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
     let compact = a.prefs.v[7] > 0;
     let Metrics {
         strip: r,
+        shelf,
         nav,
         field: bh,
         bottom,
     } = metrics(a);
+    let light = a.prefs.v[5] == 1;
+    // The lowered channel runs across the entire window, including below the
+    // window buttons. No controls, outlines or hover fills enter this space.
+    let channel = mix(p.bg, 0, if light { 0.085 } else { 0.46 });
     s.rect([0, 0, w, r], 0, p.bg);
-    s.rect([0, r, w, bottom - r], 0, p.bg);
+    s.rect([0, r, w, shelf - r], 0, channel);
+    s.rect([0, shelf, w, bottom - shelf], 0, p.panel);
     strip(s, a, w, h, p, r);
     let t = a.tab();
     let sz = if compact { 30 } else { 34 };
-    let light = a.prefs.v[5] == 1;
     let muted = mix(p.bg, p.soft, 0.48);
     let mut left = 8;
     for (act, icon, on) in [
@@ -336,7 +380,7 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
             icon,
             19,
             if on { p.text } else { muted },
-            p.bg,
+            p.panel,
             p.hover,
         );
         left += 36;
@@ -373,7 +417,7 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
         };
         let b = [right, nav - sz / 2, sz, sz];
         if on {
-            s.rect(b, sz / 2, mix(p.bg, p.accent, 0.16));
+            s.rect(b, sz / 2, mix(p.panel, p.accent, 0.16));
         }
         button(
             s,
@@ -383,12 +427,15 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
             icon,
             19,
             if on { p.accent } else { p.text },
-            p.bg,
+            p.panel,
             p.hover,
         );
         if idx == 36 && count > 0 {
             badge(s, right + 25, nav - 10, count as u64, p.accent, p.panel)
         }
+    }
+    if right < w - 44 {
+        s.rect([w - 49, nav - 8, 1, 16], 0, mix(p.panel, p.line, 0.78));
     }
     right -= 8;
     let aw = right - left;
@@ -419,8 +466,7 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
         Act::SwitchEngine
     };
     let b = [mid - q / 2, nav - q / 2, q, q];
-    let tint = mix(fill, p.soft, 0.13);
-    s.rect(b, q / 2, tint);
+    let tint = fill;
     button(
         s,
         a,
@@ -524,7 +570,7 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
         fill,
         p.text,
     ));
-    s.rect([0, bottom - 1, w, 1], 0, mix(p.bg, p.line, 0.45));
+    s.rect([0, bottom - 1, w, 1], 0, mix(p.panel, p.line, 0.65));
     if let Some((phase, k)) = a.motion.loading() {
         let len = if phase == 1. { w } else { w / 3 };
         let x = if phase == 1. {
@@ -550,4 +596,162 @@ fn badge(s: &mut Scene, x: i32, y: i32, n: u64, c: C, bg: C) {
         bg,
         true,
     );
+}
+
+#[cfg(test)]
+mod density_tests {
+    use super::*;
+    #[test]
+    fn narrow_tabs_prioritize_titles_and_reveal_close_under_the_pointer() {
+        let mut a = App::new(Prefs::default(), false, PathBuf::new());
+        for i in 0..10 {
+            a.add(
+                Link::new(&format!("Документ {i}"), "https://example.test/"),
+                false,
+            );
+        }
+        let (w, h) = (1100, 700);
+        for animate in [false, true] {
+            a.sync_motion(w, h, animate);
+            a.motion.hover(None);
+            let idle = super::super::render(&a, w, h);
+            let has = |s: &Scene, act| s.hits.iter().any(|(_, op)| *op == act);
+            assert!(has(&idle, Act::Close(a.at)));
+            assert!(!has(&idle, Act::Close(1)));
+            let measure = |s: &Scene| {
+                s.list
+                    .iter()
+                    .find_map(|it| match it {
+                        Item::Text(r, text, ..) if text == "Документ 0" => Some(r[2]),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            for op in [Act::Tab(1), Act::Close(1)] {
+                a.motion.hover(Some(op));
+                let active = super::super::render(&a, w, h);
+                let (r, _) = active
+                    .hits
+                    .iter()
+                    .find(|(_, op)| *op == Act::Close(1))
+                    .unwrap();
+                let idx = active.hit(r[0] + r[2] / 2, r[1] + r[3] / 2);
+                assert_eq!(active.hits[idx as usize].1, Act::Close(1));
+                assert_eq!(measure(&idle) - measure(&active), 23);
+            }
+        }
+    }
+    #[test]
+    fn rail_button_is_independent_persistent_and_reclaims_the_strip() {
+        let legacy = Prefs::decode("NOIVARD4\nO\t31\t1\n");
+        assert_eq!((legacy.v[VERTICAL], legacy.v[SHOW_RAIL_BUTTON]), (1, 1));
+        let mut a = App::new(legacy, false, PathBuf::new());
+        a.prefs.v[SHOW_RAIL_BUTTON] = 0;
+        let saved = Prefs::decode(&a.prefs.encode());
+        assert_eq!((saved.v[VERTICAL], saved.v[SHOW_RAIL_BUTTON]), (1, 0));
+        for private in [false, true] {
+            a.private = private;
+            for compact in [0, 1] {
+                a.prefs.v[7] = compact;
+                a.prefs.v[VERTICAL] = 1;
+                a.sync_motion(900, 600, false);
+                assert!(a.rail(900) > 0);
+                let vertical = super::super::render(&a, 900, 600);
+                assert!(!vertical
+                    .hits
+                    .iter()
+                    .any(|(_, act)| *act == Act::Set(VERTICAL)));
+                assert!(vertical.hits.iter().any(|(_, act)| *act == Act::Collapse));
+                a.prefs.v[VERTICAL] = 0;
+                while a.tabs.len() < 15 {
+                    a.add(Link::new("Страница", "https://example.test"), false);
+                }
+                a.tabs[0].pinned = true;
+                a.select(0);
+                for width in [660, 742, 1040, 1280] {
+                    a.prefs.v[SHOW_RAIL_BUTTON] = 1;
+                    a.fit_tabs(width, 600);
+                    let old = tabs(&a, width, 600);
+                    let old_space = space(&a, width);
+                    assert_eq!(old[0].1[0], 48);
+                    let shown = super::super::render(&a, width, 600);
+                    assert!(shown.hits.iter().any(|(_, act)| *act == Act::Set(VERTICAL)));
+                    a.prefs.v[SHOW_RAIL_BUTTON] = 0;
+                    a.fit_tabs(width, 600);
+                    a.sync_motion(width, 600, false);
+                    let hidden = super::super::render(&a, width, 600);
+                    let first = tabs(&a, width, 600)[0].1;
+                    assert_eq!((first[0], first[2]), (8, 44));
+                    assert_eq!(space(&a, width), old_space + 40);
+                    assert!(tabs(&a, width, 600).len() >= old.len());
+                    assert!(!hidden.hits.iter().any(|(_, op)| *op == Act::Set(VERTICAL)));
+                    let at = hidden.hit(23, first[1] + first[3] / 2);
+                    assert_eq!(hidden.hits[at as usize].1, Act::Tab(0));
+                    a.select(14);
+                    a.fit_tabs(width, 600);
+                    assert!(tabs(&a, width, 600).iter().any(|&(i, _)| i == 14));
+                    a.select(0);
+                }
+            }
+        }
+    }
+    #[test]
+    fn open_channel_separates_paint_and_actions_in_normal_and_compact_frames() {
+        let mut a = App::new(Prefs::default(), false, PathBuf::new());
+        a.prefs.v[6] = 2; // light Sage and dark Graphite
+        a.tabs[0].link = Link::new("Origin", "https://example.org/");
+        a.add(Link::new("Second", "https://second.example/"), true);
+        let (w, h) = (930, 670);
+        for light in [0, 1] {
+            a.prefs.v[5] = light;
+            for compact in [0, 1, 0, 1] {
+                a.prefs.v[7] = compact;
+                a.motion.now += 0.3;
+                a.sync_motion(w, h, true);
+                a.motion.hover(Some(Act::Do(6)));
+                let s = super::super::render(&a, w, h);
+                let m = metrics(&a);
+                let palette = palette(&a);
+                let air = if compact == 0 { 8 } else { 6 };
+                let [x, y, width, height] =
+                    s.hits.iter().find(|(_, op)| *op == Act::Do(6)).unwrap().0;
+                let download_anchor = y + height + 2;
+                assert_eq!(
+                    s.hits[s.hit(x + width / 2, y + height / 2) as usize].1,
+                    Act::Do(6)
+                );
+                assert!(download_anchor > m.shelf && download_anchor < a.top());
+                assert_eq!(m.shelf - m.strip, air);
+                assert_eq!(a.top(), m.bottom);
+                let equal = |r: R| match r {
+                    [_, y, _, h] => y + h <= m.strip || y >= m.shelf,
+                };
+                let mut channel = None;
+                for item in &s.list[..s.header.0] {
+                    if let Item::Box(r, 0, c) = item {
+                        if *r == [0, m.strip, w, air] {
+                            channel = Some(*c);
+                            continue;
+                        }
+                    }
+                    if let Item::Box(r, ..) | Item::Glyph(r, ..) = item {
+                        assert!(equal(*r), "{r:?} crosses the channel");
+                    }
+                }
+                let channel = channel.unwrap();
+                assert_ne!(channel, palette.bg);
+                assert_ne!(channel, palette.panel);
+                for py in m.strip..m.shelf {
+                    for px in 0..w {
+                        assert_eq!(s.hit(px, py), -1, "unexpected hit at {px},{py}");
+                    }
+                }
+                for dpi in [96, 120, 144, 168, 192] {
+                    let px = |n| (n * dpi + 48) / 96;
+                    assert!(px(m.shelf) - px(m.strip) >= (air * dpi) / 96);
+                    assert!(px(download_anchor) < px(a.top()));
+                }
+            }
+        }
+    }
 }

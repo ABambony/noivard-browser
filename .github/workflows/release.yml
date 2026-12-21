@@ -79,21 +79,26 @@ jobs:
       - name: Install pinned x64 MSVC Rust toolchain
         run: |
           rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
-      - name: Run the required last-window session ownership regression
+      - name: Verify last-window session ownership and native Cyrillic Settings fonts
         run: |
-          $test = 'tests::secondary_only_takes_the_unlocked_session_on_meaningful_graceful_exit'
-          $argsForTest = @("+$env:RUST_TOOLCHAIN", 'test', '--locked', '--color', 'never',
-                           '--target', 'x86_64-pc-windows-msvc', '--bin', 'noivard', $test, '--', '--exact')
-          # libtest exits successfully when a filter selects zero tests.
-          $catalog = @(cargo @argsForTest --list --format terse)
-          if ($LASTEXITCODE -ne 0 -or $catalog.Count -ne 1 -or $catalog[0] -cne ($test + ': test')) {
-            throw "Required native regression missing from test catalog: $test"
-          }
-          $result = @(cargo @argsForTest --color never)
-          $exitCode = $LASTEXITCODE
-          $result | ForEach-Object { Write-Host $_ }
-          if ($exitCode -ne 0 -or @($result -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-            throw "Required native regression did not pass exactly once: $test"
+          $tests = @(
+            'tests::secondary_only_takes_the_unlocked_session_on_meaningful_graceful_exit',
+            'win::native_type::tests::settings_faces_cover_cyrillic_at_common_dpis'
+          )
+          foreach($test in $tests) {
+            $argsForTest = @("+$env:RUST_TOOLCHAIN", 'test', '--locked', '--color', 'never',
+                             '--target', 'x86_64-pc-windows-msvc', '--bin', 'noivard', $test, '--', '--exact')
+            # libtest exits successfully when a filter selects zero tests.
+            $catalog = @(cargo @argsForTest --list --format terse)
+            if ($LASTEXITCODE -ne 0 -or $catalog.Count -ne 1 -or $catalog[0] -cne ($test + ': test')) {
+              throw "Required native regression missing from test catalog: $test"
+            }
+            $result = @(cargo @argsForTest --color never)
+            $exitCode = $LASTEXITCODE
+            $result | ForEach-Object { Write-Host $_ }
+            if ($exitCode -ne 0 -or @($result -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+              throw "Required native regression did not pass exactly once: $test"
+            }
           }
 
   smoke:
@@ -131,14 +136,15 @@ jobs:
           path: dist/setup-screenshots/*.png
           if-no-files-found: warn
           retention-days: 7
-      - name: Install, open JavaScript page, reinstall and uninstall
-        run: ./scripts/smoke.ps1
+      - name: Install, open JavaScript page, reinstall and uninstall as a standard user
+        run: ./scripts/smoke-standard-general.ps1 -Python (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
       - name: Keep categorical Downloads rendering and input diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: download-edge-qa-${{ github.run_attempt }}
           path: |
+            dist/download-edge-qa/standard-worker.txt
             dist/download-edge-qa/synthetic-corner.txt
             dist/download-edge-qa/outside-click-focus.txt
           if-no-files-found: ignore
@@ -224,10 +230,8 @@ jobs:
         run: |
           $app=Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser/NOIVARD.exe'
           ./scripts/page-find-smoke.ps1 -PreviewExe $app -InstalledDisposableRunner -ExpectedExeSha256 $env:EXPECTED_EXE_SHA256
-      - name: Check native translation consent with a non-forwarding loopback proxy
-        run: |
-          $app=Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser/NOIVARD.exe'
-          ./scripts/selection-translate-smoke.ps1 -PreviewExe $app -InstalledDisposableRunner -ExpectedExeSha256 $env:EXPECTED_EXE_SHA256
+      - name: Check native translation consent as a standard user behind a non-forwarding loopback proxy
+        run: ./scripts/selection-translation-standard.ps1
       - name: Check installed Guide native refusal without public navigation
         # Positive page/topmost/hotkey/foreground still need separate manual review.
         run: |

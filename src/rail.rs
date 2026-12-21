@@ -8,7 +8,8 @@ pub(super) fn shift_home(s: &mut Scene, dx: i32, (list, hits): (usize, usize)) {
             | Item::Image(r, _)
             | Item::Glyph(r, ..)
             | Item::Box(r, ..)
-            | Item::Text(r, ..) => r,
+            | Item::Text(r, ..)
+            | Item::SettingsText(r, ..) => r,
             #[cfg(windows)]
             Item::Favicon(r, ..) => r,
         };

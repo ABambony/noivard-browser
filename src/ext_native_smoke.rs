@@ -112,6 +112,26 @@ unsafe fn phase(e: &mut Engine, a: &App, f: &Fixture, index: u32, expected: &str
     KillTimer(0, timer);
     assert_eq!(last, title);
 }
+// The runtime may seed its own entries in an otherwise clean profile.
+fn assert_inventory(rows: &[Entry], baseline: &[Entry], fixture: Option<(Id, &str, bool)>) {
+    assert_eq!(rows.len(), baseline.len() + usize::from(fixture.is_some()));
+    for before in baseline {
+        let mut entries = rows.iter().filter(|row| row.id == before.id);
+        let after = entries.next().expect("baseline extension missing");
+        assert!(entries.next().is_none(), "duplicate baseline extension ID");
+        assert_eq!(after.name, before.name, "baseline extension label changed");
+        assert_eq!(after.enabled, before.enabled, "baseline extension state changed");
+    }
+    if let Some((id, name, enabled)) = fixture {
+        assert!(!baseline.iter().any(|row| row.id == id));
+        let mut entries = rows.iter().filter(|row| row.id == id);
+        let row = entries.next().expect("test extension missing");
+        assert!(entries.next().is_none(), "duplicate test extension ID");
+        assert_eq!(row.name, name);
+        assert_eq!(row.enabled, enabled);
+    }
+}
+
 #[test]
 #[ignore = "Native WebView2 Runtime and an adjacent x64 SDK loader are required"]
 fn local_extension_lifecycle_and_private_isolation() {
@@ -143,11 +163,10 @@ fn local_extension_lifecycle_and_private_isolation() {
         std::fs::create_dir(&dir).unwrap();
         let folder: PathBuf = dir.join("fixture");
         std::fs::create_dir(&folder).unwrap();
-        std::fs::write(
-            folder.join("manifest.json"),
-            include_bytes!("../tests/fixtures/local-extension/manifest.json"),
-        )
-        .unwrap();
+        let manifest = include_bytes!("../tests/fixtures/local-extension/manifest.json");
+        let metadata: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+        let name = metadata["name"].as_str().expect("fixture extension name");
+        std::fs::write(folder.join("manifest.json"), manifest).unwrap();
         std::fs::write(
             folder.join("marker.js"),
             include_bytes!("../tests/fixtures/local-extension/marker.js"),
@@ -155,27 +174,28 @@ fn local_extension_lifecycle_and_private_isolation() {
         .unwrap();
         let a = App::new(Prefs::default(), false, dir.clone());
         let mut e = Engine::new(w.0);
-        assert!(e.ext_list(&a).unwrap().is_empty());
-        // The fresh profile must accept an extension from the manager even before
-        // any real web tab exists (the first page is browser-owned Settings).
+        let baseline = e.ext_list(&a).expect("initial runtime inventory");
+        assert_inventory(&baseline, &baseline, None);
+        // Install from the manager before a real site tab exists. Track only the
+        // newly created fixture ID, never an extension seeded by the runtime.
         e.ext_add(&a, &folder).unwrap();
         let rows = e.ext_list(&a).unwrap();
-        assert_eq!(rows.len(), 1);
-        let id = rows[0].id;
-        assert!(rows[0].enabled);
+        let mut added = rows.iter().filter(|row| !baseline.iter().any(|before| before.id == row.id));
+        let id = added.next().expect("fixture did not create a new ID").id;
+        assert!(added.next().is_none(), "unexpected extra extension IDs");
+        let expected = |enabled| Some((id, name, enabled));
+        assert_inventory(&rows, &baseline, expected(true));
         phase(&mut e, &a, &fixture, 1, "present");
         e.ext_change(&a, id, Some(false)).unwrap();
-        assert!(!e.ext_list(&a).unwrap()[0].enabled);
+        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, expected(false));
         phase(&mut e, &a, &fixture, 2, "absent");
         // Restart while disabled: the disabled state must survive too.
         drop(e);
         let mut e = Engine::new(w.0);
-        let rows = e.ext_list(&a).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, id);
-        assert!(!rows[0].enabled);
+        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, expected(false));
         phase(&mut e, &a, &fixture, 3, "absent");
         e.ext_change(&a, id, Some(true)).unwrap();
+        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, expected(true));
         phase(&mut e, &a, &fixture, 7, "present");
         {
             let p = App::new(Prefs::default(), true, dir.clone());
@@ -185,13 +205,15 @@ fn local_extension_lifecycle_and_private_isolation() {
         }
         drop(e);
         let mut e = Engine::new(w.0);
-        let rows = e.ext_list(&a).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, id);
+        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, expected(true));
         phase(&mut e, &a, &fixture, 5, "present");
         e.ext_change(&a, id, None).unwrap();
-        assert!(e.ext_list(&a).unwrap().is_empty());
+        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, None);
         phase(&mut e, &a, &fixture, 6, "absent");
+        drop(e);
+        let mut e = Engine::new(w.0);
+        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, None);
+        phase(&mut e, &a, &fixture, 8, "absent");
         drop(e);
         drop(a);
         drop(fixture);

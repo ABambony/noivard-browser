@@ -24,7 +24,6 @@ public static class ServiceSmoke {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder cls,int size);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
-    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
     public static bool BelongsTo(IntPtr h,IntPtr owner) {return h!=IntPtr.Zero && (h==owner || GetAncestor(h,3)==owner);}
     public static string Title(IntPtr h) {
         var b=new StringBuilder(1024);UIntPtr length;
@@ -73,10 +72,10 @@ public static class ServiceSmoke {
             mouse_event(4,0,0,0,UIntPtr.Zero);
         } finally {if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
     }
-    public static void AllDownloads(IntPtr fly) {
-        var b=GetDlgItem(fly,30);
-        if(b==IntPtr.Zero || !IsWindowVisible(b) || !IsWindowEnabled(b) || Title(b)!="Все загрузки" ||
-            !PostMessage(b,0x00F5,IntPtr.Zero,IntPtr.Zero)) throw new Exception("Missing active All downloads button");
+    public static void AllDownloads(IntPtr owner,IntPtr fly) {
+        // This control has a stable native ID. Use its actual rectangle, not
+        // a fixed footer offset or BM_CLICK (which bypasses input routing).
+        ClickDownloadControl(owner,fly,30,"Все загрузки");
     }
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr h,IntPtr region);
@@ -354,7 +353,7 @@ public static class ServiceSmoke {
         Rect r;if(!GetClientRect(hwnd,out r) || r.R<=0 || r.B<=0)throw new Exception("Invalid capture bounds");
         return new int[]{r.R,r.B};
     }
-    public static void SetOptIn(IntPtr owner) {
+    public static void FilterServiceOverlay(IntPtr owner) {
         var field=GetDlgItem(owner,102);
         if(field==IntPtr.Zero || !IsWindowVisible(field)) throw new Exception("No settings search field");
         SendMessage(field,0xc,IntPtr.Zero,"Открывать служебные страницы поверх сайта");

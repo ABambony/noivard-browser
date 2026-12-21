@@ -23,6 +23,21 @@ pub(super) fn page_icon(page: usize) -> icons::Icon {
     }
 }
 
+const GROUP_WIDE: i32 = 1136;
+
+pub(super) fn canvas(a: &App) -> C {
+    crate::studio_theme::for_app(a).well
+}
+
+// Whole-tab controls align to the rail, not to the middle of the remaining
+// monitor. The smaller sheet retains centered, bounded placement.
+pub(super) fn workspace(w: i32, rail: i32, sheet: bool) -> (i32, i32) {
+    let pad = if sheet { 28 } else { (w / 55).clamp(15, 28) };
+    let width = (w - rail - pad - pad.max(25)).clamp(1, if sheet { 848 } else { GROUP_WIDE });
+    let x = if sheet { (w - width) / 2 } else { rail + pad };
+    (x, width)
+}
+
 // Center over the owner pane when it has room. In a narrow split, keep the
 // controls legible across the deck without changing either WebView's bounds.
 pub(super) fn window(a: &App, [x, mut y, w, mut h]: R, window_w: i32) -> R {
@@ -81,7 +96,8 @@ pub(super) fn place(s: &mut Scene, (start, hits): (usize, usize), bounds: R) {
             | Item::Image(r, ..)
             | Item::Glyph(r, ..)
             | Item::Box(r, ..)
-            | Item::Text(r, ..) => r,
+            | Item::Text(r, ..)
+            | Item::SettingsText(r, ..) => r,
             #[cfg(windows)]
             Item::Favicon(r, ..) => r,
         };

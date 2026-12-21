@@ -1,5 +1,7 @@
 //! Shared controls for settings, saved links and transfers.
 use super::*;
+#[path = "download_screen.rs"]
+mod download_screen;
 pub(super) fn card(s: &mut Scene, p: &Ink, [x, y, w, h]: R, k: f32) {
     s.rect(
         [x, y, w, h],
@@ -122,7 +124,7 @@ fn empty(s: &mut Scene, p: &Ink, [x, y, w, h]: R, ic: icons::Icon, title: &str, 
 }
 pub(super) fn library(s: &mut Scene, a: &App, [x, y, w, h]: R, page: usize, p: &Ink) {
     if page == DOWNLOADS {
-        return transfers(s, a, p, [x, y, w, h]);
+        return download_screen::render(s, a, [x,y,w,h], p);
     }
     let book = page == BOOK;
     if book && a.organizer.is_some() {
@@ -422,175 +424,4 @@ pub(super) fn library(s: &mut Scene, a: &App, [x, y, w, h]: R, page: usize, p: &
     }
     s.end_list(a, view)
 }
-fn transfers(s: &mut Scene, a: &App, p: &Ink, [x, y, w, h]: R) {
-    use downloads::{Command::*, State};
-    let clear = a.downloads.iter().any(|e| !e.active());
-    button(
-        s,
-        a,
-        p,
-        [x + w - 153, y, 108, 36],
-        Act::Do(14),
-        icons::FOLDER,
-        "Папка",
-        true,
-    );
-    if clear {
-        icon(
-            s,
-            a,
-            p,
-            [x + w - 196, y, 36, 36],
-            Act::Transfer(0, Clear),
-            icons::TRASH,
-            p.sub,
-        );
-    }
-    search(s, a, p, [x, y + 54, w - 160, 40]);
-    button(
-        s,
-        a,
-        p,
-        [x + w - 150, y + 54, 150, 40],
-        Act::TransferFilter,
-        icons::SLIDERS,
-        downloads::FILTERS[a.transfer_filter],
-        false,
-    );
-    let mut entries: Vec<_> = a
-        .downloads
-        .iter()
-        .filter(|e| e.matches(a.transfer_filter, &a.filter))
-        .collect();
-    entries.sort_by_key(|e| !e.active());
-    let range = [x, y + 108, w, h - 126];
-    if entries.is_empty() {
-        let filtered = a.transfer_filter != 0 || !a.filter.is_empty();
-        empty(
-            s,
-            p,
-            range,
-            icons::DOWNLOAD,
-            if filtered {
-                "Файлы не найдены"
-            } else {
-                "Пока нет загрузок"
-            },
-            if filtered {
-                "Измените фильтр или запрос"
-            } else if a.private {
-                "Список исчезнет при закрытии окна"
-            } else {
-                "Здесь появятся ваши файлы и ход загрузки"
-            },
-        );
-        return;
-    }
-    let view = s.begin_list(a, range, entries.len(), 96);
-    for (j, e) in entries.iter().skip(view.start).take(view.count).enumerate() {
-        let y = view.y + j as i32 * 96 + a.motion.row_offset(j);
-        let (main, extra) = e.actions();
-        let col = match e.state {
-            State::Running => p.accent,
-            State::Done => {
-                if a.prefs.v[5] == 1 {
-                    0x137057
-                } else {
-                    0x86dfb8
-                }
-            }
-            State::Error(_) => {
-                if a.prefs.v[5] == 1 {
-                    0xa52e47
-                } else {
-                    0xff9caf
-                }
-            }
-            _ => p.sub,
-        };
-        let copy = Act::CopyPath(e.id);
-        card(s, p, [x, y, w, 88], a.motion.heat(copy));
-        s.rect([x + 14, y + 20, 44, 44], 14, mix(p.panel, col, 0.12));
-        s.glyph(
-            x + 36,
-            y + 42,
-            22,
-            match e.state {
-                State::Paused => icons::PAUSE,
-                State::Done => icons::DONE,
-                _ => icons::DOWNLOAD,
-            },
-            col,
-        );
-        let name = e.path.rsplit(['/', '\\']).next().unwrap_or("");
-        s.text(
-            [x + 70, y + 10, w - 270, 24],
-            &clean(name),
-            15,
-            600,
-            p.fg,
-            false,
-        );
-        s.text(
-            [x + 70, y + 40, w - 84, 21],
-            &e.label(),
-            13,
-            400,
-            col,
-            false,
-        );
-        if e.active() && e.total > 0 {
-            let track = w - 87;
-            s.rect([x + 70, y + 68, track, 5], 2, p.line);
-            let done = (track as f32
-                * a.motion
-                    .fraction(e.id, (e.received as f32 / e.total as f32).min(1.)))
-            .round() as i32;
-            if done > 0 {
-                s.rect([x + 70, y + 68, done, 5], 2, col);
-            }
-        }
-        icon(
-            s,
-            a,
-            p,
-            [x + w - 193, y + 7, 29, 29],
-            copy,
-            icons::COPY,
-            p.sub,
-        );
-        if let Some(cmd) = main {
-            let (label, path) = match cmd {
-                Pause => ("Пауза", icons::PAUSE),
-                Resume => ("Продолжить", icons::PLAY),
-                _ => ("В папке", icons::FOLDER),
-            };
-            button(
-                s,
-                a,
-                p,
-                [x + w - 160, y + 6, 115, 31],
-                Act::Transfer(e.id, cmd),
-                path,
-                label,
-                false,
-            );
-        }
-        icon(
-            s,
-            a,
-            p,
-            [x + w - 40, y + 6, 30, 30],
-            Act::Transfer(e.id, extra),
-            if e.active() {
-                icons::CLOSE
-            } else {
-                icons::TRASH
-            },
-            p.sub,
-        );
-    }
-    s.end_list(a, view);
-}
-
 include!("bookmark_organizer_panel.rs");

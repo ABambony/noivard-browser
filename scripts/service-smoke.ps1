@@ -102,7 +102,7 @@ input.addEventListener('input',show); show()
         $owner=CurrentOwner
         $null=$shell.AppActivate($page.Id)
         $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner) } 'foreground browser'
-        [ServiceSmoke]::SetOptIn($owner)
+        [ServiceSmoke]::FilterServiceOverlay($owner)
         # Wait for the renderer to update filter results before pressing the first (and only) match.
         Start-Sleep -Milliseconds 450
         [ServiceSmoke]::SelectFirstSettingsResult($owner)
@@ -134,7 +134,9 @@ input.addEventListener('input',show); show()
         $null=WaitOwnerTitle $owner $after
         $edgeReport=$null
         if($env:EXPECTED_SOURCE){
-            $diag=(New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot '../dist/download-edge-qa') -Force).FullName
+            $diag=if($env:NOIVARD_SMOKE_DIAGNOSTICS){
+                (Get-Item -LiteralPath $env:NOIVARD_SMOKE_DIAGNOSTICS).FullName
+            }else{(New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot '../dist/download-edge-qa') -Force).FullName}
             $edgeReport=Join-Path $diag 'synthetic-corner.txt'
         }
         try {
@@ -154,8 +156,9 @@ input.addEventListener('input',show); show()
             Write-Host ([ServiceSmoke]::VerifyDownloadEdgeAfterClose($owner,$edgeProbe,$edgeReport))
         } catch {
             # Even an early capture/geometry failure gets a diagnostic, no raw pixels.
-            if($edgeReport -and !(Test-Path -LiteralPath $edgeReport)){
-                [IO.File]::WriteAllText($edgeReport,$_.Exception.Message)
+            if($edgeReport -and (!(Test-Path -LiteralPath $edgeReport) -or
+                (Get-Item -LiteralPath $edgeReport).Length -eq 0)){
+                [IO.File]::WriteAllText($edgeReport,'capture-unavailable')
             }
             throw
         }
@@ -222,16 +225,56 @@ input.addEventListener('input',show); show()
             }
             foreach($line in $trace){Write-Host $line}
         }
-        [ServiceSmoke]::AllDownloads($fly)
+        # The regular Downloads chevron always opens the quick flyout; its
+        # explicit full-list action follows the same opt-in as other services.
+        $null=Wait-ServiceState { [ServiceSmoke]::DownloadsFlyoutHasInput($owner,$fly) } 'active flyout for full Downloads overlay'
+        [ServiceSmoke]::AllDownloads($owner,$fly)
+        $downloadsCard=Wait-ServiceState {
+            $h=[ServiceSmoke]::Child($owner,$cardClass,'Служебное окно NOIVARD')
+            if($h -ne [IntPtr]::Zero -and [ServiceSmoke]::Title($owner) -like 'Загрузки*' -and [ServiceSmoke]::SearchVisible($owner)){$h}
+        } 'full Downloads overlay with the native search field'
+        Wait-StablyClosedFlyout $owner
+        [ServiceSmoke]::AssertCardAndWeb($owner,$downloadsCard)
+        SendToBrowser $owner '{ESC}'
+        $null=Wait-ServiceState { [ServiceSmoke]::Child($owner,$cardClass,$null) -eq [IntPtr]::Zero } 'dismissed Downloads overlay'
+        $null=WaitOwnerTitle $owner $expected
+        SendToBrowser $owner 'library'
+        $afterLibrary=$expected.Replace('outside —','outsidelibrary —')
+        if($afterLibrary -ceq $expected){throw 'The Downloads-overlay DOM checkpoint is malformed'}
+        $null=WaitOwnerTitle $owner $afterLibrary
+
+        # Turn the option off through the real Settings search/result. Retain
+        # the default full-list tab/session test instead of replacing it.
+        SendToBrowser $owner '^,'
+        $null=Wait-ServiceState {
+            [ServiceSmoke]::Child($owner,$cardClass,$null) -ne [IntPtr]::Zero -and
+            [ServiceSmoke]::SearchVisible($owner)
+        } 'Settings overlay search for disabling opt-in'
+        [ServiceSmoke]::FilterServiceOverlay($owner)
+        Start-Sleep -Milliseconds 450
+        [ServiceSmoke]::SelectFirstSettingsResult($owner)
+        $null=Wait-ServiceState { [IO.File]::ReadAllText($prefsFile).Contains("O`t49`t0`n") } 'persisted opt-out'
+        # Turning the option off promotes the current Settings overlay into
+        # a real tab; closing that tab must still leave the original WebView.
+        $null=WaitOwnerTitle $owner 'Основные — NOIVARD'
+        $null=Wait-ServiceState { [ServiceSmoke]::Child($owner,$cardClass,$null) -eq [IntPtr]::Zero } 'Settings promoted to a tab after disabling opt-in'
+        SendToBrowser $owner '^w'
+        $null=WaitOwnerTitle $owner $afterLibrary
+        [ServiceSmoke]::ClickDownloadsArrow($owner)
+        $fly=Wait-ServiceFlyout $owner
+        $null=Wait-ServiceState { [ServiceSmoke]::DownloadsFlyoutHasInput($owner,$fly) } 'active flyout for a full Downloads tab'
+        [ServiceSmoke]::AllDownloads($owner,$fly)
         $null=WaitOwnerTitle $owner 'Загрузки*'
-        if ([ServiceSmoke]::Child($owner,$cardClass,$null) -ne [IntPtr]::Zero) {throw 'All downloads opened as an overlay'}
+        Wait-StablyClosedFlyout $owner
+        if([ServiceSmoke]::Child($owner,$cardClass,$null) -ne [IntPtr]::Zero){throw 'All downloads with opt-in off did not open a tab'}
+        if(![ServiceSmoke]::SearchVisible($owner)){throw 'Full Downloads tab has no visible native search'}
         StopClean
         $rows=[IO.File]::ReadAllLines($prefsFile)
         $tabs=@($rows | Where-Object {$_ -cmatch '^(?:[TU]\t|N$)'})
         if ($rows -cnotcontains "A`t1" -or $tabs.Count -ne 2 -or !$tabs[0].EndsWith("`t$url") -or $tabs[1] -cne "U`tnoivard://downloads") {
             throw 'Overlay or flyout polluted the tab list, or All downloads did not create a real tab'
         }
-        Write-Host 'Verified service tabs, persisted opt-in, live WebView focus and explicit full Downloads tab'
+        Write-Host 'Verified service tabs, Downloads overlay and tab, persisted preference and live WebView focus'
     } finally {
         if ($null -ne $page -and !$page.HasExited) {$page.Kill();$null=$page.WaitForExit(10000)}
         [IO.File]::WriteAllBytes($prefsFile,$saved)

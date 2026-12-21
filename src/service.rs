@@ -87,10 +87,7 @@ impl App {
         };
         let current = self.tab().id;
         let origin = self.page_source().map(|t| t.id);
-        if self.prefs.v[OVERLAY_PREF] != 0
-            && page != DOWNLOADS
-            && service_page(&self.tab().link.url).is_none()
-        {
+        if self.prefs.v[OVERLAY_PREF] != 0 && service_page(&self.tab().link.url).is_none() {
             self.overlay_host = Some(current);
             return;
         }
@@ -156,6 +153,11 @@ mod tests {
         assert!(!a.service_overlay());
         a.select(0);
         assert_eq!(a.page, None);
+        a.open_panel(DOWNLOADS);
+        assert!(a.service_overlay());
+        assert_eq!(a.tab().link.url, "");
+        a.reset_surface();
+        a.prefs.v[OVERLAY_PREF] = 0;
         a.open_panel(DOWNLOADS);
         assert!(!a.service_overlay());
         assert_eq!(a.tab().link.url, "noivard://downloads");

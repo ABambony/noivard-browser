@@ -29,7 +29,7 @@ const GROUPS: [&[&str]; 7] = [
 ];
 fn group(i: usize) -> usize {
     match i {
-        2 | 3 | 27 | 49 | 10 | 31..=38 | 48 | 15 | 16 | 30 | 22..=25 => 1,
+        2 | 3 | 27 | 49 | 10 | 31..=38 | 48 | 15 | 16 | 30 | 22..=25 | SHOW_RAIL_BUTTON => 1,
         8 | 9 | 40..=47 | translate::PREF => 2,
         _ => 0,
     }
@@ -85,14 +85,18 @@ fn rows(a: &App, page: usize, query: &str) -> Vec<Row> {
         if (query.is_empty() && section != page) || (cfg!(feature = "preview") && i == 29) {
             continue;
         }
-        let value = choices
-            .get(a.prefs.v[i])
-            .copied()
-            .unwrap_or(if a.prefs.v[i] == 0 {
-                "Выключено"
-            } else {
-                "Включено"
-            });
+        let value = if i == 6 {
+            crate::studio_theme::theme_name(a.prefs.v[5] == 1, a.prefs.v[i])
+        } else {
+            choices
+                .get(a.prefs.v[i])
+                .copied()
+                .unwrap_or(if a.prefs.v[i] == 0 {
+                    "Выключено"
+                } else {
+                    "Включено"
+                })
+        };
         out.push(Row {
             section,
             group: group(i),
@@ -461,22 +465,22 @@ fn rows(a: &App, page: usize, query: &str) -> Vec<Row> {
 // light/dark theme, rather than using four illustrative fixed swatches.
 fn palette_picker(s: &mut Scene, a: &App, p: &Ink, [x, y, w, h]: R) {
     let cols = if w < 480 { 2 } else { 4 };
-    s.text(
+    s.settings_text(
         [x + 7, y + 2, w - 30, 27],
         "Палитра браузера",
         15,
-        500,
+        400,
         p.fg,
         false,
     );
-    s.text(
+    s.settings_text(
         [x + 7, y + 29, w - 20, 18],
         if a.prefs.wallpaper.is_empty() {
             "Вкладки, панели и фон новой вкладки"
         } else {
             "При выборе палитры своё изображение будет заменено"
         },
-        12,
+        13,
         400,
         p.sub,
         false,
@@ -517,16 +521,16 @@ fn palette_picker(s: &mut Scene, a: &App, p: &Ink, [x, y, w, h]: R) {
             s.rect([sx + 8, cy + 13, (sw / 7).max(4), 1], 0, colors.mark);
             s.rect([sx + 5, cy + 22, sw - 10, 5], 2, colors.well);
         }
-        s.text(
+        s.settings_text(
             [
                 l + 9,
                 cy + 34,
                 (bw - if chosen { 35 } else { 14 }).max(8),
                 23,
             ],
-            OPTS[6].2[i as usize],
-            12,
-            500,
+            crate::studio_theme::theme_name(a.prefs.v[5] == 1, i as usize),
+            13,
+            400,
             colors.text,
             false,
         );
@@ -536,6 +540,47 @@ fn palette_picker(s: &mut Scene, a: &App, p: &Ink, [x, y, w, h]: R) {
         s.hits.push((b, act));
     }
     s.rect([x + 1, y + h - 1, w - 2, 1], 0, mix(p.well, p.line, 0.63));
+}
+fn reference_appearance_order(act: Act) -> (usize, usize) {
+    match act {
+        Act::Set(6) => (0, 0),
+        Act::Set(5) => (0, 1),
+        Act::Set(i @ (8 | 9 | 43 | 44)) => (1, i),
+        Act::Set(i @ (40..=42 | 45..=47)) => (2, i),
+        Act::Set(i) => (3, i),
+        _ => (3, usize::MAX),
+    }
+}
+fn gallery_columns(w: i32) -> i32 {
+    (w / 116).clamp(2, 4)
+}
+
+// The miniature shows live NOIVARD color roles, not imitation theme images.
+fn gallery(s: &mut Scene, a: &App, p: &Ink, [x, y, w, _]: R) {
+    let cols = gallery_columns(w);
+    let step = (w / cols).min(116);
+    hub::icon(s, a, p, [x + w - 31, y - 34, 26, 26], Act::Set(6), icons::CHEVRON, p.sub);
+    for i in 0..4 {
+        let l = x + (i % cols) * step + 7;
+        let top = y + i / cols * 112 + 4;
+        let act = Act::Style(6, i as usize);
+        let colors = crate::studio_theme::for_mode(a.prefs.v[5] == 1, i as usize, a.private);
+        let selected = a.prefs.v[6] == i as usize && a.prefs.wallpaper.is_empty();
+        if selected {
+            s.rect([l - 4, top - 4, 88, 88], 19, p.fg);
+            s.rect([l - 2, top - 2, 84, 84], 17, p.panel);
+        }
+        s.rect([l, top, 80, 80], 15, mix(colors.line, p.accent, a.motion.heat(act) * 0.8));
+        s.rect([l + 1, top + 1, 78, 78], 14, colors.bg);
+        s.rect([l + 9, top + 22, 62, 48], 6, colors.panel);
+        s.rect([l + 9, top + 13, 32, 19], 5, colors.active);
+        s.rect([l + 13, top + 15, 13, 1], 0, colors.mark);
+        s.glyph(l + 62, top + 19, 12, icons::PLUS, colors.soft);
+        s.rect([l + 13, top + 31, 55, 9], 4, colors.well);
+        s.rect([l + 16, top + 49, 49, 15], 3, colors.active);
+        s.settings_text([l - 9, top + 84, 98, 23], crate::studio_theme::theme_name(a.prefs.v[5] == 1, i as usize), 14, if selected { 600 } else { 400 }, p.fg, true);
+        s.hits.push(([l - 4, top - 4, 88, 110], act));
+    }
 }
 // Controls should sit near their label even at 1920 DIP. Dividers and click
 // regions can span the panel, but the choice popup must follow the control.
@@ -576,15 +621,17 @@ struct Frame {
     close: R,
     compact: bool,
     sheet: bool,
+    reference: bool,
 }
 impl Frame {
     fn new(w: i32, h: i32, sheet: bool) -> Self {
         let compact = w < if sheet { 700 } else { 660 };
-        let gutter = if sheet || w < 750 { 12 } else { 28 };
+        let gutter = if sheet || w < 750 { 12 } else { 18 };
         let width = (w - 2 * gutter).clamp(1, 1268);
         let x = (w - width) / 2;
-        let strip = (!sheet && width >= 420).then_some([x, 7, width, 42]);
-        let top = if strip.is_some() { 60 } else { 10 };
+        let reference = !sheet && !compact && h >= 548;
+        let strip = (!sheet && width >= 420).then_some(if reference { [x, 27, width, 36] } else { [x, 7, width, 42] });
+        let top = if reference { 74 } else if strip.is_some() { 60 } else { 10 };
         let bottom = h - if sheet { 12 } else { 18 };
         let ht = (bottom - top).max(1);
         if compact {
@@ -599,6 +646,7 @@ impl Frame {
                 close: [x + width - 35, top + 6, 30, 30],
                 compact,
                 sheet,
+                reference,
             }
         } else {
             let rail = if sheet {
@@ -608,57 +656,61 @@ impl Frame {
             } else {
                 202
             };
-            let gap = if sheet { 8 } else { 10 };
+            let gap = 8;
             let close = if sheet {
                 [x + width - 41, top + 13, 30, 30]
+            } else if let Some([sx, sy, sw, sh]) = strip {
+                // Align with the content edge and the strip's painted center.
+                [sx + sw - TOP_CONTROL_HEIGHT, sy + (sh - TOP_CONTROL_HEIGHT) / 2,
+                    TOP_CONTROL_HEIGHT, TOP_CONTROL_HEIGHT]
             } else {
-                [x + width - 32, 13, 30, 30]
+                [x + width - 32, top + 13, 30, 30]
             };
             Self {
                 body: [x + rail + gap, top, width - rail - gap, ht],
-                search: [x + 12, top + 16, rail - 24, 35],
+                search: if reference { [x + 16, top + 16, rail - 32, 36] } else { [x + 12, top + 16, rail - 24, 35] },
                 nav: [x, top, rail, ht],
                 strip,
                 close,
                 compact,
                 sheet,
+                reference,
             }
         }
     }
 }
 
-const SERVICE_LINKS: [(usize, &str, i32); 5] = [
-    (BOOK, "Закладки", 84),
-    (HIST, "История", 79),
+const TOP_CONTROL_HEIGHT: i32 = 32;
+const SERVICE_LINKS: [(usize, &str, i32); 6] = [
+    (BOOK, "Закладки", 86),
     (DOWNLOADS, "Загрузки", 84),
+    (HIST, "История", 80),
     (EXTENSIONS, "Расширения", 108),
-    (GENERAL, "Настройки", 99),
+    (SHIELD, "Защита сайта", 103),
+    (GENERAL, "Настройки", 94),
 ];
-fn service_strip(s: &mut Scene, a: &App, p: &Ink, [x, y, w, h]: R, compact: bool) {
-    let available = w - if compact { 0 } else { 70 };
-    let width = 454.min(available);
+fn service_strip(s: &mut Scene, a: &App, p: &Ink, [x, y, w, h]: R, f: &Frame) {
+    let links = SERVICE_LINKS.iter().filter(|link| f.reference || link.0 != SHIELD);
+    let total: i32 = links.clone().map(|link| link.2).sum();
+    let width = total.min((w - if f.compact { 0 } else { 76 }).max(1));
     let mut offset = 0;
     let left = x + (w - width) / 2;
-    for (target, label, unit) in SERVICE_LINKS {
-        let l = left + offset * width / 454;
-        offset += unit;
-        let bw = left + offset * width / 454 - l;
-        let b = [l, y, bw, h];
-        // "Настройки" identifies the current destination, not a shortcut back to
-        // General. Sections stay browsable without spawning duplicate tabs.
-        if target == GENERAL {
-            s.text(b, label, 14, 600, p.fg, true);
-            s.rect([l + bw / 2 - 14, y + h - 3, 28, 2], 1, p.accent);
-        } else {
-            let act = Act::Panel(target);
-            s.text(
-                b,
-                label,
-                14,
-                400,
-                mix(p.sub, p.fg, a.motion.heat(act)),
-                true,
-            );
+    let top = y + (h - TOP_CONTROL_HEIGHT) / 2;
+    for &(target, label, units) in links {
+        let l = left + offset * width / total;
+        offset += units;
+        let bw = left + offset * width / total - l;
+        let b = [l + 2, top, bw - 4, TOP_CONTROL_HEIGHT];
+        let active = target == GENERAL;
+        let act = Act::Panel(target);
+        let heat = a.motion.heat(act);
+        if active || heat > 0. {
+            s.rect(b, 10, mix(p.panel, p.line, if active { 0.29 } else { 0.15 * heat }));
+        }
+        let color = if active { p.fg } else { mix(p.sub, p.fg, heat) };
+        s.settings_text(b, label, if f.compact { 14 } else { 15 },
+            if active { 600 } else { 400 }, color, true);
+        if !active {
             s.hits.push((b, act));
         }
     }
@@ -684,10 +736,10 @@ fn section_nav(s: &mut Scene, a: &App, p: &Ink, f: &Frame, page: usize, lit: C) 
             if i == page || a.motion.heat(act) > 0. {
                 s.rect(b, 7, if i == page { lit } else { p.panel });
             }
-            s.text(
+            s.settings_text(
                 b,
                 name,
-                12,
+                13,
                 if i == page { 600 } else { 400 },
                 if i == page { p.fg } else { p.sub },
                 true,
@@ -695,32 +747,33 @@ fn section_nav(s: &mut Scene, a: &App, p: &Ink, f: &Frame, page: usize, lit: C) 
             s.hits.push((b, act));
         }
     } else {
-        s.rect(f.nav, 12, p.panel);
-        let start = y + 68;
-        let step = ((h - 78) / 7).clamp(25, 40);
+        s.rect(f.nav, if f.reference { 12 } else if f.sheet { 11 } else { 5 }, p.panel);
+        if f.reference {
+            s.rect([x + 16, y + 63, w - 32, 1], 0, mix(p.panel, p.line, 0.66));
+        }
+        let start = y + if f.reference { 76 } else { 68 };
+        let step = if f.reference { 34 } else { ((h - 78) / 7).clamp(25, 40) };
+        let inset = if f.reference { 16 } else { 8 };
+        let item_h = if f.reference { step } else { step - 2 };
         let pos = |i: usize| (i <= ABOUT).then_some(start + i as i32 * step);
         let mark = a.motion.nav_y(pos(page).unwrap(), pos);
-        s.rect([x + 8, mark, w - 16, step - 2], 8, lit);
+        s.rect([x + inset, mark, w - inset * 2, item_h], 8, lit);
         for (i, name) in NAMES.iter().enumerate() {
             let yy = start + i as i32 * step;
-            let b = [x + 8, yy, w - 16, step - 2];
+            let b = [x + inset, yy, w - inset * 2, item_h];
             let act = Act::Panel(i);
             let k = a.motion.heat(act);
             if i != page && k > 0. {
                 s.rect(b, 8, mix(p.panel, lit, k * 0.75));
             }
             let col = if i == page { p.fg } else { p.sub };
-            s.glyph(
-                x + 27,
-                yy + (step - 2) / 2,
-                16,
-                page_icon(i),
-                if i == page { p.accent } else { col },
-            );
-            s.text(
-                [x + 47, yy, w - 55, step - 2],
+            if !f.reference {
+                s.glyph(x + 27, yy + item_h / 2, 16, page_icon(i), if i == page { p.accent } else { col });
+            }
+            s.settings_text(
+                [x + if f.reference { 32 } else { 47 }, yy, w - 55, item_h],
                 name,
-                14,
+                15,
                 if i == page { 600 } else { 400 },
                 col,
                 false,
@@ -750,9 +803,9 @@ fn settings_search(s: &mut Scene, a: &App, p: &Ink, b: R) {
     s.field = Some((
         [
             x + 31,
-            y + (h - 22) / 2,
+            y + (h - 24) / 2,
             w - if clear { 63 } else { 39 },
-            22,
+            24,
         ],
         bg,
         p.fg,
@@ -772,13 +825,12 @@ fn settings_search(s: &mut Scene, a: &App, p: &Ink, b: R) {
 pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usize, sheet: bool) {
     let f = Frame::new(w, h, sheet);
     let theme = crate::studio_theme::for_app(a);
+    let black = f.reference && a.prefs.v[5] == 0 && a.prefs.v[6] == 2 && !a.private;
+    let graphite = Ink { panel: 0x181818, well: 0x3d3d3d, line: 0x393939, fg: p.fg, sub: p.sub, accent: p.accent, on: p.on };
+    let p = if black { &graphite } else { p };
     let bg = p.panel;
-    let canvas = if a.prefs.v[5] == 1 {
-        theme.bg
-    } else {
-        theme.well
-    };
-    let lit = mix(bg, p.accent, if a.prefs.v[5] == 1 { 0.16 } else { 0.15 });
+    let canvas = if black { 0x000000 } else { service_layout::canvas(a) };
+    let lit = if black { 0x3e3e3e } else { mix(bg, p.accent, if a.prefs.v[5] == 1 { 0.16 } else { 0.15 }) };
     s.list.push(Item::Clip([0, 0, w, h]));
     s.rect(
         [0, 0, w, h],
@@ -789,33 +841,36 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
         s.rect([1, 1, w - 2, h - 2], 12, canvas);
     }
     if let Some(b) = f.strip {
-        service_strip(s, a, p, b, f.compact);
+        service_strip(s, a, p, b, &f);
     }
     section_nav(s, a, p, &f, page, lit);
     settings_search(s, a, p, f.search);
-    let [cx, cy, cw, ch] = f.body;
-    s.rect(f.body, 12, bg);
+    let [cx, mut cy, cw, mut ch] = f.body;
+    let inset = if f.compact || cw < 440 { 12 } else if sheet { 20 } else if f.reference { 36 } else { 28 };
+    if f.reference && page == LOOK && a.filter.trim().is_empty() {
+        s.rect([cx, cy, cw, 85], 12, bg);
+        s.settings_text([cx + inset, cy + 15, cw - inset * 2, 35], "Настройки", 20, 600, p.fg, false);
+        s.rect([cx + inset, cy + 63, cw - inset * 2, 1], 0, mix(bg, p.line, 0.75));
+        cy += 93;
+        ch -= 93;
+    }
+    s.rect([cx, cy, cw, ch], if f.reference { 12 } else if sheet { 11 } else { 5 }, bg);
     hub::icon(s, a, p, f.close, Act::Dismiss, icons::CLOSE, p.sub);
-    let inset = if f.compact || cw < 440 {
-        12
-    } else if sheet {
-        20
-    } else {
-        28
-    };
     // Leave the scroll thumb in the panel's own trailing gutter, not in a row.
     let bx = cx + inset;
     let bw = (cw - inset - inset.max(24)).max(48);
     let q = !a.filter.trim().is_empty();
-    let vs = rows(a, page, a.filter.trim());
+    let mut vs = rows(a, page, a.filter.trim());
+    let gallery_tab = f.reference && page == LOOK && !q;
+    if gallery_tab { vs.sort_by_key(|r| reference_appearance_order(r.act)); }
     let hint = if q {
         format!("Совпадений: {}", vs.len())
     } else {
         INTRO[page].into()
     };
     let pad = if f.compact || f.sheet { 10 } else { 19 };
-    let title_h = if f.compact || f.sheet { 29 } else { 35 };
-    s.text(
+    let title_h = if f.reference { 32 } else if f.compact || f.sheet { 29 } else { 35 };
+    s.settings_text(
         [
             bx,
             cy + pad,
@@ -827,22 +882,22 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
         } else {
             NAMES[page]
         },
-        if f.compact || f.sheet { 21 } else { 25 },
+        if f.reference { 20 } else if f.compact || f.sheet { 21 } else { 26 },
         600,
         p.fg,
         false,
     );
-    let have_hint = ch > 260 || !f.compact;
+    let have_hint = q || (!f.reference && (ch > 260 || !f.compact));
     let tail = cy + pad + title_h;
     if have_hint {
-        s.text([bx, tail, bw, 21], &hint, 13, 400, p.sub, false);
+        s.settings_text([bx, tail, bw, 21], &hint, 13, 400, p.sub, false);
     }
-    let y = tail + if have_hint { 32 } else { 7 };
+    let y = tail + if f.reference && !q { 15 } else if have_hint { 32 } else { 7 };
     s.rect([bx, y - 1, bw, 1], 0, mix(bg, p.line, 0.7));
     let bottom = (cy + ch - 12).max(y + 1);
     if vs.is_empty() {
-        s.text([bx, y + 22, bw, 26], "Совпадений нет", 18, 600, p.fg, false);
-        s.text(
+        s.settings_text([bx, y + 22, bw, 26], "Совпадений нет", 18, 600, p.fg, false);
+        s.settings_text(
             [bx, y + 49, bw, 21],
             "Попробуйте название настройки или действия.",
             13,
@@ -852,7 +907,7 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
         );
         let b = [bx, y + 81, bw.min(173), 34];
         s.rect(b, 9, lit);
-        s.text(b, "Очистить поиск", 13, 600, p.fg, true);
+        s.settings_text(b, "Очистить поиск", 13, 600, p.fg, true);
         s.hits.push((b, Act::ClearFilter));
         s.list.push(Item::EndClip);
         return;
@@ -863,21 +918,29 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
     for r in &vs {
         let g = if q {
             NAMES[r.section]
+        } else if gallery_tab {
+            ["Цветовая схема", "Вид новой вкладки", "Ярлыки и фон", "Панель браузера"][reference_appearance_order(r.act).0]
         } else {
             GROUPS[r.section][r.group]
         };
         if last != Some(g) {
-            let heading = if last.is_none() { 34 } else { 44 };
+            let heading = if gallery_tab { if last.is_none() { 53 } else { 45 } } else if last.is_none() { 34 } else { 44 };
             entries.push((total, heading, Some(g), r));
             total += heading;
             last = Some(g)
         }
-        let ht = if !q && r.act == Act::Set(6) {
+        let checkbox = f.reference && !q && matches!(r.act, Act::Set(i) if OPTS[i].2.is_empty());
+        let ht = if gallery_tab && r.act == Act::Set(6) {
+            let cols = gallery_columns(bw);
+            ((4 + cols - 1) / cols) * 112 + 11
+        } else if !q && r.act == Act::Set(6) {
             if bw < 480 {
                 196
             } else {
                 128
             }
+        } else if checkbox {
+            32
         } else {
             rh(r, bw)
         };
@@ -901,8 +964,8 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
             continue;
         }
         if let Some(name) = g {
-            s.text(
-                [bx + 7, yy + ht - 31, bw - 10, 31],
+            s.settings_text(
+                [bx + if f.reference {0} else {7}, yy + ht - 31, bw - 10, 31],
                 name,
                 15,
                 600,
@@ -912,7 +975,8 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
             continue;
         }
         if !q && r.act == Act::Set(6) {
-            palette_picker(s, a, p, [bx, yy, bw, ht]);
+            if gallery_tab { gallery(s, a, p, [bx, yy, bw, ht]); }
+            else { palette_picker(s, a, p, [bx, yy, bw, ht]); }
             continue;
         }
         let act = r.act;
@@ -931,6 +995,20 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
                 s.rect([bx, yy + 2, bw, ht - 4], 9, mix(bg, theme.hover, k));
             }
             s.hits.push(([bx, yy, bw, ht], act));
+        }
+        if let Act::Set(i) = act {
+            if f.reference && !q && OPTS[i].2.is_empty() {
+                let t = a.motion.toggle(i, a.prefs.v[i] != 0);
+                let tick = if black { 0xe8e8e8 } else { p.accent };
+                let b = [bx, yy + (ht - 19) / 2, 19, 19];
+                s.rect(b, 4, mix(p.line, tick, t));
+                s.rect([b[0] + 1, b[1] + 1, 17, 17], 3, mix(bg, tick, t));
+                if t > 0. {
+                    s.glyph(b[0] + 9, b[1] + 9, 14, icons::CHECK, mix(tick, if black { 0x111111 } else { p.on }, t));
+                }
+                s.settings_text([bx + 28, yy, bw - 32, ht], &r.name, 15, 400, p.fg, false);
+                continue;
+            }
         }
         s.rect([bx + 1, yy + ht - 1, bw - 2, 1], 0, mix(bg, p.line, 0.63));
         let compact = bw < 500;
@@ -958,20 +1036,20 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
             (reading_width(bw) - cw - 18).max(24)
         };
         if stack {
-            s.text([x, yy + 4, avail, 26], &r.name, 15, 500, p.fg, false);
-            s.text([x, yy + 31, bw - 35, 21], &r.value, 14, 400, p.sub, false);
+            s.settings_text([x, yy + 4, avail, 26], &r.name, 15, 400, p.fg, false);
+            s.settings_text([x, yy + 31, bw - 35, 21], &r.value, 14, 400, p.sub, false);
         } else if compact {
             if let Some((one, two)) = service_layout::split_label(&r.name, avail) {
-                s.text([x, cy - 21, avail, 20], one, 14, 500, p.fg, false);
-                s.text([x, cy - 1, avail, 22], two, 14, 500, p.fg, false)
+                s.settings_text([x, cy - 21, avail, 20], one, 14, 400, p.fg, false);
+                s.settings_text([x, cy - 1, avail, 22], two, 14, 400, p.fg, false)
             } else {
-                s.text([x, cy - 14, avail, 28], &r.name, 14, 500, p.fg, false)
+                s.settings_text([x, cy - 14, avail, 28], &r.name, 14, 400, p.fg, false)
             }
         } else if !q && !r.hint.is_empty() {
-            s.text([x, yy + 4, avail, 25], &r.name, 15, 500, p.fg, false);
-            s.text([x, yy + 29, avail, 20], &r.hint, 12, 400, p.sub, false)
+            s.settings_text([x, yy + 4, avail, 25], &r.name, 15, 400, p.fg, false);
+            s.settings_text([x, yy + 29, avail, 20], &r.hint, 13, 400, p.sub, false)
         } else {
-            s.text([x, cy - 15, avail, 30], &r.name, 15, 500, p.fg, false)
+            s.settings_text([x, cy - 15, avail, 30], &r.name, 15, 400, p.fg, false)
         }
         let right = bx + reading_width(bw) - 7;
         if toggle {
@@ -993,11 +1071,11 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
                 mix(p.sub, p.on, t),
             );
             if game {
-                s.text(
+                s.settings_text(
                     [bx - 61, cy - 12, 54, 24],
                     &r.value,
                     12,
-                    500,
+                    400,
                     mix(p.sub, p.accent, t),
                     false,
                 );
@@ -1007,11 +1085,11 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
                 let c = [right - cw, cy - 16, cw, 32];
                 s.rect(c, 9, mix(bg, p.line, 0.85));
                 s.rect([c[0] + 1, c[1] + 1, cw - 2, 30], 8, p.well);
-                s.text(
+                s.settings_text(
                     [c[0] + 12, c[1], cw - 40, 32],
                     &r.value,
                     14,
-                    500,
+                    400,
                     p.fg,
                     false,
                 );
@@ -1021,11 +1099,11 @@ pub(super) fn render(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, page: usiz
             }
         } else {
             if !stack && !r.value.is_empty() {
-                s.text(
+                s.settings_text(
                     [right - cw, yy, cw - if live { 20 } else { 0 }, ht],
                     &r.value,
                     13,
-                    500,
+                    400,
                     p.sub,
                     false,
                 )
@@ -1078,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_workspace_stays_centered_and_search_never_scrolls_with_preferences() {
+    fn centered_workspace_keeps_search_and_sidebar_stationary() {
         for w in [760, 1024, 1280, 1600, 1920] {
             let mut a = app();
             a.open_panel(GENERAL);
@@ -1086,8 +1164,9 @@ mod tests {
             let [nx, _, nw, _] = f.nav;
             let [cx, _, cw, _] = f.body;
             assert!(nx + nw < cx);
+            assert_eq!(cx - nx - nw, 8);
             assert!((nx - (w - cx - cw)).abs() <= 1);
-            assert!(cw + nw <= 1268);
+            assert!(cw + nw + 8 <= 1268 && cx + cw < w);
             let first = super::super::render(&a, w, 900);
             let (field, _, _) = first.field.unwrap();
             assert!(field[0] >= nx && field[0] + field[2] <= nx + nw);
@@ -1108,6 +1187,77 @@ mod tests {
         }
     }
     #[test]
+    fn desktop_reference_preserves_native_targets_in_graphite_and_sage() {
+        let (w, h) = (1920,1080);
+        let mut a = app();
+        a.open_panel(LOOK);
+        for light in [0, 1] {
+            a.prefs.v[5] = light;
+            let f = Frame::new(w, h - a.top(), false);
+            assert!(f.reference);
+            assert_eq!((f.nav[0],f.nav[2],f.body[0],f.body[2]),(326,232,566,1028));
+            assert_eq!((f.search[0],f.search[2],f.search[3]),(342,200,36));
+            let s = super::super::render(&a,w,h);
+            assert!(s.service_window.is_none());
+            for i in 0..4 {
+                let act = Act::Style(6,i);
+                let (r,_) = s.hits.iter().find(|(_, candidate)| *candidate == act).unwrap();
+                assert_eq!(r[2],88);
+                assert_eq!(s.hits[s.hit(r[0]+r[2]/2,r[1]+r[3]/2) as usize].1,act);
+            }
+            for key in [8,9,43,44] {
+                let (r, _) = s.hits.iter().find(|(_,v)| *v == Act::Set(key)).unwrap();
+                assert_eq!(r[3],32);
+            }
+            assert!(s.list.iter().any(|i| matches!(i, Item::SettingsText(_, label,..) if label == if light == 0 { "Графит" } else { "Шалфей" })));
+        }
+        let mut overlay = app();
+        overlay.prefs.v[service::OVERLAY_PREF] = 1;
+        overlay.open_panel(LOOK);
+        assert!(super::super::render(&overlay,w,h).service_window.is_some());
+    }
+    #[test]
+    fn service_links_and_close_share_a_single_painted_row() {
+        let mut a = app();
+        a.open_panel(LOOK);
+        for (width, height) in [(660, 520), (800, 700), (1920, 1080)] {
+            let f = Frame::new(width, height - a.top(), false);
+            let [sx, sy, sw, sh] = f.strip.unwrap();
+            let mid = sy + a.top() + sh / 2;
+            let scene = super::super::render(&a, width, height);
+            let close = scene.hits.iter()
+                .find(|(r, act)| *act == Act::Dismiss && r[1] + r[3] / 2 == mid)
+                .unwrap().0;
+            assert_eq!(close[0] + close[2], sx + sw);
+            assert_eq!(close[2], TOP_CONTROL_HEIGHT);
+            assert_eq!(close[3], TOP_CONTROL_HEIGHT);
+            assert!(scene.list.iter().any(|item| matches!(item, Item::Glyph(r, ..)
+                if r[0] + r[2] / 2 == close[0] + close[2] / 2 && r[1] + r[3] / 2 == mid)));
+            let links: Vec<_> = SERVICE_LINKS.iter().filter(|link| f.reference || link.0 != SHIELD)
+                .map(|&(target, label, _)| {
+                    let (r, size, weight) = scene.list.iter().find_map(|item| match item {
+                        Item::SettingsText(r, t, size, weight, _, true) if t == label =>
+                            Some((*r, *size, *weight)),
+                        _ => None
+                    }).unwrap();
+                    assert_eq!(r[1] + r[3] / 2, mid);
+                    assert_eq!(r[3], TOP_CONTROL_HEIGHT);
+                    assert_eq!(size, 15);
+                    assert_eq!(weight, if target == GENERAL { 600 } else { 400 });
+                    if target != GENERAL {
+                        assert_eq!(scene.hits[scene.hit(r[0] + r[2] / 2, mid) as usize].1,
+                            Act::Panel(target));
+                    }
+                    r
+                }).collect();
+            assert!(links.windows(2).all(|pair| pair[0][0] + pair[0][2] < pair[1][0]));
+            let right = links.last().unwrap()[0] + links.last().unwrap()[2];
+            assert!(right < close[0]);
+            assert!((links[0][0] + right - (2 * sx + sw)).abs() <= 1);
+        }
+    }
+
+    #[test]
     fn preference_picker_anchor_remains_next_to_the_painted_value_on_wide_displays() {
         for w in [1100, 1920] {
             let mut a = app();
@@ -1125,7 +1275,7 @@ mod tests {
                 .list
                 .iter()
                 .find_map(|item| match item {
-                    Item::Text(r, t, ..) if t == "Google" && r[1] > a.top() => Some(*r),
+                    Item::SettingsText(r, t, ..) if t == "Google" && r[1] > a.top() => Some(*r),
                     _ => None,
                 })
                 .unwrap();
@@ -1177,7 +1327,7 @@ mod tests {
                     let hit = sc.hit(x + width / 2, y + height / 2);
                     assert_eq!(sc.hits[hit as usize].1, GAME);
                     assert_eq!(sc.setting_keys[sc.step_setting(None, true, 0).unwrap().0].0, GAME);
-                    assert!(sc.list.iter().any(|item| matches!(item, Item::Text(_, label, ..) if label == expected)));
+                    assert!(sc.list.iter().any(|item| matches!(item, Item::SettingsText(_, label, ..) if label == expected)));
                     assert_eq!(a.service_overlay(), sheet);
                 };
                 assert_eq!(rows(&a, SMART, "игровой режим")[0].act, GAME);

@@ -338,7 +338,9 @@ fn dp(x: i32) -> i32 {
     SCALE.with(|s| x * 96 / s.get())
 }
 unsafe fn font(size: i32, weight: i32) -> H {
-    let cut = crate::typography::Cut::for_dip(size);
+    font_in(crate::typography::Cut::for_dip(size), size, weight)
+}
+unsafe fn font_in(cut: crate::typography::Cut, size: i32, weight: i32) -> H {
     let pixels = px(size);
     FONTS.with(|m| {
         *m.borrow_mut()
@@ -392,9 +394,19 @@ unsafe fn draw_items_at(d: H, items: &[Item], origin_x: i32, origin_y: i32) {
                     RoundRect(d, xp(*x), yp(*y), xp(x + w), yp(y + b), rr, rr);
                 }
             }
-            Item::Text([x, y, w, b], v, z, wt, col, center) => {
-                SelectObject(d, font(*z, *wt));
-                if graphics::label(d, [xp(*x), yp(*y), px(*w), px(*b)], v, *col, *center) {
+            Item::Text([x, y, w, b], v, z, wt, col, center)
+            | Item::SettingsText([x, y, w, b], v, z, wt, col, center) => {
+                let settings = matches!(item, Item::SettingsText(..));
+                let face = if settings {
+                    font_in(crate::typography::Cut::Settings, *z, *wt)
+                } else {
+                    font(*z, *wt)
+                };
+                SelectObject(d, face);
+                // Keep the selected native face and hinted DIP-to-pixel metrics.
+                // GdipCreateFontFromDC can remap named weights to GDI+ family styles.
+                if !settings && graphics::label(d, [xp(*x), yp(*y), px(*w), px(*b)], v, *col, *center)
+                {
                     continue;
                 }
                 SetTextColor(d, rgb(*col));
@@ -1327,21 +1339,12 @@ impl Frame {
                     set(e, &a.tab().link.url);
                 }
                 CUES.with(|c| c.borrow_mut()[i] = cue);
-                SendMessageW(
-                    e,
-                    0x30,
-                    font(
-                        if i == 0 {
-                            14
-                        } else if mode == 101 {
-                            16
-                        } else {
-                            14
-                        },
-                        400,
-                    ),
-                    0,
-                );
+                let edit_font = if i == 1 && mode <= ABOUT {
+                    font_in(crate::typography::Cut::Settings, 15, 400)
+                } else {
+                    font(if mode == 101 { 16 } else { 14 }, 400)
+                };
+                SendMessageW(e, 0x30, edit_font, 0);
                 SetWindowPos(e, 0, px(x), px(y), px(ww), px(hh), 0x54);
                 InvalidateRect(e, std::ptr::null(), 1);
             } else {
@@ -2792,14 +2795,9 @@ impl Frame {
                     a.scroll = 0;
                 }
             }
-            Act::TransferFilter => {
-                let v = choose(
-                    h,
-                    &downloads::FILTERS,
-                    Some((usize::MAX, a.transfer_filter)),
-                );
-                if v >= 0 {
-                    a.transfer_filter = v as usize;
+            Act::SelectTransferFilter(v) => {
+                if a.page == Some(DOWNLOADS) && v < downloads::FILTERS.len() {
+                    a.transfer_filter = v;
                     a.scroll = 0;
                 }
             }
@@ -2898,7 +2896,7 @@ impl Frame {
             }
             Act::Set(i) => {
                 popup::sync_theme(a);
-                let opts = OPTS[i].2;
+                let opts = if i == 6 { &crate::studio_theme::theme_names(a.prefs.v[5] == 1)[..] } else { OPTS[i].2 };
                 let v = if opts.is_empty() {
                     1 - a.prefs.v[i]
                 } else {
@@ -3383,7 +3381,7 @@ impl Frame {
                             | Act::ClearFilter
                             | Act::FocusFilter
                             | Act::SortLinks(_)
-                            | Act::TransferFilter
+                            | Act::SelectTransferFilter(_)
                             | Act::CopyPath(_)
                             | Act::CopyLink(..)
                             | Act::Set(_)
@@ -3409,7 +3407,7 @@ impl Frame {
                                 | Act::ClearFilter
                                 | Act::FocusFilter
                                 | Act::SortLinks(_)
-                                | Act::TransferFilter
+                                | Act::SelectTransferFilter(_)
                                 | Act::CopyPath(_)
                                 | Act::CopyLink(..)
                                 | Act::RailScroll(_)
@@ -3680,7 +3678,7 @@ impl Frame {
                         GetWindowRect(self.h, &mut rc);
                         if dp(pt.x - rc.l) < a.rail(dp(rc.r - rc.l)) && dp(pt.y - rc.t) > a.top() {
                             signal(Event::Key(Act::RailScroll(d * 2)));
-                        } else if dp(pt.y - rc.t) < 40 {
+                        } else if dp(pt.y - rc.t) < chrome::metrics(a).strip {
                             signal(Event::Key(Act::Tab(if d < 0 {
                                 usize::MAX - 1
                             } else {
@@ -3773,6 +3771,11 @@ impl Frame {
                             continue;
                         };
                         match act {
+                            Act::Set(VERTICAL) if m == 0x204 && y < a.top() => {
+                                if menu(self.h, &["Скрыть кнопку вертикальных вкладок"]) == 0 {
+                                    signal(Event::Key(Act::Set(SHOW_RAIL_BUTTON)));
+                                }
+                            }
                             Act::CopyAddress => signal(Event::Key(Act::CopyClean)),
                             Act::AddressFocus | Act::ClearAddress => {
                                 signal(Event::EditMenu(self.ed[0]))

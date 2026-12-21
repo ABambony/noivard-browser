@@ -40,7 +40,7 @@ impl App {
         // When moving right keep as many earlier tabs on screen as will fit.
         if self.at >= self.first + self.capacity(w, h) {
             self.first = self.at.saturating_add(1).saturating_sub(
-                ((w - if self.private { 378 } else { 286 }).max(104) / 104) as usize,
+                (ui::chrome::space(self, w) / 104) as usize,
             );
         }
         let end = self.first + self.capacity(w, h);

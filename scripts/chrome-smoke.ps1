@@ -22,6 +22,7 @@ public class ChromeWindow {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,string text);
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
  [DllImport("user32.dll")] static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Rect rect,uint count);
+ [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
  public static int EditTop(IntPtr h,int id) {
    Rect r; if(!GetWindowRect(GetDlgItem(h,id),out r)) throw new Exception("Missing edit rectangle");
    MapWindowPoints(IntPtr.Zero,h,ref r,2); return (int)Math.Round(r.y*96.0/GetDpiForWindow(h));
@@ -37,11 +38,45 @@ public class ChromeWindow {
   IntPtr p=(IntPtr)(((int)(y*s)<<16)|(int)(x*s));
   PostMessage(h,0x201,(IntPtr)1,p);PostMessage(h,0x202,IntPtr.Zero,p);
  }
- public static void CloseSecondTab(IntPtr h,int width) {
-  int tabWidth=Math.Min(245,(width-286)/2);
-  double s=GetDpiForWindow(h)/96.0;
-  IntPtr pt=(IntPtr)(((int)(22*s)<<16)|(int)((48+tabWidth*1.5)*s));
-  PostMessage(h,0x207,(IntPtr)16,pt);PostMessage(h,0x208,IntPtr.Zero,pt);
+ public static void ClickBrowserMenu(IntPtr h) {
+  var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+  try {
+   Rect client,edit;
+   var address=GetDlgItem(h,101);
+   if(address==IntPtr.Zero || !GetClientRect(h,out client) || !GetWindowRect(address,out edit) || edit.h<=edit.y)
+    throw new Exception("Missing address/toolbar rectangle");
+   // The address EDIT and the menu share the same vertical centre. Reading
+   // it after layout keeps this click valid when the strip/toolbar gap changes.
+   MapWindowPoints(IntPtr.Zero,h,ref edit,2);
+   uint dpi=GetDpiForWindow(h); if(dpi==0)throw new Exception("Missing toolbar DPI");
+   int x=client.w-(int)((27*dpi+48)/96),y=(edit.y+edit.h)/2;
+   if(x<0 || y<0 || y>=client.h)throw new Exception("Toolbar resolved outside the client");
+   var pt=(IntPtr)((y<<16)|x);
+   if(!PostMessage(h,0x201,(IntPtr)1,pt) || !PostMessage(h,0x202,IntPtr.Zero,pt))
+    throw new Exception("Could not dispatch the browser menu click");
+  } finally {if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+ }
+ public static int SecondTabPoint(int deviceWidth,uint dpi,bool railButtonVisible,bool compact) {
+  if(dpi==0)throw new Exception("Missing tab-strip DPI");
+  int width=(int)((long)deviceWidth*96/dpi);
+  // This fixture has exactly two unpinned horizontal tabs. The left slot is
+  // reclaimed when the optional vertical-tabs control is hidden.
+  int first=railButtonVisible?48:8;
+  int free=width-238-first;
+  if(free<208)throw new Exception("Chrome smoke needs both tabs visible");
+  int tabWidth=Math.Min(245,free/2);
+  int x=first+tabWidth+tabWidth/2;
+  int y=compact?18:24;
+  return ((int)((y*dpi+48)/96)<<16)|(int)((x*dpi+48)/96);
+ }
+ public static void CloseSecondTab(IntPtr h,bool railButtonVisible,bool compact) {
+  var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+  try {
+   Rect client;if(!GetClientRect(h,out client))throw new Exception("Missing tab-strip rectangle");
+   var pt=(IntPtr)SecondTabPoint(client.w,GetDpiForWindow(h),railButtonVisible,compact);
+   if(!PostMessage(h,0x207,(IntPtr)16,pt) || !PostMessage(h,0x208,IntPtr.Zero,pt))
+    throw new Exception("Could not dispatch the fixture middle-click");
+  } finally {if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
  }
  public static void Key(IntPtr h,int key){PostMessage(h,0x100,(IntPtr)key,IntPtr.Zero);}
 }
@@ -107,14 +142,14 @@ try {
  [ChromeWindow+Rect]$r=New-Object ChromeWindow+Rect
  [void][ChromeWindow]::GetClientRect($window,[ref]$r)
  $width=[int]($r.w*96/[ChromeWindow]::GetDpiForWindow($window))
- [ChromeWindow]::Click($window,($width-27),([ChromeWindow]::EditTop($window,101)+9))
+ [ChromeWindow]::ClickBrowserMenu($window)
  $popup=Wait-Popup
  if(([ChromeWindow]::Style($window,-16).ToInt64() -band 0x00c00000) -ne 0){throw 'System caption covers tabs'}
  if(([ChromeWindow]::Style($popup,-20).ToInt64() -band 0x08000000) -eq 0){throw 'Popup can steal activation'}
  Save-Chrome $popup '10-browser-menu'
  Assert-MenuCancel $p $window $popup '10-owner-during-menu'
  # Reopen through the same control. Dismissal must leave it clickable.
- [ChromeWindow]::Click($window,($width-27),([ChromeWindow]::EditTop($window,101)+9))
+ [ChromeWindow]::ClickBrowserMenu($window)
  $popup=Wait-Popup
  # This owner-drawn popup has no native row IDs. Its root ends with
  # Settings, Performance, About, Exit; End then three Up selects Settings
@@ -155,8 +190,11 @@ try {
  $prefs=Join-Path $profileDir profile.txt
  # Settings is now a real tab. Close it before WM_CLOSE; keep the default
  # multiple-tab confirmation enabled for this otherwise unmodified user.
- if ([IO.File]::ReadAllText($prefs).Contains("O`t49`t0`n")) {
-  [ChromeWindow]::CloseSecondTab($window,$width)
+ $savedProfile=[IO.File]::ReadAllText($prefs)
+ if ($savedProfile.Contains("O`t49`t0`n")) {
+  $railButtonVisible=!$savedProfile.Contains("O`t51`t0`n")
+  $compact=$savedProfile.Contains("O`t7`t1`n")
+  [ChromeWindow]::CloseSecondTab($window,$railButtonVisible,$compact)
   for($i=0;$i -lt 75;$i++){
    $p.Refresh()
    if ($p.MainWindowTitle -eq 'Новая вкладка — NOIVARD') {break}
@@ -177,9 +215,7 @@ try {
  Start-Sleep -Milliseconds 400
  $window=$p.MainWindowHandle
  Save-Chrome $window '13-hidden-buttons'
- if(![ChromeWindow]::GetClientRect($window,[ref]$r)){throw 'No rectangle after restart'}
- $width=[int]($r.w*96/[ChromeWindow]::GetDpiForWindow($window))
- [ChromeWindow]::Click($window,($width-27),([ChromeWindow]::EditTop($window,101)+9))
+ [ChromeWindow]::ClickBrowserMenu($window)
  $popup=Wait-Popup
  Assert-MenuCancel $p $window $popup '13-motion-off-owner-during-menu'
  if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close after visibility check failed'}

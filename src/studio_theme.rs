@@ -19,6 +19,20 @@ pub(crate) struct Palette {
     pub success: u32,
 }
 
+pub(crate) fn theme_names(light: bool) -> &'static [&'static str; 4] {
+    if light {
+        &["Лёд", "Огонь", "Шалфей", "Однотонный"]
+    } else {
+        &["Лёд", "Огонь", "Графит", "Однотонный"]
+    }
+}
+pub(crate) fn theme_name(light: bool, wallpaper: usize) -> &'static str {
+    theme_names(light)
+        .get(wallpaper)
+        .copied()
+        .unwrap_or("Однотонный")
+}
+
 pub(crate) fn for_app(a: &App) -> Palette {
     for_mode(a.prefs.v[5] == 1, a.prefs.v[6], a.private)
 }

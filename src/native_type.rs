@@ -1,5 +1,6 @@
 use super::*;
 use crate::typography::{Cut, CLASSIC};
+const SEMIBOLD: &str = "Segoe UI Semibold";
 #[link(name = "gdi32")]
 extern "system" {
     fn GetTextFaceW(dc: H, len: i32, face: *mut u16) -> i32;
@@ -67,6 +68,12 @@ unsafe fn resolve(pixels: i32, weight: i32, preferred: &str, quality: u32) -> H 
     }
 }
 pub(super) unsafe fn at(cut: Cut, pixels: i32, weight: i32) -> H {
+    if cut == Cut::Settings {
+        // GDI's legacy family mapping may round 600 to Bold when using the
+        // regular family name. Prefer the explicitly installed Semibold face.
+        let face = if weight == 600 { SEMIBOLD } else { CLASSIC };
+        return resolve(pixels, weight, face, 4);
+    }
     resolve(pixels, weight, cut.preferred(), 5)
 }
 
@@ -77,6 +84,25 @@ pub(super) unsafe fn grayscale(cut: Cut, pixels: i32, weight: i32) -> H {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_faces_cover_cyrillic_at_common_dpis() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            assert_ne!(dc, 0);
+            for dpi in [96, 120, 144, 168, 192] {
+                for weight in [400, 600] {
+                    let f = at(Cut::Settings, (15 * dpi + 48) / 96, weight);
+                    let old = SelectObject(dc, f);
+                    assert!(exact_face(dc, CLASSIC) || (weight == 600 && exact_face(dc, SEMIBOLD)));
+                    SelectObject(dc, old);
+                    if f != GetStockObject(17) {
+                        DeleteObject(f);
+                    }
+                }
+            }
+            DeleteDC(dc);
+        }
+    }
     #[test]
     fn missing_named_instance_falls_back_to_segoe_with_cyrillic() {
         unsafe {

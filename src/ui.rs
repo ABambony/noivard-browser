@@ -77,7 +77,7 @@ pub enum Act {
     SaveVisit(usize),
     CopyLink(usize, usize),
     UndoLink,
-    TransferFilter,
+    SelectTransferFilter(usize),
     Extension(extensions::Cmd),
     CopyPath(u64),
     Customize,
@@ -120,6 +120,7 @@ pub enum Item {
     Box(R, i32, C),
     Glyph(R, icons::Icon, C),
     Text(R, String, i32, i32, C, bool),
+    SettingsText(R, String, i32, i32, C, bool),
 }
 pub struct Scene {
     pub setting_keys: Vec<(Act, usize, usize)>,
@@ -221,6 +222,11 @@ impl Scene {
     fn text(&mut self, r: R, t: &str, size: i32, weight: i32, color: C, center: bool) {
         self.list
             .push(Item::Text(r, t.to_owned(), size, weight, color, center))
+    }
+    fn settings_text(&mut self, r: R, t: &str, size: i32, weight: i32, color: C, center: bool) {
+        debug_assert!(matches!(weight, 400 | 600));
+        self.list
+            .push(Item::SettingsText(r, t.to_owned(), size, weight, color, center))
     }
     fn hitbox(&mut self, r: R, a: Act, app: &App) {
         let i = self.hits.len() as i32;
@@ -452,8 +458,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             (p.fg, p.sub, p.panel, p.panel, p.accent, p.line);
         let compact = w < 720;
         let all_pages = [
-            GENERAL, LOOK, SMART, PRIV, SITES, FILES, ABOUT, MENU, BOOK, HIST, DOWNLOADS, READING,
-            SETS, SHIELD, EXTENSIONS,
+            GENERAL, EXTENSIONS, DOWNLOADS, BOOK, HIST, READING, SETS, SHIELD, MENU,
         ];
         // Short task windows retain navigation between settings sections,
         // not a second copy of every command already available in the browser.
@@ -465,7 +470,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         } else if w < 830 {
             166
         } else {
-            198
+            212
         };
         if sheet {
             s.service_window = Some(bounds);
@@ -497,72 +502,66 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 dim,
             );
         } else {
-            s.list.push(Item::Backdrop(
-                [0, t, w, h - t],
-                a.prefs.v[6],
-                light,
-                2,
-                String::new(),
-                0,
-            ));
+            s.rect([0, 0, w, h], 0, service_layout::canvas(a));
         }
-        let sy = t + if sheet { 10 } else { 22 };
+        let sy = t + if sheet { 10 } else { 24 };
         if side > 0 {
-            s.rect([10, t + 10, side - 10, h - t - 20], 15, line);
-            s.rect([11, t + 11, side - 12, h - t - 22], 14, p.panel);
+            s.rect([0, 0, side, h], 0, p.panel);
+            s.rect([side - 1, 0, 1, h], 0, mix(p.panel, p.line, 0.68));
             if !sheet {
                 s.list
-                    .push(Item::Image([side.min(52) - 26, sy + 2, 27, 24], "mark"));
+                    .push(Item::Image([20, sy + 3, 23, 21], "mark"));
                 if !compact {
                     s.text(
-                        [61, sy, side - 68, 30],
+                        [52, sy, side - 62, 30],
                         if a.private {
                             "Приватное окно"
                         } else {
                             "NOIVARD"
                         },
-                        17,
-                        400,
+                        15,
+                        620,
                         ink,
                         false,
                     );
                 }
+                s.text([19, sy + 41, side - 34, 19], "СЕРВИСЫ", 11, 600, dim, false);
             }
         }
-        let nav_y = sy + if sheet { 5 } else { 49 };
-        let gap = if pages.len() > 7 { 10 } else { 0 };
-        let step = ((h - nav_y - gap - 12) / (pages.len() as i32).max(1)).clamp(14, 41);
+        let nav_y = sy + if sheet { 5 } else { 70 };
+        let gap = if pages.len() > 7 { 8 } else { 0 };
+        let step = ((h - nav_y - gap - 12) / (pages.len() as i32).max(1)).clamp(22, 38);
         let position = |page: usize| {
             pages
                 .iter()
                 .position(|v| *v == if page == RULES { SHIELD } else { page })
-                .map(|j| nav_y + j as i32 * step + if j >= 7 { gap } else { 0 })
+                .map(|j| nav_y + j as i32 * step + if j >= 6 { gap } else { 0 })
         };
         if let Some(y) = position(page).or_else(|| a.from.and_then(position)) {
             let selected = a.motion.nav_y(y, position);
             s.rect(
-                [17, selected, side - 24, step - 2],
-                (step / 2 - 1).min(14),
-                mix(base, accent, if light { 0.12 } else { 0.19 }),
+                [12, selected, side - 24, step - 2],
+                6,
+                mix(base, accent, if light { 0.13 } else { 0.17 }),
             );
-            s.rect([17, selected + 5, 3, step - 12], 2, accent);
+            s.rect([12, selected + 6, 2, (step - 14).max(1)], 1, accent);
         }
         for (j, p) in pages.iter().enumerate() {
             let y = position(*p).unwrap();
-            if j == 7 {
-                s.rect([29, y - 9, side - 49, 1], 0, line);
+            if j == 6 {
+                s.rect([18, y - 6, side - 36, 1], 0, mix(base, line, 0.67));
             }
-            let b = [17, y, side - 24, step - 2];
+            let b = [12, y, side - 24, step - 2];
             let selected = page == *p
                 || (page == RULES && *p == SHIELD)
                 || (page == ADD && a.from == Some(*p));
             let act = Act::Panel(*p);
             let heat = a.motion.heat(act);
             if heat > 0. && !selected {
-                s.rect(b, 12, mix(base, accent, heat * 0.10));
+                s.rect(b, 6, mix(base, accent, heat * 0.10));
             }
             s.hits.push((b, act));
-            let dx = (heat * 3.) as i32;
+            let dx = (heat * 2.) as i32;
             let icon = page_icon(*p);
             s.glyph(
                 35 + dx,
@@ -586,6 +585,8 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                     "Чтение"
                 } else if compact && *p == SETS {
                     "Наборы"
+                } else if *p == GENERAL {
+                    "Настройки"
                 } else if *p == PRIV {
                     "Приватность"
                 } else if *p == SMART {
@@ -603,28 +604,33 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
                 false,
             )
         }
-        let bw = (w - side - 58).min(820);
-        let bx = side + (w - side - bw) / 2;
-        s.text(
-            [bx, sy, bw - 42, 38],
-            a.page_title(page),
-            26,
-            600,
-            ink,
-            false,
-        );
-        if !sheet {
-            hub::icon(
-                &mut s,
-                a,
-                &p,
-                [bx + bw - 34, sy + 1, 34, 34],
-                Act::Dismiss,
-                icons::CLOSE,
-                dim,
+        let (bx, bw) = service_layout::workspace(w, side, sheet);
+        if page != DOWNLOADS {
+            s.text(
+                [bx, sy, bw - 42, 38],
+                a.page_title(page),
+                if sheet { 25 } else { 30 },
+                620,
+                ink,
+                false,
             );
+            if !sheet {
+                hub::icon(
+                    &mut s,
+                    a,
+                    &p,
+                    [bx + bw - 34, sy + 1, 34, 34],
+                    Act::Dismiss,
+                    icons::CLOSE,
+                    dim,
+                );
+            }
         }
-        if page == TABS {
+        if page == DOWNLOADS {
+            // The file library owns its title and filters, but not the frame.
+            let deck_w = if sheet { w } else { (w - side).min(1136) };
+            hub::library(&mut s, a, [side, t, deck_w, h - t], page, &p);
+        } else if page == TABS {
             tab_finder::render(&mut s,a,[bx, sy+54, bw, h-sy-54],&p);
         } else if page == EXTENSIONS {
             ext_panel::render(&mut s, a, [bx, sy + 54, bw, h - sy - 54], &p);
@@ -632,7 +638,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             shield_panel::render(&mut s, a, [bx, sy + 54, bw, h - sy - 54], &p)
         } else if matches!(page, READING | SETS | RULES) {
             panels::render(&mut s, a, [bx, sy + 54, bw, h - sy - 54], page, colors)
-        } else if matches!(page, BOOK | HIST | DOWNLOADS) {
+        } else if matches!(page, BOOK | HIST) {
             hub::library(&mut s, a, [bx, sy, bw, h - sy], page, &p);
         } else {
             let mut rows: Vec<(String, String, Act)> = vec![];
@@ -1020,6 +1026,7 @@ fn setting_hint(i: usize) -> &'static str {
         26 => "Выбирать папку перед каждой загрузкой",
         29 => "Проверять новые версии на GitHub",
         31 => "Размещать список вкладок сбоку",
+        SHOW_RAIL_BUTTON => "Переключатель слева от вкладок. Без кнопки работает F9",
         32 => "Открыть или закрыть пару страниц · F8",
         33 => "Сохранённые материалы · Ctrl+Shift+L",
         34 => "Отчёт блокировщика для текущего сайта",

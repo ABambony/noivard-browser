@@ -185,7 +185,7 @@ fn full_screen() {
     assert!(render(&a, 1440, 900).list.is_empty());
     a.full = false;
     a.prefs.v[7] = 1;
-    assert_eq!(a.top(), 76);
+    assert_eq!(a.top(), 82);
 }
 #[test]
 fn resource_layout() {
@@ -215,9 +215,9 @@ fn reorder_keeps_active() {
 #[test]
 fn toolbar() {
     let mut a = new();
-    assert_eq!(a.top(), 100);
+    assert_eq!(a.top(), 108);
     a.prefs.v[10] = 1;
-    assert_eq!(a.top(), 130);
+    assert_eq!(a.top(), 138);
     a.open_panel(FILES);
     let scene = render(&a, 1100, 800);
     for k in [6, 13, 14, 15, 16, 17] {
@@ -779,11 +779,16 @@ fn scrollbar_reaches_both_ends_and_clips_partially_visible_rows() {
             }
             if offset >= bar.max {
                 assert_eq!(current.top + current.thumb, y + height);
-                assert!(s
-                    .hits
-                    .iter()
-                    .any(|(_, act)| *act
-                        == Act::Set(OPTS.iter().rposition(|o| o.1 == LOOK).unwrap())));
+                // The full desktop form groups the browser panel at the end;
+                // compact forms retain their shortcut-layout section last.
+                let last = if h - a.top() >= 548 {
+                    Act::Set(SHOW_RAIL_BUTTON)
+                } else {
+                    Act::Set(OPTS.iter().position(|o| o.0 == "Ярлыков в ряду").unwrap())
+                };
+                assert!(s.hits.iter().any(|([_, top, _, row_height], act)|
+                    *act == last && *top >= y && *top + *row_height <= y + height
+                ));
             }
         }
     }
@@ -1747,7 +1752,7 @@ fn sage_chrome_gap_is_clear_without_moving_hotspots_outside_header() {
                         let s = render(&a, w, 510);
                         let [x, y, aw, ah] = s.address;
                         let tabs_end = if compact == 0 { 42 } else { 32 };
-                        let expected_gap = if compact == 0 { 13 } else { 8 };
+                        let expected_gap = if compact == 0 { 21 } else { 14 };
                         assert_eq!(y - 1 - tabs_end, expected_gap);
                         assert_eq!(s.header.1, a.top());
                         assert!(y + ah + 4 <= a.top());
@@ -1802,7 +1807,7 @@ fn every_appearance_has_the_same_soft_chrome_and_native_target() {
                         assert_eq!((edit.1, edit.2), (t.well, t.text));
                         assert_eq!(
                             s.address[1] - 1 - if compact == 0 { 42 } else { 32 },
-                            if compact == 0 { 13 } else { 8 }
+                            if compact == 0 { 21 } else { 14 }
                         );
                         assert_eq!(
                             *reference.get_or_insert((s.address, edit.0, s.header.1)),

@@ -6,6 +6,7 @@ pub enum Cut {
     Small,
     Text,
     Display,
+    Settings,
 }
 impl Cut {
     pub fn for_dip(size: i32) -> Self {
@@ -20,6 +21,7 @@ impl Cut {
             Self::Small => "Segoe UI Variable Small",
             Self::Text => "Segoe UI Variable Text",
             Self::Display => "Segoe UI Variable Display",
+            Self::Settings => CLASSIC,
         }
     }
 }

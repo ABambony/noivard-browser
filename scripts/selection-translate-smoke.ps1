@@ -4,18 +4,20 @@
     [string]$PreviewExe,
     [switch]$FixtureOnly,
     [switch]$InstalledDisposableRunner,
-    [string]$ExpectedExeSha256
+    [string]$ExpectedExeSha256,
+    [hashtable]$TranslationBroker
 )
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'page-tools-profile.ps1')
 . (Join-Path $PSScriptRoot 'smoke-medium-browser.ps1')
 . (Join-Path $PSScriptRoot 'selection-translation-egress.ps1')
+. (Join-Path $PSScriptRoot 'selection-translation-broker.ps1')
 Import-SmokeMediumBrowser
 $installedFixture=$null
 Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs'),(Join-Path $PSScriptRoot 'browser-import-fixture.cs'),
     (Join-Path $PSScriptRoot 'omnibox-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-origin.cs')
 $s=[PageToolsOrigin]::new();$trip=[ImportTripwire]::new($true)
-$p=$null;$provider=$null;$guard=$null;$runtimeProcess=$null;$firewallName=$null;$saved=@{}
+$p=$null;$provider=$null;$guard=$null;$runtimeProcess=$null;$firewallName=$null;$fenceAuthorized=$false;$saved=@{}
 $positiveParentId=0;$positiveStart=$null
 $t=[char]9;$n=[char]10;$utf8=[Text.UTF8Encoding]::new($false)
 $root=Join-Path ([IO.Path]::GetTempPath()) ('noivard-translation-'+[guid]::NewGuid().ToString('N'))
@@ -140,8 +142,13 @@ try{
         $null=$runtimeProcess.Handle # retain this specific process, not a later recycled PID
         $runtimeImage=$runtime.ExecutablePath
         if(!$runtimeImage -or $guard.HasExited -or $runtimeProcess.HasExited){throw 'Private proxy guard exited before egress certification'}
-        $firewallName='NOIVARD-translation-qa-'+[guid]::NewGuid().ToString('N')
-        Install-TranslationEgressFence $firewallName $runtimeImage
+        if($TranslationBroker){
+            Request-TranslationFence $TranslationBroker arm $guard $runtime $runtimeProcess $privateWeb
+        }else{
+            $firewallName='NOIVARD-translation-qa-'+[guid]::NewGuid().ToString('N')
+            Install-TranslationEgressFence $firewallName $runtimeImage
+        }
+        $fenceAuthorized=$true
         Write-Host 'Verified Medium private fixture, exact reserved CONNECT, and active program-only WebView2 egress fence'
     }
     $p=New-Browser @()
@@ -179,7 +186,7 @@ try{
     }
     # No actual provider URL may be triggered unless the same private runtime
     # is still pinned under the active, independently verified OS egress block.
-    if(!$firewallName -or !$guard -or $guard.HasExited -or !$runtimeProcess -or $runtimeProcess.HasExited){
+    if(!$fenceAuthorized -or !$guard -or $guard.HasExited -or !$runtimeProcess -or $runtimeProcess.HasExited){
         throw 'Positive provider action withheld: no active disposable-runner egress fence'
     }
     $currentRuntime=Get-TranslationPrivateRuntime $privateWeb
@@ -187,7 +194,11 @@ try{
        $currentRuntime.CreationDate -ne $runtime.CreationDate -or $currentRuntime.ExecutablePath -ne $runtimeImage){
         throw 'Positive provider action withheld: the verified private runtime changed'
     }
-    Test-TranslationEgressPolicy $firewallName $runtimeImage
+    if($TranslationBroker){
+        Request-TranslationFence $TranslationBroker positive $guard $runtime $runtimeProcess $privateWeb
+    }else{
+        Test-TranslationEgressPolicy $firewallName $runtimeImage
+    }
     $beforeOpen=$trip.TranslationProviders
     if($beforeOpen -ne 0){throw 'Provider was contacted before explicit positive fixture action'}
     $positiveParentId=$p.Id
@@ -252,11 +263,13 @@ try{
         }
         $runtimeProcess.Dispose()
     }
-    if($firewallName){
+    if($fenceAuthorized -or $firewallName){
         if((Get-TranslationPrivateRuntime $privateWeb) -or
             ($positiveParentId -and @(Get-TranslationFixtureChildren $positiveParentId $positiveStart $exe).Count)){
             throw 'Private fixture remains active; leave the scoped egress fence on this disposable runner'
         }
+    }
+    if($firewallName){
         $rule=Get-NetFirewallRule -PolicyStore PersistentStore -Name $firewallName -ErrorAction SilentlyContinue
         if($rule){
             if($rule.Description -cne "Only synthetic NOIVARD translation QA: $firewallName"){

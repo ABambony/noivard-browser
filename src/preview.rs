@@ -233,13 +233,14 @@ pub fn preview() {
         let mut out = format!("<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'>");
         let scene = render(&app, width, height);
         for (seq, item) in scene.list.into_iter().enumerate() {
+            let settings_text = matches!(item, Item::SettingsText(..));
             out+=&match item{
  Item::Clip([x,y,w,h])=>format!("<defs><clipPath id='rows{seq}'><rect x='{x}' y='{y}' width='{w}' height='{h}'/></clipPath></defs><g clip-path='url(#rows{seq})'>"),
  Item::EndClip=>"</g>".into(),
  Item::Backdrop([x,y,w,h],theme,light,..)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' fill='{}'/>", format!("#{:06x}",crate::studio_theme::for_mode(light,theme,app.private).bg)),
  Item::Image([x,y,w,h],name)=>format!("<image x='{x}' y='{y}' width='{w}' height='{h}' preserveAspectRatio='none' href='assets/{name}.png'/>"),
  Item::Box([x,y,w,h],r,c)=>format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{r}' fill='#{c:06x}'/>"),
- Item::Text([x,y,w,h],s,z,b,c,m)=>format!("<defs><clipPath id='label{seq}'><rect x='{x}' y='{y}' width='{w}' height='{h}'/></clipPath></defs><text clip-path='url(#label{seq})' x='{}' y='{}' text-anchor='{}' font-family='{face}, Segoe UI, sans-serif' font-weight='{b}' font-size='{z}' fill='#{c:06x}'>{}</text>",if m{x+w/2}else{x},y+h/2+z/3,if m{"middle"}else{"start"},s.replace('&',"&amp;").replace('<',"&lt;"),face=crate::typography::Cut::for_dip(z).preferred()),
+ Item::Text([x,y,w,h],s,z,b,c,m)|Item::SettingsText([x,y,w,h],s,z,b,c,m)=>format!("<defs><clipPath id='label{seq}'><rect x='{x}' y='{y}' width='{w}' height='{h}'/></clipPath></defs><text clip-path='url(#label{seq})' x='{}' y='{}' text-anchor='{}' font-family='{face}, Segoe UI, sans-serif' font-weight='{b}' font-size='{z}' fill='#{c:06x}'>{}</text>",if m{x+w/2}else{x},y+h/2+z/3,if m{"middle"}else{"start"},s.replace('&',"&amp;").replace('<',"&lt;"),face=if settings_text { crate::typography::CLASSIC } else { crate::typography::Cut::for_dip(z).preferred() }),
  Item::Glyph([x,y,w,h],icon,c)=>{
     use icons::Segment::*;
     let mut path=String::new();

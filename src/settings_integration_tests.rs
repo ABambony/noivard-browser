@@ -131,7 +131,7 @@ fn top_shortcuts_route_to_existing_tabs_and_keep_the_invoking_page() {
 }
 
 #[test]
-fn wide_settings_are_centred_and_keep_each_real_palette() {
+fn wide_settings_match_centered_geometry_and_keep_each_real_palette() {
     use crate::ui::Item;
     use std::collections::BTreeSet;
     let (w, h) = (1920, 1080);
@@ -147,19 +147,21 @@ fn wide_settings_are_centred_and_keep_each_real_palette() {
                 let scene = render(&app, w, h);
                 let (search, fill, ink) = scene.field.unwrap();
                 let c = crate::studio_theme::for_app(&app);
-                assert_eq!((fill, ink), (c.well, c.text));
+                let graphite = light == 0 && theme == 2 && !private;
+                let panel = if graphite { 0x181818 } else { c.panel };
+                assert_eq!((fill, ink), (if graphite {0x3d3d3d} else {c.well}, c.text));
                 let rail = scene
                     .list
                     .iter()
                     .find_map(|item| match item {
                         Item::Box(bounds, 12, color)
-                            if bounds[2] == 232 && *color == c.panel && inside(*bounds, search) =>
+                            if bounds[2] == 232 && *color == panel && inside(*bounds, search) =>
                         {
                             Some(*bounds)
                         }
                         _ => None,
                     })
-                    .expect("search belongs in centred settings rail");
+                    .expect("search belongs in settings rail");
                 let body = scene
                     .list
                     .iter()
@@ -168,7 +170,7 @@ fn wide_settings_are_centred_and_keep_each_real_palette() {
                             if bounds[0] > rail[0] + rail[2]
                                 && bounds[1] == rail[1]
                                 && bounds[2] > 800
-                                && *color == c.panel =>
+                                && *color == panel =>
                         {
                             Some(*bounds)
                         }
@@ -176,6 +178,8 @@ fn wide_settings_are_centred_and_keep_each_real_palette() {
                     })
                     .expect("solid right pane");
                 let right = body[0] + body[2];
+                assert_eq!(rail[0], 326);
+                assert_eq!(body[0] - rail[0] - rail[2], 8);
                 assert_eq!(right - rail[0], 1268);
                 assert_eq!(right + rail[0], w);
                 fields.insert((fill, ink));

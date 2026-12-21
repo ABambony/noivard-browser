@@ -88,6 +88,9 @@ impl Motion {
         self.hover_start = start;
         self.hover_time = now;
     }
+    pub fn is_hovered(&self, act: Act) -> bool {
+        self.hovered == Some(act)
+    }
     pub fn heat(&self, act: Act) -> f32 {
         if self.hovered == Some(act) {
             self.hover_start + (1. - self.hover_start) * ease(self.phase(self.hover_time, 0.145))

@@ -2,16 +2,21 @@ use super::*;
 fn pill(s: &mut Scene, a: &App, p: &Ink, r: R, act: Act, ic: icons::Icon, label: &str) {
     let [x, y, w, h] = r;
     let k = a.motion.heat(act);
-    let dy = (k * 2.).round() as i32;
     s.hits.push((r, act));
-    s.rect([x, y - dy, w, h], h / 2, mix(p.line, p.accent, k));
-    s.rect(
-        [x + 1, y + 1 - dy, w - 2, h - 2],
-        h / 2 - 1,
-        mix(p.panel, p.accent, k * 0.1),
-    );
-    s.glyph(x + 20, y + h / 2 - dy, 17, ic, mix(p.sub, p.accent, k));
-    s.text([x + 35, y - dy, w - 43, h], label, 13, 500, p.fg, false);
+    // Keep the editor discoverable even before hover; ordinary home links
+    // stay visually quiet. Photos still get an opaque, legible surface.
+    if act == Act::Customize {
+        s.rect(r, 10, p.line);
+        s.rect(
+            [x + 1, y + 1, w - 2, h - 2],
+            9,
+            mix(p.panel, p.accent, 0.05 + 0.11 * k),
+        );
+    } else if k > 0. || !a.prefs.wallpaper.is_empty() {
+        s.rect(r, 10, mix(p.panel, p.line, k * 0.45));
+    }
+    s.glyph(x + 15, y + h / 2, 16, ic, mix(p.sub, p.accent, k));
+    s.text([x + 29, y, w - 32, h], label, 13, 500, p.fg, false);
 }
 // The wide layout uses the same pinned links and actions as the icon grid.
 // Paint may move a few DIPs; the caller keeps hit testing at the final slot.
@@ -31,9 +36,8 @@ fn board_card(s: &mut Scene, a: &App, p: &Ink, link: Option<&Link>, b: R, heat: 
     } else {
         p.well
     };
-    let radius = (h / 3).min(15);
-    s.rect([x, y + 2, w, h], radius, mix(p.well, p.line, 0.15));
-    s.rect([x, y, w, h], radius, mix(p.line, color, 0.25 + 0.65 * heat));
+    let radius = (h / 2).min(18);
+    s.rect([x, y, w, h], radius, mix(p.line, color, 0.72 * heat));
     s.rect(
         [x + 1, y + 1, w - 2, h - 2],
         radius - 1,
@@ -50,7 +54,7 @@ fn board_card(s: &mut Scene, a: &App, p: &Ink, link: Option<&Link>, b: R, heat: 
     }
     .min(w - 8);
     let cx = if side_by_side {
-        x + 10 + side / 2
+        x + 15 + side / 2
     } else {
         x + w / 2
     };
@@ -120,18 +124,145 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
         a.prefs.wallpaper.clone(),
         v[46],
     ));
-    if a.customize {
-        return settings(s, a, &p, w, h, t);
+    if !a.customize {
+        return start_content(s, a, p, w, h, t, offset);
     }
+    let sheet = HomeEditor::new(w, h, t);
+    if sheet.dock {
+        // Show the actual start renderer to the left, without a hidden native
+        // edit or clickable shortcuts behind the customization surface.
+        let first = s.hits.len();
+        start_content(s, a, ink(a), sheet.bounds[0] - 12, h, t, offset);
+        s.hits.truncate(first);
+        if let Some((rect, ..)) = s.field.take() {
+            s.text(
+                rect,
+                &format!("Найти в {} или ввести адрес", ENGINES[v[0]]),
+                14,
+                400,
+                p.sub,
+                false,
+            );
+        }
+        s.start_search = None;
+        let tag = [20, t + 16, 116, 25];
+        s.rect(tag, 8, p.panel);
+        s.text(tag, "Как выглядит", 12, 500, p.sub, true);
+    }
+    settings(s, a, &p, sheet);
+}
+
+fn start_content(s: &mut Scene, a: &App, p: Ink, w: i32, h: i32, t: i32, offset: i32) {
+    let v = &a.prefs.v;
+    let height = h - t;
     let small = height < 535;
-    let gap = if small { 14 } else { 24 };
-    let top = t + gap;
+    let gap = if small || w < 560 { 16 } else { 28 };
+    let usable = (w - gap * 2).max(100);
+    let n = if v[9] > 0 {
+        (a.prefs.pins.len() + 1).min(MAX_PINS) as i32
+    } else {
+        0
+    };
+    let board = v[40] == 2;
+    let auto = if board {
+        ((usable / 154).clamp(2, 3)).max((n + 2) / 3)
+    } else {
+        (usable / 97).clamp(4, 9)
+    };
+    let cols = [auto, 6, 8, 9][v[47]].min((usable / 64).max(1));
+    let rows = (n + cols - 1) / cols;
+    let cell_limit = if board {
+        [168, 204, 232]
+    } else {
+        [92, 104, 114]
+    };
+    let cell = (usable / cols).min(cell_limit[v[41]]);
+    // Identity, search and links share a leading edge. The last partial row
+    // starts there as well; moving or adding a tile never recentres its siblings.
+    let sw = (cols * cell).max(432).min(usable);
+    let x = (w - sw) / 2;
+    let sh = if small { 48 } else { 56 };
+    let tool_band = if n > 0 || v[44] != 0 {
+        if small {
+            37
+        } else {
+            49
+        }
+    } else {
+        0
+    };
+    let available = (height - gap - 38 - gap).max(1);
+    let ident = if v[43] == 0 && v[8] == 0 {
+        0
+    } else if small {
+        45
+    } else {
+        63
+    };
+    let ident = ident.min((available - sh - tool_band - rows * 37).max(0));
+    let ideal = if board {
+        [58, 70, 82][v[41]]
+    } else {
+        [78, 91, 105][v[41]] - if v[42] == 0 { 18 } else { 0 }
+    };
+    let step = if rows == 0 {
+        0
+    } else {
+        ((available - sh - tool_band - ident) / rows).clamp(1, ideal)
+    };
+    let total = ident + sh + tool_band + rows * step;
+    let head = t + gap + (available - total).max(0) * 2 / 5;
+    let y = head + ident;
+    if ident >= 34 {
+        if v[43] > 0 {
+            let rise = ((1. - a.motion.reveal(0)) * 4.).round() as i32;
+            // The name is type, not a downsampled picture: use the display cut
+            // at the current Windows DPI and the current theme's text colour.
+            let identity = [x, head + rise, (sw - 166).max(100), ident];
+            if !a.prefs.wallpaper.is_empty() {
+                s.rect([x - 4, head + (ident - 40) / 2, 142, 40], 11, p.panel);
+            }
+            s.text(
+                identity,
+                "Noivard",
+                if small { 24 } else { 32 },
+                600,
+                p.fg,
+                false,
+            );
+        }
+        if v[8] > 0 {
+            let cx = x + sw - 154;
+            let cy = head + ident / 2 - 2;
+            if !a.prefs.wallpaper.is_empty() {
+                s.rect([cx - 6, cy - 19, 159, 38], 11, p.panel);
+            }
+            s.text([cx, cy - 19, 154, 22], &a.time, 18, 600, p.fg, false);
+            s.text([cx, cy + 2, 154, 17], &a.date, 12, 400, p.sub, false);
+        }
+    }
+    let bar_y = y + sh;
+    if n > 0 && (sw >= 410 || v[44] == 0) {
+        if !a.prefs.wallpaper.is_empty() {
+            s.rect([x, bar_y + (tool_band - 28) / 2, 125, 28], 8, p.panel);
+        }
+        s.text(
+            [x + 3, bar_y, 140, tool_band],
+            "Быстрые ссылки",
+            13,
+            600,
+            p.fg,
+            false,
+        );
+    }
     if v[44] > 0 {
+        let ex = x + sw;
+        let ty = bar_y + (tool_band - 32) / 2;
         pill(
             s,
             a,
             &p,
-            [gap, top, 138, 36],
+            [ex - 217, ty, 128, 32],
             Act::Panel(READING),
             icons::READING,
             "Читать позже",
@@ -140,88 +271,25 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
             s,
             a,
             &p,
-            [gap + 146, top, 99, 36],
+            [ex - 86, ty, 86, 32],
             Act::Panel(SETS),
             icons::STACK,
             "Наборы",
         );
     }
-    if v[8] > 0 {
-        let x = w - gap - 170;
-        if !a.prefs.wallpaper.is_empty() {
-            s.rect([x - 4, top - 6, 178, 61], 18, p.panel);
-        }
-        s.text([x, top - 5, 170, 34], &a.time, 27, 500, p.fg, true);
-        s.text([x, top + 27, 170, 19], &a.date, 12, 400, p.sub, true);
-    }
-    let n = if v[9] > 0 {
-        (a.prefs.pins.len() + 1).min(MAX_PINS) as i32
-    } else {
-        0
-    };
-    let board = v[40] == 2;
-    let auto = if board {
-        // A calm two-row board for the initial five sites + Add. At maximum
-        // density keep at most three rows so the footer stays reachable.
-        ((w - 32) / 156).clamp(2, 3).max((n + 2) / 3)
-    } else {
-        (w / 97).clamp(6, 9)
-    };
-    let cols = [auto, 6, 8, 9][v[47]].min(((w - 28) / 76).max(6));
-    let rows = (n + cols - 1) / cols;
-    let cell_width = if board {
-        [154, 184, 210]
-    } else {
-        [92, 104, 114]
-    };
-    let cell = ((w - 32) / cols).min(cell_width[v[41]]);
-    let sh = if small { 50 } else { 60 };
-    let margin = if small { 14 } else { 26 };
-    let avail = height - if small { 122 } else { 152 };
-    let logo_h = if v[43] == 0 || avail - sh - margin - rows * 60 < 60 {
-        0
-    } else {
-        (avail - sh - margin - rows * 64).clamp(54, if small { 82 } else { 116 })
-    };
-    let row_height = if board {
-        [60, 74, 86][v[41]]
-    } else {
-        [82, 96, 108][v[41]] - if v[42] == 0 { 20 } else { 0 }
-    };
-    let step = if rows == 0 {
-        0
-    } else {
-        ((avail - sh - margin - logo_h) / rows).min(row_height)
-    };
-    let total = logo_h + sh + margin + step * rows;
-    let y = t + (height - total) / 2 + logo_h + if small { 5 } else { -5 };
-    let phase = a.motion.reveal(0);
-    if logo_h > 0 {
-        let logo = ((logo_h - 6) * 3).min(w / 2);
-        let width = (logo as f32 * (0.88 + 0.12 * phase)) as i32;
-        let mid = y - logo_h / 2 - 5 + ((1. - phase) * 13.) as i32;
-        s.list.push(Item::Image(
-            [(w - width) / 2, mid - width / 6, width, width / 3],
-            if v[5] == 1 && cfg!(windows) {
-                "word-ink"
-            } else {
-                "word"
-            },
-        ));
-    }
-    let sw = (w - 70).min(660);
-    let x = (w - sw) / 2;
     s.start_search = Some([x, y, sw, sh]);
     let f = a.motion.search_focus();
     let mid = y + sh / 2;
-    let rim = 2 + (f * 3.).round() as i32;
-    s.rect(
-        [x - rim, y - rim, sw + 2 * rim, sh + 2 * rim],
-        sh / 2 + rim,
-        mix(p.well, p.accent, 0.16 + f * 0.16),
-    );
-    s.rect([x, y, sw, sh], sh / 2, mix(p.line, p.accent, f));
-    s.rect([x + 1, y + 1, sw - 2, sh - 2], sh / 2 - 1, p.panel);
+    let radius = (sh / 2).min(19);
+    if f > 0. {
+        s.rect(
+            [x - 2, y - 2, sw + 4, sh + 4],
+            radius + 2,
+            mix(p.well, p.accent, 0.48 * f),
+        );
+    }
+    s.rect([x, y, sw, sh], radius, mix(p.line, p.accent, f));
+    s.rect([x + 1, y + 1, sw - 2, sh - 2], radius - 1, p.panel);
     let engine = Act::Do(34);
     let k = a.motion.heat(engine);
     s.hits.push(([x + 7, mid - 19, 53, 38], engine));
@@ -253,10 +321,9 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
     s.glyph(end + (go * 2.) as i32, mid, 21, icons::FORWARD, p.on);
     let slot = |i: i32| {
         let row = i / cols;
-        let per = (n - row * cols).min(cols);
         [
-            w / 2 - per * cell / 2 + (i % cols) * cell + cell / 2,
-            y + sh + margin + row * step,
+            x + (i % cols) * cell + cell / 2,
+            bar_y + tool_band + row * step,
         ]
     };
 
@@ -315,17 +382,7 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
                     .unwrap_or('?')
                     .to_uppercase()
                     .to_string();
-                let hue = l
-                    .url
-                    .bytes()
-                    .fold(0usize, |h, c| h.wrapping_mul(31).wrapping_add(c as usize))
-                    % 5;
-                let c = if v[5] == 1 {
-                    [0x175cba, 0x0d715c, 0x9c4433, 0x774ac7, 0xa63468]
-                } else {
-                    [0x97c8ff, 0x87e5ce, 0xffb197, 0xc8acff, 0xff9dce]
-                };
-                s.text([left, ty, tw, size], &letter, sz - 1, 600, c[hue], true);
+                s.text([left, ty, tw, size], &letter, sz - 1, 600, p.accent, true);
             }
         } else {
             s.glyph(cx, cy, sz, icons::PLUS, p.accent);
@@ -348,7 +405,7 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
             );
         }
     }
-    if let Some((i, x, y)) = a.pin_drag {
+    if let Some((i, x, y)) = a.pin_drag.filter(|_| !a.customize) {
         let x = x - offset;
         s.rect([x - 25, y - 25, 50, 50], 16, p.accent);
         s.rect([x - 23, y - 23, 46, 46], 14, p.panel);
@@ -362,6 +419,9 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
         } else {
             s.glyph(x, y, 21, icons::LINK, p.accent);
         }
+    }
+    if a.customize {
+        return;
     }
     if a.private {
         pill(
@@ -381,139 +441,476 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
         [w - 142 - gap, h - gap - 36, 142, 36],
         Act::Customize,
         icons::SLIDERS,
-        "Настроить",
+        "Оформление",
     );
 }
 
-fn settings(s: &mut Scene, a: &App, p: &Ink, w: i32, h: i32, t: i32) {
-    let width = (w - 42).min(620);
-    let x = (w - width) / 2;
-    let step = ((h - t - 30) / 10).clamp(34, 51);
-    let height = step * 10;
-    let y = t + (h - t - height) / 2 + ((1. - a.motion.reveal(0)) * 10.) as i32;
+#[derive(Clone, Copy)]
+struct HomeEditor {
+    bounds: R,
+    dock: bool,
+}
+impl HomeEditor {
+    fn new(w: i32, h: i32, t: i32) -> Self {
+        let room = h - t;
+        let dock = w >= 1070 && room >= 638;
+        let gap = if dock { 18 } else { 8 };
+        let width = if dock { 406 } else { (w - 2 * gap).min(746) };
+        let height = (room - 2 * gap).min(if dock { 606 } else { 418 });
+        let x = if dock {
+            w - width - gap
+        } else {
+            (w - width) / 2
+        };
+        let y = if dock {
+            t + gap
+        } else {
+            t + (room - height) / 2
+        };
+        Self {
+            bounds: [x, y, width, height],
+            dock,
+        }
+    }
+}
+
+struct HomeControls<'a> {
+    a: &'a App,
+    p: &'a Ink,
+    row: i32,
+}
+impl HomeControls<'_> {
+    fn section(&self, s: &mut Scene, x: i32, y: i32, w: i32, label: &str) {
+        s.text([x, y, w, 22], label, 14, 600, self.p.fg, false);
+    }
+    fn button(
+        &self,
+        s: &mut Scene,
+        [x, y, w, h]: R,
+        label: &str,
+        act: Act,
+        icon: Option<icons::Icon>,
+        primary: bool,
+    ) {
+        let p = self.p;
+        let k = self.a.motion.heat(act);
+        let ink = if primary { p.on } else { p.fg };
+        s.hits.push(([x, y, w, h], act));
+        s.rect(
+            [x, y, w, h],
+            9,
+            if primary {
+                mix(p.accent, p.fg, 0.11 * k)
+            } else {
+                mix(p.well, p.accent, 0.045 + 0.12 * k)
+            },
+        );
+        if let Some(icon) = icon {
+            s.glyph(x + 14, y + h / 2, 14, icon, ink);
+            s.text([x + 25, y, w - 29, h], label, 12, 600, ink, false);
+        } else {
+            s.text([x + 3, y, w - 6, h], label, 13, 600, ink, true);
+        }
+    }
+    fn options(&self, s: &mut Scene, [x, y, w, _]: R, title: &str, id: usize, options: &[&str]) {
+        let row = self.row;
+        let p = self.p;
+        let label_w = if w < 281 { 65 } else { 76 };
+        s.text([x, y, label_w, row], title, 12, 500, p.sub, false);
+        let left = x + label_w;
+        let unit = w - label_w;
+        for (i, label) in options.iter().enumerate() {
+            let l = left + unit * i as i32 / options.len() as i32;
+            let r = left + unit * (i + 1) as i32 / options.len() as i32 - 2;
+            let b = [l, y + 1, r - l, row - 2];
+            let act = Act::Style(id, i);
+            let active = self.a.prefs.v[id] == i;
+            let heat = self.a.motion.heat(act);
+            s.hits.push((b, act));
+            s.rect(
+                b,
+                7,
+                if active {
+                    p.accent
+                } else {
+                    mix(p.well, p.accent, heat * 0.14)
+                },
+            );
+            s.text(
+                [l + 1, y, r - l - 2, row],
+                label,
+                12,
+                if active { 600 } else { 400 },
+                if active { p.on } else { p.fg },
+                true,
+            );
+        }
+    }
+    fn toggle(&self, s: &mut Scene, [x, y, w, _]: R, label: &str, id: usize) {
+        let row = self.row;
+        let p = self.p;
+        let on = self.a.prefs.v[id] != 0;
+        let act = Act::Style(id, 1 - usize::from(on));
+        let heat = self.a.motion.heat(act);
+        let b = [x, y, w, row - 1];
+        s.hits.push((b, act));
+        if heat > 0. {
+            s.rect(b, 8, mix(p.panel, p.accent, 0.10 * heat));
+        }
+        s.text([x + 2, y, w - 49, row], label, 13, 500, p.fg, false);
+        let [track_x, track_y] = [x + w - 37, y + (row - 16) / 2];
+        let rail = if on { p.accent } else { p.line };
+        s.rect([track_x, track_y, 34, 16], 8, rail);
+        let knob = if on { p.on } else { p.sub };
+        s.rect(
+            [track_x + 2 + if on { 18 } else { 0 }, track_y + 2, 12, 12],
+            6,
+            knob,
+        );
+    }
+    fn swatch(&self, s: &mut Scene, [x, y, w, h]: R, theme: usize) {
+        let v = &self.a.prefs.v;
+        let p = self.p;
+        let selected = v[6] == theme && self.a.prefs.wallpaper.is_empty();
+        let act = Act::Style(6, theme);
+        let sample = crate::studio_theme::for_mode(v[5] == 1, theme, self.a.private);
+        s.hits.push(([x, y, w, h], act));
+        s.rect(
+            [x, y, w, h],
+            8,
+            if selected {
+                p.accent
+            } else {
+                mix(p.line, p.accent, 0.50 * self.a.motion.heat(act))
+            },
+        );
+        s.rect([x + 1, y + 1, w - 2, h - 2], 7, sample.panel);
+        s.rect([x + 6, y + (h - 13) / 2, 13, 13], 4, sample.mark);
+        if selected {
+            s.glyph(x + 12, y + h / 2, 11, icons::DONE, sample.on_accent);
+        }
+        s.text(
+            [x + 24, y, w - 26, h],
+            crate::studio_theme::theme_name(v[5] == 1, theme),
+            12,
+            if selected { 600 } else { 400 },
+            sample.text,
+            false,
+        );
+    }
+}
+
+fn settings(s: &mut Scene, a: &App, p: &Ink, sheet: HomeEditor) {
+    let [x, y, w, h] = sheet.bounds;
+    let left = x + 16;
+    let margin = 16;
+    let inner = w - 2 * margin;
+    let body = y + 48;
+    let row = if sheet.dock {
+        28
+    } else {
+        ((h - 139) / 8).clamp(23, 29)
+    };
+    let c = HomeControls { a, p, row };
+    let gap = 18;
+    let col_w = if sheet.dock { inner } else { (inner - gap) / 2 };
     let v = &a.prefs.v;
-    let inner = width - 36;
-    let bx = x + 18;
-    s.rect([x, y, width, height], 23, p.line);
-    s.rect([x + 1, y + 1, width - 2, height - 2], 22, p.panel);
+    let has_photo = !a.prefs.wallpaper.is_empty();
+    s.rect(sheet.bounds, 18, p.line);
+    s.rect([x + 1, y + 1, w - 2, h - 2], 17, p.panel);
     s.text(
-        [bx + 4, y, 300, step],
-        "Новая вкладка",
-        18,
+        [left, y + 8, w - 139, 33],
+        "Оформление стартовой",
+        if sheet.dock { 21 } else { 23 },
         600,
         p.fg,
         false,
     );
-    let button = |s: &mut Scene, b: R, label: &str, act: Act, on: bool| {
-        let [x, y, w, h] = b;
-        let k = a.motion.heat(act);
-        s.hits.push((b, act));
-        s.rect(
-            [x, y, w, h],
-            10,
-            if on { p.accent } else { mix(p.well, p.line, k) },
-        );
-        s.text(
-            [x + 2, y, w - 4, h],
-            label,
-            13,
-            500,
-            if on { p.on } else { p.fg },
-            true,
-        );
-    };
-    let rh = (step - 6).min(35);
-    let row = |i| y + i * step + (step - rh) / 2;
-    button(
+    c.button(
         s,
-        [bx + inner - 89, row(0), 89, rh],
+        [x + w - 105, y + 10, 88, 30],
         "Готово",
         Act::Customize,
+        Some(icons::DONE),
         true,
     );
-    let sw = (inner - 4 * 6) / 5;
-    for (i, title) in ["Лёд", "Огонь", "Графит", "Однотонный", "Моё фото"]
-        .iter()
-        .enumerate()
-    {
-        let left = bx + i as i32 * (sw + 6);
-        let act = if i == 4 { Act::Photo } else { Act::Style(6, i) };
-        let checked = if a.prefs.wallpaper.is_empty() {
-            i == v[6]
-        } else {
-            i == 4
-        };
-        let b = [left, row(1), sw, rh];
-        s.hits.push((b, act));
-        let c = [0x195682, 0x883842, 0x444877, 0x191c26, 0x36576c][i];
-        s.rect(b, 10, if checked { p.accent } else { p.panel });
-        s.rect(
-            [left + 2, row(1) + 2, sw - 4, rh - 4],
-            8,
-            mix(c, 0xffffff, a.motion.heat(act) * 0.15),
-        );
-        s.text(b, title, 12, 600, 0xffffff, true);
-    }
-    for (i, (name, idx)) in [
-        ("Тема", 5),
-        if a.prefs.wallpaper.is_empty() {
-            ("Стиль фона", 45)
-        } else {
-            ("Тонировка", 46)
-        },
-        ("Форма ярлыков", 40),
-        ("Размер", 41),
-        ("В ряду", 47),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let y = row(i as i32 + 2);
-        s.text([bx + 4, y, 130, rh], name, 13, 500, p.sub, false);
-        let opts = OPTS[idx].2;
-        let dw = (inner - 138 + 5) / opts.len() as i32;
-        for (j, label) in opts.iter().enumerate() {
-            button(
-                s,
-                [bx + 138 + j as i32 * dw, y, dw - 5, rh],
-                label,
-                Act::Style(idx, j),
-                v[idx] == j,
-            );
-        }
-    }
-    for (i, (name, idx)) in [
-        ("Часы", 8),
-        ("Ярлыки", 9),
-        ("Подписи", 42),
-        ("Логотип", 43),
-        ("Библиотека", 44),
-        ("Анимация", 39),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let dw = (inner + 6) / 3;
-        button(
+    s.rect([left, y + 43, inner, 1], 0, p.line);
+
+    c.section(s, left, body, col_w, "Фон");
+    let swatch_y = body + 23;
+    let swatch_step = 28;
+    let swatch_cols = 2;
+    let swatch_rows = 4 / swatch_cols;
+    for i in 0..4 {
+        let j = i % swatch_cols;
+        let l = left + col_w * j / swatch_cols;
+        let r = left + col_w * (j + 1) / swatch_cols - 4;
+        c.swatch(
             s,
-            [bx + (i as i32 % 3) * dw, row(7 + i as i32 / 3), dw - 6, rh],
-            name,
-            Act::Style(idx, 1 - v[idx]),
-            v[idx] == 1,
+            [
+                l,
+                swatch_y + (i / swatch_cols) * swatch_step,
+                r - l,
+                swatch_step - 3,
+            ],
+            i as usize,
         );
     }
-    button(
+    let fy = swatch_y + swatch_rows * swatch_step;
+    c.button(
         s,
-        [bx, row(9) - 3, 170, rh],
+        [left, fy + 1, col_w, row - 2],
+        if has_photo {
+            "Заменить фото…"
+        } else {
+            "Выбрать своё фото…"
+        },
+        Act::Photo,
+        Some(icons::FOLDER),
+        false,
+    );
+    c.options(
+        s,
+        [left, fy + row, col_w, row],
+        "Интерфейс",
+        5,
+        &["Тёмный", "Светлый"],
+    );
+    let (tone_name, tone) = if has_photo {
+        ("Тон фото", 46)
+    } else {
+        ("Рисунок", 45)
+    };
+    c.options(
+        s,
+        [left, fy + 2 * row, col_w, row],
+        tone_name,
+        tone,
+        OPTS[tone].2,
+    );
+    c.button(
+        s,
+        [left, fy + 3 * row + 1, col_w, row - 2],
+        &format!("Поисковик: {}", ENGINES[v[0]]),
+        Act::Do(34),
+        Some(icons::SEARCH),
+        false,
+    );
+    c.toggle(
+        s,
+        [left, fy + 4 * row, col_w, row],
+        "Анимация интерфейса",
+        39,
+    );
+
+    let (right, show_y) = if sheet.dock {
+        (left, fy + 5 * row + 5)
+    } else {
+        (left + col_w + gap, body)
+    };
+    c.section(s, right, show_y, col_w, "Что показывать");
+    let group = show_y + 22;
+    for (i, (label, id)) in [
+        ("Часы и дата", 8),
+        ("Быстрые ссылки", 9),
+        ("Надпись Noivard", 43),
+        ("Чтение и наборы", 44),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        c.toggle(s, [right, group + i as i32 * row, col_w, row], label, id);
+    }
+    let links_y = group + 4 * row + 4;
+    c.section(s, right, links_y, col_w, "Ярлыки");
+    let links = links_y + 22;
+    c.options(
+        s,
+        [right, links, col_w, row],
+        "Вид",
+        40,
+        &["Плитки", "Круги", "Карточки"],
+    );
+    c.options(
+        s,
+        [right, links + row, col_w, row],
+        "Размер",
+        41,
+        OPTS[41].2,
+    );
+    c.options(
+        s,
+        [right, links + 2 * row, col_w, row],
+        "В ряду",
+        47,
+        OPTS[47].2,
+    );
+    c.toggle(
+        s,
+        [right, links + 3 * row, col_w, row],
+        "Подписи ярлыков",
+        42,
+    );
+
+    let foot = y + h - 39;
+    s.rect([left, foot - 5, inner, 1], 0, p.line);
+    c.button(
+        s,
+        [left, foot, 176, 29],
         "Сбросить оформление",
         Act::ResetStart,
+        Some(icons::RELOAD),
         false,
     );
-    button(
+    c.button(
         s,
-        [bx + inner - 174, row(9) - 3, 174, rh],
+        [x + w - margin - 122, foot, 122, 29],
         "Все настройки",
         Act::Panel(LOOK),
+        Some(icons::SLIDERS),
         false,
     );
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+    #[test]
+    fn home_appearance_keeps_actions_inside_both_editor_sizes_and_has_no_hidden_clicks() {
+        let mut a = App::new(Prefs::default(), false, PathBuf::new());
+        a.customize = true;
+        a.time = "12:34".into();
+        let mut wide = false;
+        let mut compact = false;
+        for (w, h) in [
+            (660, 510),
+            (660, 495),
+            (900, 560),
+            (1060, 820),
+            (1280, 790),
+            (1920, 1080),
+        ] {
+            for rail in [0, 1] {
+                for light in [0, 1] {
+                    for photo in [false, true] {
+                        a.prefs.v[VERTICAL] = rail;
+                        a.prefs.v[5] = light;
+                        a.prefs.v[10] = 1;
+                        a.prefs.wallpaper = if photo {
+                            "synthetic-photo.jpg".into()
+                        } else {
+                            String::new()
+                        };
+                        a.sync_motion(w, h, false);
+                        let scene = super::super::render(&a, w, h);
+                        let dx = a.rail(w);
+                        let editor = HomeEditor::new(w - dx, h, a.top());
+                        wide |= editor.dock;
+                        compact |= !editor.dock;
+                        let [sx, sy, sw, sh] = editor.bounds;
+                        let clip = [sx + dx, sy, sw, sh];
+                        let items: Vec<_> = scene
+                            .hits
+                            .iter()
+                            .copied()
+                            .filter(|(_, a)| {
+                                matches!(
+                                    a,
+                                    Act::Style(..)
+                                        | Act::Customize
+                                        | Act::Photo
+                                        | Act::ResetStart
+                                        | Act::Panel(LOOK)
+                                        | Act::Do(34)
+                                )
+                            })
+                            .collect();
+                        assert_eq!(
+                            items.len(),
+                            29 + usize::from(photo),
+                            "{w}×{h}, rail={rail} light={light} photo={photo}"
+                        );
+                        for (i, (r, act)) in items.iter().copied().enumerate() {
+                            let [x, y, rw, rh] = r;
+                            assert!(
+                                rw > 0
+                                    && rh > 0
+                                    && x >= clip[0]
+                                    && x + rw <= clip[0] + sw
+                                    && y >= sy
+                                    && y + rh <= sy + sh,
+                                "{w}×{h}, {r:?} {act:?} outside {clip:?}"
+                            );
+                            for &([x2, y2, w2, h2], act2) in &items[i + 1..] {
+                                assert!(
+                                    x >= x2 + w2 || x + rw <= x2 || y >= y2 + h2 || y + rh <= y2,
+                                    "{w}×{h}, {act:?} overlaps {act2:?}"
+                                );
+                            }
+                            assert_eq!(
+                                scene.hits[scene.hit(x + rw / 2, y + rh / 2) as usize].1,
+                                act
+                            );
+                        }
+                        assert!(scene.field.is_none() && scene.start_search.is_none());
+                        assert!(!scene
+                            .hits
+                            .iter()
+                            .any(|(_, a)| matches!(a, Act::Open(ADD, _) | Act::Add | Act::Go)));
+                        assert_eq!(
+                            scene
+                                .list
+                                .iter()
+                                .any(|i| matches!(i,Item::Text(_,v,..) if v=="12:34")),
+                            editor.dock
+                        );
+                        assert_eq!(
+                            scene.list.iter().any(
+                                |i| matches!(i,Item::Text(_,v,..) if v.starts_with("Найти в "))
+                            ),
+                            editor.dock
+                        );
+                        assert!(items
+                            .iter()
+                            .any(|(_, a)| *a == Act::Style(if photo { 46 } else { 45 }, 0)));
+                        assert!(!items
+                            .iter()
+                            .any(|(_, a)| *a == Act::Style(if photo { 45 } else { 46 }, 0)));
+                    }
+                }
+            }
+        }
+        assert!(wide && compact);
+    }
+
+    #[test]
+    fn a_partial_row_shares_its_first_slot_and_native_search_stays_between_controls() {
+        let mut a = App::new(Prefs::default(), false, PathBuf::new());
+        a.prefs.pins.pop();
+        for (w, h) in [(660, 510), (900, 660), (1280, 790), (1920, 1080)] {
+            a.sync_motion(w, h, false);
+            let scene = super::super::render(&a, w, h);
+            let r = |act| scene.hits.iter().find(|(_, op)| *op == act).unwrap().0;
+            let first = r(Act::Open(ADD, 0));
+            let row2 = r(Act::Open(ADD, 3));
+            assert!(row2[1] > first[1]);
+            assert_eq!(first[0], row2[0]);
+            let outer = scene.start_search.unwrap();
+            let (edit, _, _) = scene.field.unwrap();
+            let engine = r(Act::Do(34));
+            let submit = r(Act::Go);
+            for dpi in [96, 120, 144, 168, 192] {
+                let px = |n| (n * dpi + 48) / 96;
+                assert!(px(edit[0]) > px(engine[0]) + px(engine[2]));
+                assert!(px(edit[0]) + px(edit[2]) < px(submit[0]));
+                assert!(px(edit[1]) > px(outer[1]));
+                assert!(px(edit[1]) + px(edit[3]) < px(outer[1] + outer[3]));
+            }
+            for act in [Act::Add, Act::Panel(SETS), Act::Customize] {
+                let b = r(act);
+                let at = scene.hit(b[0] + b[2] / 2, b[1] + b[3] / 2);
+                assert_eq!(scene.hits[at as usize].1, act);
+            }
+        }
+    }
 }

@@ -76,26 +76,26 @@ impl Layout {
         [1, self.top() + HEADER + i as i32 * ROW, self.w - 2, ROW]
     }
     pub fn filename(self, i: usize) -> R {
-        [65, self.row(i)[1] + 3, self.w - 106, 24]
+        [57, self.row(i)[1] + 3, self.w - 111, 24]
     }
     pub fn status(self, i: usize) -> R {
-        [65, self.row(i)[1] + 27, self.w - 94, 18]
+        [57, self.row(i)[1] + 27, self.w - 111, 18]
     }
     pub fn track(self, i: usize) -> R {
-        [65, self.row(i)[1] + 45, self.w - 99, 2]
+        [57, self.row(i)[1] + 45, self.w - 111, 2]
     }
     pub fn more(self, i: usize) -> R {
-        [self.w - 43, self.row(i)[1] + 45, 28, 21]
+        [self.w - 48, self.row(i)[1] + 12, 34, 42]
     }
     pub fn action(self, i: usize, second: bool) -> R {
-        let usable = self.w - 108;
-        let first = (usable - 64).min(124);
-        let x = if second { 65 + first + 4 } else { 65 };
+        let usable = self.w - 111;
+        let first = (usable - 56).min(124);
+        let x = if second { 57 + first + 4 } else { 57 };
         [
             x,
             self.row(i)[1] + 47,
             if second {
-                (usable - first - 4).min(70)
+                (usable - first - 5).min(70)
             } else {
                 first
             },
@@ -150,7 +150,7 @@ pub fn backdrop(
             "exe" | "msi" | "cmd" | "ps1" => (icons::CODE, p.soft),
             _ => (icons::DOCUMENT, p.soft),
         };
-        v.push(Item::Glyph([25, y, 25, 25], glyph, color));
+        v.push(Item::Glyph([19, y, 22, 22], glyph, color));
         if let Some(percent) = r.percent {
             let t = l.track(i);
             let n = ((i64::from(t[2]) * i64::from(percent) + 50) / 100) as i32;
@@ -246,6 +246,23 @@ mod tests {
     }
     fn inside([x, y, w, h]: R, b: R) -> bool {
         x >= b[0] && y >= b[1] && x + w <= b[0] + b[2] && y + h <= b[1] + b[3]
+    }
+    #[test]
+    fn file_menu_target_never_overlaps_status_or_direct_actions() {
+        for width in [MIN_W, MAX_W] {
+            let l = Layout::new(width, 1, Some((width - 76, true)));
+            let m = l.more(0);
+            assert!(m[2] >= 34 && m[3] >= 40);
+            for r in [
+                l.filename(0),
+                l.status(0),
+                l.action(0, false),
+                l.action(0, true),
+                l.track(0),
+            ] {
+                assert!(r[0] + r[2] < m[0]);
+            }
+        }
     }
     #[test]
     fn folds_into_monitor_without_hiding_either_footer_action() {

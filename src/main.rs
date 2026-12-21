@@ -82,6 +82,7 @@ const SHIELD: usize = 15;
 const RULES: usize = 16;
 const EXTENSIONS: usize = 17;
 const VERTICAL: usize = 31;
+const SHOW_RAIL_BUTTON: usize = 51;
 const PAGES: [&str; 18] = [
     "Основные",
     "Оформление",
@@ -106,7 +107,7 @@ const ENGINES: [&str; 5] = ["Google", "DuckDuckGo", "Bing", "Яндекс", "Bra
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
 const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
 const MAX_PINS: usize = 18;
-const OPTS: [(&str, usize, &[&str], usize); 51] = [
+const OPTS: [(&str, usize, &[&str], usize); 52] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
         "Если нет сохранённых вкладок",
@@ -205,6 +206,7 @@ const OPTS: [(&str, usize, &[&str], usize); 51] = [
     ),
     ("Открывать служебные страницы поверх сайта", GENERAL, &[], 0),
     ("Сервис перевода", SITES, &translate::PROVIDERS, 0),
+    ("Кнопка вертикальных вкладок", LOOK, &[], 1),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {
