@@ -93,13 +93,23 @@ impl Drop for Fixture {
         }
     }
 }
-unsafe fn phase(e: &mut Engine, a: &App, f: &Fixture, index: u32, expected: &str) {
+unsafe fn phase(
+    e: &mut Engine,
+    a: &App,
+    f: &Fixture,
+    index: u32,
+    checkpoint: &str,
+    expected: &str,
+) {
     let id = a.tab().id;
-    assert!(e.create(id, a));
-    assert!(e.navigate(id, &format!("{}/{index}", f.url)));
+    assert!(e.create(id, a), "{checkpoint}: failed to create WebView");
+    assert!(
+        e.navigate(id, &format!("{}/{index}", f.url)),
+        "{checkpoint}: loopback navigation failed"
+    );
     let title = format!("phase-{index}-{expected}");
     let timer = SetTimer(0, 0, 50, 0);
-    assert_ne!(timer, 0);
+    assert_ne!(timer, 0, "{checkpoint}: timer failed");
     let stop = Instant::now() + Duration::from_secs(20);
     let mut last = String::new();
     while Instant::now() < stop {
@@ -107,28 +117,100 @@ unsafe fn phase(e: &mut Engine, a: &App, f: &Fixture, index: u32, expected: &str
         if last.starts_with(&format!("phase-{index}-")) {
             break;
         }
-        assert!(win::pump(false));
+        assert!(win::pump(false), "{checkpoint}: message pump exited");
     }
     KillTimer(0, timer);
-    assert_eq!(last, title);
+    assert_eq!(last, title, "{checkpoint}: unexpected loopback DOM marker");
 }
-// The runtime may seed its own entries in an otherwise clean profile.
-fn assert_inventory(rows: &[Entry], baseline: &[Entry], fixture: Option<(Id, &str, bool)>) {
-    assert_eq!(rows.len(), baseline.len() + usize::from(fixture.is_some()));
-    for before in baseline {
-        let mut entries = rows.iter().filter(|row| row.id == before.id);
-        let after = entries.next().expect("baseline extension missing");
-        assert!(entries.next().is_none(), "duplicate baseline extension ID");
-        assert_eq!(after.name, before.name, "baseline extension label changed");
-        assert_eq!(after.enabled, before.enabled, "baseline extension state changed");
+// Startup and controller changes can alter WebView2's unrelated inventory.
+fn assert_prior_entries(rows: &[Entry], baseline: &[Entry], checkpoint: &str) {
+    for (i, row) in rows.iter().enumerate() {
+        assert!(
+            !rows[..i].iter().any(|other| other.id == row.id),
+            "{checkpoint}: duplicate extension ID {:?}",
+            row.id
+        );
+        if let Some(before) = baseline.iter().find(|before| before.id == row.id) {
+            assert_eq!(
+                row.name, before.name,
+                "{checkpoint}: initial entry label changed for {:?}",
+                row.id
+            );
+            assert_eq!(
+                row.enabled, before.enabled,
+                "{checkpoint}: initial entry state changed for {:?}",
+                row.id
+            );
+        }
     }
-    if let Some((id, name, enabled)) = fixture {
-        assert!(!baseline.iter().any(|row| row.id == id));
-        let mut entries = rows.iter().filter(|row| row.id == id);
-        let row = entries.next().expect("test extension missing");
-        assert!(entries.next().is_none(), "duplicate test extension ID");
-        assert_eq!(row.name, name);
-        assert_eq!(row.enabled, enabled);
+}
+
+unsafe fn assert_inventory(
+    e: &mut Engine,
+    a: &App,
+    baseline: &[Entry],
+    fixture: (Id, &str),
+    enabled: Option<bool>,
+    checkpoint: &str,
+) {
+    let (id, name) = fixture;
+    let rows = e
+        .ext_list(a)
+        .unwrap_or_else(|err| panic!("{checkpoint}: {err}"));
+    assert_prior_entries(&rows, baseline, checkpoint);
+    let mut named = rows.iter().filter(|row| row.name == name);
+    let by_name = named.next();
+    assert!(
+        named.next().is_none(),
+        "{checkpoint}: duplicate fixture name"
+    );
+    let by_id = rows.iter().find(|row| row.id == id);
+    if let Some(enabled) = enabled {
+        let row = by_id.unwrap_or_else(|| {
+            panic!(
+                "{checkpoint}: expected fixture ID {id:?} missing; matching name listed: {}",
+                by_name.is_some()
+            )
+        });
+        assert_eq!(
+            row.name, name,
+            "{checkpoint}: fixture name changed for {id:?}"
+        );
+        assert_eq!(
+            row.enabled, enabled,
+            "{checkpoint}: wrong fixture state for {id:?}"
+        );
+    } else {
+        assert!(
+            by_id.is_none() && by_name.is_none(),
+            "{checkpoint}: removed fixture ID or name is still listed"
+        );
+    }
+}
+
+unsafe fn added_fixture(e: &mut Engine, a: &App, baseline: &[Entry], name: &str) -> Id {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rows = e.ext_list(a).expect("after-add: WebView2 inventory");
+        assert_prior_entries(&rows, baseline, "after-add");
+        let mut named = rows.iter().filter(|row| row.name == name);
+        if let Some(row) = named.next() {
+            assert!(named.next().is_none(), "after-add: duplicate fixture name");
+            assert!(
+                !baseline.iter().any(|before| before.id == row.id),
+                "after-add: fixture ID was present before install"
+            );
+            assert!(
+                row.enabled,
+                "after-add: newly added fixture must be enabled"
+            );
+            return row.id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "after-add: fixture name never appeared"
+        );
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -174,46 +256,83 @@ fn local_extension_lifecycle_and_private_isolation() {
         .unwrap();
         let a = App::new(Prefs::default(), false, dir.clone());
         let mut e = Engine::new(w.0);
-        let baseline = e.ext_list(&a).expect("initial runtime inventory");
-        assert_inventory(&baseline, &baseline, None);
-        // Install from the manager before a real site tab exists. Track only the
-        // newly created fixture ID, never an extension seeded by the runtime.
-        e.ext_add(&a, &folder).unwrap();
-        let rows = e.ext_list(&a).unwrap();
-        let mut added = rows.iter().filter(|row| !baseline.iter().any(|before| before.id == row.id));
-        let id = added.next().expect("fixture did not create a new ID").id;
-        assert!(added.next().is_none(), "unexpected extra extension IDs");
-        let expected = |enabled| Some((id, name, enabled));
-        assert_inventory(&rows, &baseline, expected(true));
-        phase(&mut e, &a, &fixture, 1, "present");
-        e.ext_change(&a, id, Some(false)).unwrap();
-        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, expected(false));
-        phase(&mut e, &a, &fixture, 2, "absent");
-        // Restart while disabled: the disabled state must survive too.
+        let baseline = e
+            .ext_list(&a)
+            .expect("before-add: initial WebView2 inventory");
+        assert_prior_entries(&baseline, &[], "before-add");
+        assert!(
+            !baseline.iter().any(|row| row.name == name),
+            "before-add: fixture name already listed"
+        );
+        // Install before a real site tab exists. Only the unique newly
+        // listed entry matching this exact fixture manifest may be changed.
+        e.ext_add(&a, &folder).expect("after-add: install fixture");
+        let id = added_fixture(&mut e, &a, &baseline, name);
+        phase(&mut e, &a, &fixture, 1, "after-add", "present");
+
+        e.ext_change(&a, id, Some(false))
+            .expect("after-disable: disable fixture");
+        assert_inventory(
+            &mut e,
+            &a,
+            &baseline,
+            (id, name),
+            Some(false),
+            "after-disable",
+        );
+        phase(&mut e, &a, &fixture, 2, "after-disable", "absent");
+
         drop(e);
         let mut e = Engine::new(w.0);
-        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, expected(false));
-        phase(&mut e, &a, &fixture, 3, "absent");
-        e.ext_change(&a, id, Some(true)).unwrap();
-        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, expected(true));
-        phase(&mut e, &a, &fixture, 7, "present");
+        assert_inventory(
+            &mut e,
+            &a,
+            &baseline,
+            (id, name),
+            Some(false),
+            "disabled-restart",
+        );
+        phase(&mut e, &a, &fixture, 3, "disabled-restart", "absent");
+        e.ext_change(&a, id, Some(true))
+            .expect("after-enable: enable fixture");
+        assert_inventory(
+            &mut e,
+            &a,
+            &baseline,
+            (id, name),
+            Some(true),
+            "after-enable",
+        );
+        phase(&mut e, &a, &fixture, 7, "after-enable", "present");
         {
             let p = App::new(Prefs::default(), true, dir.clone());
             let mut private = Engine::new(w.0);
-            assert!(private.ext_list(&p).is_err());
-            phase(&mut private, &p, &fixture, 4, "absent");
+            assert!(
+                private.ext_list(&p).is_err(),
+                "private: extension manager became accessible"
+            );
+            phase(&mut private, &p, &fixture, 4, "private", "absent");
         }
         drop(e);
         let mut e = Engine::new(w.0);
-        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, expected(true));
-        phase(&mut e, &a, &fixture, 5, "present");
-        e.ext_change(&a, id, None).unwrap();
-        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, None);
-        phase(&mut e, &a, &fixture, 6, "absent");
+        assert_inventory(
+            &mut e,
+            &a,
+            &baseline,
+            (id, name),
+            Some(true),
+            "enabled-restart",
+        );
+        phase(&mut e, &a, &fixture, 5, "enabled-restart", "present");
+        e.ext_change(&a, id, None)
+            .expect("after-remove: remove fixture");
+        assert_inventory(&mut e, &a, &baseline, (id, name), None, "after-remove");
+        phase(&mut e, &a, &fixture, 6, "after-remove", "absent");
+
         drop(e);
         let mut e = Engine::new(w.0);
-        assert_inventory(&e.ext_list(&a).unwrap(), &baseline, None);
-        phase(&mut e, &a, &fixture, 8, "absent");
+        assert_inventory(&mut e, &a, &baseline, (id, name), None, "removed-restart");
+        phase(&mut e, &a, &fixture, 8, "removed-restart", "absent");
         drop(e);
         drop(a);
         drop(fixture);
