@@ -127,10 +127,14 @@ public class BrowserWindow {
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-    public static void ConfirmSave(IntPtr dlg) {
+    public static bool ConfirmSave(int process) {
+        // The shell may publish the dialog handle before its controls are ready.
+        var dlg=SaveDialog(process);
+        if(dlg==IntPtr.Zero || !IsWindowVisible(dlg) || !IsWindowEnabled(dlg)) return false;
         var button=GetDlgItem(dlg,1);
-        if(button==IntPtr.Zero || !IsWindowVisible(button) || !IsWindowEnabled(button)) throw new Exception("Save button unavailable");
+        if(button==IntPtr.Zero || !IsWindowVisible(button) || !IsWindowEnabled(button)) return false;
         if(!PostMessage(button,0xf5,IntPtr.Zero,IntPtr.Zero)) throw new Exception("Save click failed");
+        return true;
     }
     public static void Click(IntPtr h, string button) {
         Rect r;
@@ -344,8 +348,13 @@ public class BrowserWindow {
             if ($dialog -ne [IntPtr]::Zero) {break}
         }
         if ($dialog -eq [IntPtr]::Zero) {throw 'Save As not shown'}
-        Start-Sleep -Milliseconds 1200
-        [BrowserWindow]::ConfirmSave($dialog)
+        $clicked=$false
+        for ($i=0; $i -lt 100; $i++) {
+            Start-Sleep -Milliseconds 150
+            if ($page.HasExited) {throw 'Browser exited while opening Save As'}
+            if ([BrowserWindow]::ConfirmSave($page.Id)) {$clicked=$true; break}
+        }
+        if (!$clicked) {throw 'Save button unavailable after 15 seconds'}
         for ($i=0; $i -lt 80; $i++) {
             Start-Sleep -Milliseconds 200
             if ((Test-Path "$target/private.txt") -and (Get-Item "$target/private.txt").Length -eq 12) {break}
