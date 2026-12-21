@@ -144,7 +144,8 @@ try {
 using System;
 using System.Runtime.InteropServices;
 public class BrowserWindow {
-    public static bool StudioLayout;
+    public static bool StudioLayout, ServiceDeckLayout, BookmarkBarVisible;
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect r);
@@ -173,7 +174,36 @@ public class BrowserWindow {
     [DllImport("user32.dll")] static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Rect rect,uint count);
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] public static extern IntPtr GetClipboardOwner();
+    public static int[] ServiceDeckPoint(string button,int width,int height,int top,int fieldLeft,int fieldRight,int fieldMid) {
+        switch(button) {
+            case "sets":
+                // Services rail is 9 entries; Tab sets is index 6, after the gap.
+                int step=Math.Clamp((height-top-94-8-12)/9,22,38);
+                return new int[]{80,top+94+6*step+8+(step-2)/2};
+            case "add-article": case "save-set":
+                // Panels paint the primary action beside the native search EDIT.
+                return new int[]{fieldRight+99,fieldMid};
+            case "restore":
+                // Open the body (not the delete icon) of the first saved set row.
+                return new int[]{fieldLeft+46,fieldMid+99};
+            case "pause": case "resume": case "cancel":
+                int side=width<720?145:width<830?166:212;
+                int deck=Math.Min(1136,width-side);
+                int library=Math.Min(1080,deck-2*Math.Clamp(deck/18,14,48));
+                int right=side+(deck-library)/2+library-36;
+                bool table=library>=700;
+                int offset=button=="cancel"?18:table?96:52;
+                return new int[]{right-offset,fieldMid+(library>=690?100:148)};
+            case "swap": return new int[]{width*62/100,top+17};
+            default: throw new ArgumentException(button);
+        }
+    }
     public static void Click(IntPtr h, string button) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {ClickClient(h,button);}
+        finally {if(previous!=IntPtr.Zero)SetThreadDpiAwarenessContext(previous);}
+    }
+    static void ClickClient(IntPtr h, string button) {
         Rect r;
         if (!GetClientRect(h, out r)) throw new Exception("Missing window");
         double scale=GetDpiForWindow(h)/96.0;
@@ -186,7 +216,29 @@ public class BrowserWindow {
         // taller header than the older candidate used by the release verifier.
         Rect edit; if(!GetWindowRect(GetDlgItem(h,101),out edit))throw new Exception("Missing address field");
         MapWindowPoints(IntPtr.Zero,h,ref edit,2);
-        int nav=(int)Math.Round(edit.y/scale)+9, inset=nav>=71?8:0;
+        int addressCenter=(int)Math.Round((edit.y+edit.h)/(2*scale));
+        int nav=ServiceDeckLayout?addressCenter:(int)Math.Round(edit.y/scale)+9;
+        int inset=nav>=71?8:0;
+        int chromeTop=addressCenter+(addressCenter>=75?26:20)+(BookmarkBarVisible?30:0);
+        bool libraryPoint=button=="sets" || button=="add-article" || button=="save-set" ||
+            button=="restore" || button=="pause" || button=="resume" || button=="cancel" || button=="swap";
+        if(ServiceDeckLayout && libraryPoint){
+            Rect field=new Rect();
+            if(button!="sets" && button!="swap"){
+                var hwnd=GetDlgItem(h,102);
+                if(hwnd==IntPtr.Zero || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd,out field) || field.w<=field.x || field.h<=field.y)
+                    throw new Exception("Missing native service edit for fixture click");
+                MapWindowPoints(IntPtr.Zero,h,ref field,2);
+            }
+            var pt=ServiceDeckPoint(button,width,height,chromeTop,
+                (int)Math.Round(field.x/scale),(int)Math.Round(field.w/scale),(int)Math.Round((field.y+field.h)/(2*scale)));
+            if(pt[0]<0 || pt[0]>=width || pt[1]<0 || pt[1]>=height)
+                throw new Exception("Service fixture resolved outside the client");
+            var hit=(IntPtr)(((int)Math.Round(pt[1]*scale)<<16)|(int)Math.Round(pt[0]*scale));
+            if(!PostMessage(h,0x201,(IntPtr)1,hit) || !PostMessage(h,0x202,IntPtr.Zero,hit))
+                throw new Exception("Could not dispatch service fixture click");
+            return;
+        }
         int step=StudioLayout?Math.Clamp((height-92-inset-93)/15,14,41):Math.Clamp((height-92-inset-99)/14,21,41);
         int x,y;
         switch(button) {
@@ -240,7 +292,10 @@ public class BrowserWindow {
     $studioCandidate=Test-Path -LiteralPath (Join-Path $dir 'filters/easylist.txt')
     if($env:EXPECTED_SOURCE -and !$studioCandidate){ throw 'New candidate is missing its bundled network filter data' }
     [BrowserWindow]::StudioLayout=$studioCandidate
-    $servicePages=[IO.File]::ReadAllText($profileFile).Contains("O`t49`t0`n")
+    $serviceProfile=[IO.File]::ReadAllText($profileFile)
+    $servicePages=$serviceProfile.Contains("O`t49`t0`n")
+    [BrowserWindow]::ServiceDeckLayout=$studioCandidate -and $servicePages -and ([version]$env:EXPECTED_VERSION -ge [version]'0.8.9')
+    [BrowserWindow]::BookmarkBarVisible=$serviceProfile.Contains("O`t10`t1`n")
     if ($env:EXPECTED_SOURCE -and !$servicePages) {throw 'Built candidate has no default-off service overlay setting'}
     if ($servicePages) {
         Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs')
@@ -368,19 +423,23 @@ public class BrowserWindow {
             throw 'Clean copy failed'
         }
         Write-Host 'Clean copy passed'
-        Set-SmokeCheckpoint 'reading-and-tab-sets'
+        Set-SmokeCheckpoint 'reading-open'
         [BrowserWindow]::Click($page.MainWindowHandle, 'reading')
         Wait-Title $page 'Список чтения — NOIVARD'
+        Set-SmokeCheckpoint 'reading-save'
         [BrowserWindow]::Click($page.MainWindowHandle, 'add-article')
         Wait-LibraryEntry 'reading'
+        Set-SmokeCheckpoint 'tab-sets-open'
         [BrowserWindow]::Click($page.MainWindowHandle, 'sets')
         Wait-Title $page 'Наборы вкладок — NOIVARD'
+        Set-SmokeCheckpoint 'tab-sets-save'
         [BrowserWindow]::Click($page.MainWindowHandle, 'save-set')
         Wait-LibraryEntry 'sets'
         if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close after saving tabs failed'}
     } finally {
         if (!$page.HasExited) { $page.Kill() }
     }
+    Set-SmokeCheckpoint 'tab-sets-persist'
     [IO.File]::WriteAllText($profileFile,$withRule + "X`t127.0.0.1`n")
     Test-Page 'Allowed' "$baseUrl/exception.html" -fresh
     [IO.File]::WriteAllText($profileFile,$prefs)
@@ -390,7 +449,7 @@ public class BrowserWindow {
     if ($article.url -ne $url -or $article.read -ne $false -or $article.label -ne 'Blocked') {throw 'Invalid saved article'}
     if ($saved.name -ne 'Blocked' -or $saved.selected -ne 0 -or $saved.tabs.Count -ne 1 -or $saved.tabs[0].url -ne $url) {throw 'Invalid saved tab set'}
     Write-Host 'Custom filter, per-site exception, reading list and tab set persistence passed'
-    Set-SmokeCheckpoint 'split-and-transfer'
+    Set-SmokeCheckpoint 'split-layout'
     # A local page reports its actual CSS viewport size through the window title.
     Set-Content "$www/width.html" -Encoding utf8 -Value '<!doctype html><script>window.onresize = () => document.title = "Width-" + innerWidth; window.onresize()</script>'
     [IO.File]::WriteAllText($profileFile,$prefs.Replace("O`t27`t1`n","O`t27`t0`n"))
@@ -428,6 +487,7 @@ public class BrowserWindow {
         Wait-Width $page ($windowWidth*0.46) ($windowWidth*0.54) $true | Out-Null
         [BrowserWindow]::Click($page.MainWindowHandle, 'resize')
         Wait-Width $page ($half+25) $windowWidth $true | Out-Null
+        Set-SmokeCheckpoint 'split-set-save'
         [BrowserWindow]::Click($page.MainWindowHandle, 'reading')
         Wait-Title $page 'Список чтения — NOIVARD'
         [BrowserWindow]::Click($page.MainWindowHandle, 'sets')
@@ -440,6 +500,7 @@ public class BrowserWindow {
         }
         if ($saved.split.ratio -ne 62 -or $saved.tabs.Count -ne 2) {throw 'Lost pane layout'}
         if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close before restart failed'}
+        Set-SmokeCheckpoint 'split-set-restore'
         $page = Start-Process $exe -ArgumentList '--new-window' -PassThru
         Wait-Title $page '* — NOIVARD'
         [BrowserWindow]::Click($page.MainWindowHandle, 'reading')
@@ -459,24 +520,35 @@ public class BrowserWindow {
         Set-Content "$www/$name.html" -Value $html.Replace('NAME',$name)
         $page = Start-Process $exe -ArgumentList '--new-window',"http://127.0.0.1:17836/$name.html" -PassThru
         try {
+            Set-SmokeCheckpoint 'transfer-open'
             Wait-Title $page 'Transfer*'
             $hostWindow=$page.MainWindowHandle
-            [BrowserWindow]::Click($hostWindow, 'list')
             if ($servicePages) {
+                # Click the production toolbar and real native footer, using
+                # the same mouse activation path checked by service-smoke.
+                $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$hostWindow) } 'foreground transfer fixture'
+                [ServiceSmoke]::ClickDownloadsArrow($hostWindow)
                 $fly=Wait-ServiceFlyout $hostWindow
                 if ([ServiceSmoke]::Title($hostWindow) -notlike 'Transfer*') {throw 'Toolbar replaced site during transfer'}
-                [ServiceSmoke]::AllDownloads($fly)
+                $null=Wait-ServiceState { [ServiceSmoke]::DownloadsFlyoutHasInput($hostWindow,$fly) } 'active transfer flyout'
+                [ServiceSmoke]::AllDownloads($hostWindow,$fly)
+                Wait-StablyClosedFlyout $hostWindow
+            }else{
+                [BrowserWindow]::Click($hostWindow,'list')
             }
             Wait-Title $page 'Загрузки*загружается*'
             if ($name -eq 'slow') {
+                Set-SmokeCheckpoint 'transfer-pause'
                 [BrowserWindow]::Click($page.MainWindowHandle, 'pause')
                 Wait-Title $page 'Загрузки*на паузе*'
                 Start-Sleep -Seconds 1
+                Set-SmokeCheckpoint 'transfer-resume'
                 [BrowserWindow]::Click($page.MainWindowHandle, 'resume')
                 Wait-Title $page 'Загрузки*загружается*'
                 Wait-Title $page 'Загрузки — NOIVARD'
                 if ((Get-Item "$target/slow.txt").Length -ne 8388608) {throw 'Incomplete resumed download'}
             } else {
+                Set-SmokeCheckpoint 'transfer-cancel'
                 [BrowserWindow]::Click($page.MainWindowHandle, 'cancel')
             }
             Wait-Title $page 'Загрузки — NOIVARD'
