@@ -64,6 +64,21 @@ try {
         }
     }
     Test-Page 'Ready-42'
+    # The first URL is saved by default. Verify an ordinary restart before
+    # isolating later scenarios, which each expect exactly one fresh page.
+    $sessionText=[IO.File]::ReadAllText($profileFile)
+    if(!$sessionText.Contains("O`t1`t1`n") -or !$sessionText.Contains("O`t3`t1`n") -or !$sessionText.Contains("T`tReady-42`t")){throw 'Missing session or defaults'}
+    $resumed=Start-Process $exe -PassThru
+    try {
+        for($i=0;$i -lt 100;$i++){
+            Start-Sleep -Milliseconds 150
+            $resumed.Refresh()
+            if($resumed.MainWindowTitle -like 'Ready-42*'){break}
+        }
+        if($resumed.MainWindowTitle -notlike 'Ready-42*'){throw 'Session did not restore on startup'}
+        if(!$resumed.CloseMainWindow() -or !$resumed.WaitForExit(8000)){throw 'Exit after session restore failed'}
+    }finally{if(!$resumed.HasExited){$resumed.Kill()}}
+    [IO.File]::WriteAllText($profileFile,$sessionText.Replace("O`t1`t1`n","O`t1`t0`n"))
     # A local download must use the configured directory, keep existing files and
     # record the final, collision-free name reported by WebView2.
     $target = New-Item -ItemType Directory -Path "$root/Тест загрузки"

@@ -374,16 +374,14 @@ mod native {
             if hash(&bytes)? != self.digest {
                 return Err(INVALID);
             }
-            let child = Command::new(&self.path)
+            Command::new(&self.path)
                 .current_dir(self.path.parent().ok_or(IO)?)
+                .arg("/S")
+                .arg(format!("/NOIVARDUPDATE={}", std::process::id()))
                 .spawn()
                 .map_err(|_| IO)?;
-            // Keep setup alive independently when the browser closes.
-            thread::spawn(move || {
-                let mut child = child;
-                let _ = child.wait();
-                drop(self);
-            });
+            // The child is an independent NSIS process. The OS keeps its
+            // executable mapped until exit, cleanup() removes old packages.
             Ok(())
         }
     }

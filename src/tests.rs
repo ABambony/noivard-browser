@@ -219,7 +219,7 @@ fn toolbar() {
         assert!(scene.hits.iter().any(|(_, op)| *op == Act::Do(k)));
     }
 }
-fn test_dir(name: &str) -> PathBuf {
+pub(crate) fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "noivard-{name}-{}-{}",
         std::process::id(),
@@ -697,7 +697,8 @@ fn scrollbar_reaches_both_ends_and_clips_partially_visible_rows() {
                 assert!(s
                     .hits
                     .iter()
-                    .any(|(_, act)| *act == Act::Set(OPTS.len() - 1)));
+                    .any(|(_, act)| *act
+                        == Act::Set(OPTS.iter().rposition(|o| o.1 == LOOK).unwrap())));
             }
         }
     }
@@ -1036,4 +1037,86 @@ fn panel_transitions_finish_and_respect_reduced_motion() {
     assert_eq!(a.motion.row_offset(5), 0);
     assert_eq!(a.motion.nav_y(100, |_| Some(40)), 100);
     assert!(!a.motion.running());
+}
+
+#[test]
+fn upgrade_defaults_keep_opt_out_after_migration() {
+    let mut p = Prefs::decode("NOIVARD4\nO\t1\t0\nO\t3\t0\n");
+    assert_eq!((p.v[1], p.v[3]), (1, 1));
+    p.v[1] = 0;
+    p.v[3] = 0;
+    let p = Prefs::decode(&p.encode());
+    assert_eq!((p.v[1], p.v[3]), (0, 0));
+    assert_eq!(Prefs::decode("NOIVARD4\nO\t1\t0\nO\t14\t0\n").v[1], 0);
+    assert_eq!(Prefs::decode("NOIVARD4\nO\t1\t2\n").v[1], 2);
+}
+#[test]
+fn active_start_and_closed_sites_survive_restart() {
+    let dir = test_dir("active-start");
+    let mut a = App::new(Prefs::default(), false, dir.clone());
+    a.tabs[0].link = Link::new("one", "https://example.org/");
+    a.add(Link::new("two", "https://two.org/"), false);
+    let mut t = a.tabs.pop().unwrap();
+    t.zoom = 140;
+    t.muted = true;
+    a.remember_closed(1, t);
+    a.add(Link::new("Новая вкладка", ""), true);
+    a.checkpoint().unwrap();
+    let mut b = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    assert_eq!(b.tabs.len(), 2);
+    assert!(b.home());
+    assert!(b.reopen());
+    assert!(b.tab().muted);
+    assert_eq!(b.tab().zoom, 140);
+    assert_eq!(b.tab().link.url, "https://two.org/");
+    b.prefs.v[14] = 0;
+    let t = b.tabs.pop().unwrap();
+    b.select(0);
+    b.remember_closed(2, t);
+    b.checkpoint().unwrap();
+    assert!(Prefs::load(&dir).unwrap().recent.is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn handoff_restores_once_without_changing_startup() {
+    let dir = test_dir("handoff");
+    let mut p = Prefs::default();
+    p.v[1] = 0;
+    let mut a = App::new(p, false, dir.clone());
+    a.add(Link::new("left", "https://left.org"), true);
+    a.add(Link::new("right", "https://right.org"), true);
+    a.tabs[1].zoom = 155;
+    a.tabs[2].muted = true;
+    a.ratio = 44;
+    a.split = Some([a.tabs[2].id, a.tabs[1].id]);
+    let pid = std::process::id();
+    a.stage_restart(pid).unwrap();
+    let p = Prefs::load(&dir).unwrap();
+    assert!(p.session.is_empty());
+    let b = App::resume(p.clone(), dir.clone(), pid, pid).unwrap();
+    assert!(App::resume(p.clone(), dir.clone(), pid, pid).is_err());
+    assert_eq!((b.tabs.len(), b.at, b.ratio, b.prefs.v[1]), (3, 2, 44, 0));
+    assert!(b.tab().muted && b.tabs[1].zoom == 155);
+    assert_eq!(b.split.unwrap(), [b.tabs[2].id, b.tabs[1].id]);
+    let mut private = App::new(p, true, dir.clone());
+    assert!(private.stage_restart(pid).is_err());
+    a.downloads
+        .push(downloads::Entry::new(0, "file.txt".into()));
+    assert!(a.stage_restart(pid).is_err());
+    assert!(!session::restart_path(&dir, pid, pid).exists());
+    fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn duplicates_never_include_pinned_playing_or_downloading_tabs() {
+    let mut a = new();
+    for _ in 0..5 {
+        a.add(Link::new("same", "https://example.org"), false);
+    }
+    a.tabs[1].pinned = true;
+    a.tabs[3].playing = true;
+    a.downloads
+        .push(downloads::Entry::new(a.tabs[4].id, "large.zip".into()));
+    assert_eq!(a.duplicates(2), vec![5]);
+    a.tabs[5].link.url.push_str("#different");
+    assert!(a.duplicates(2).is_empty());
 }

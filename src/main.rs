@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
+mod cache;
 mod clean_link;
 mod downloads;
 mod icons;
@@ -7,6 +8,7 @@ mod library;
 mod motion;
 mod privacy;
 mod profile;
+mod session;
 mod suggestions;
 mod workspace;
 #[cfg(test)]
@@ -76,13 +78,13 @@ const ENGINES: [&str; 5] = ["Google", "DuckDuckGo", "Bing", "Яндекс", "Bra
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
 const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
 const MAX_PINS: usize = 18;
-const OPTS: [(&str, usize, &[&str], usize); 48] = [
+const OPTS: [(&str, usize, &[&str], usize); 49] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
         "При запуске",
         GENERAL,
         &["Новая вкладка", "Прошлые вкладки", "Домашний сайт"],
-        0,
+        1,
     ),
     (
         "Открывать новые ссылки",
@@ -94,7 +96,7 @@ const OPTS: [(&str, usize, &[&str], usize); 48] = [
         "Последняя вкладка",
         GENERAL,
         &["Закрыть окно", "Открыть стартовую"],
-        0,
+        1,
     ),
     ("Домой", GENERAL, &["Новая вкладка", "Мой сайт"], 0),
     ("Цвет интерфейса", LOOK, &["Тёмный", "Светлый"], 0),
@@ -167,6 +169,12 @@ const OPTS: [(&str, usize, &[&str], usize); 48] = [
         1,
     ),
     ("Ярлыков в ряду", LOOK, &["Авто", "6", "8", "9"], 0),
+    (
+        "Кэш сайтов на диске",
+        SMART,
+        &["Авто", "128 МБ", "512 МБ", "1 ГБ", "2 ГБ"],
+        2,
+    ),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {
@@ -323,6 +331,7 @@ struct Prefs {
     history: Vec<Link>,
     home: String,
     folder: String,
+    recent: Vec<(usize, library::SavedTab)>,
     session: Vec<Link>,
     tab_flags: Vec<(bool, bool)>,
     tab_zoom: Vec<i32>,
@@ -350,6 +359,7 @@ impl Default for Prefs {
             history: vec![],
             home: "https://www.google.com/".into(),
             folder: String::new(),
+            recent: vec![],
             session: vec![],
             tab_flags: vec![],
             tab_zoom: vec![],
@@ -404,7 +414,7 @@ impl Prefs {
     }
     fn encode(&self) -> String {
         let mut s = format!(
-            "NOIVARD4\nH\t{}\nD\t{}\nA\t{}\n",
+            "NOIVARD4\nS\t1\nH\t{}\nD\t{}\nA\t{}\n",
             clean(&self.home),
             clean(&self.folder),
             self.selected
@@ -421,16 +431,34 @@ impl Prefs {
         for name in &self.exceptions {
             s += &format!("X\t{name}\n")
         }
-        for (kind, list) in [
-            ("P", &self.pins),
-            ("B", &self.stars),
-            ("V", &self.history),
-            ("T", &self.session),
-        ] {
+        for (kind, list) in [("P", &self.pins), ("B", &self.stars), ("V", &self.history)] {
             for l in list {
                 if web(&l.url) {
                     s += &format!("{kind}\t{}\t{}\n", clean(&l.label), l.url)
                 }
+            }
+        }
+        self.encode_tabs(&mut s);
+        s
+    }
+    fn encode_tabs(&self, out: &mut String) {
+        let mut s = String::new();
+        for link in &self.session {
+            if web(&link.url) {
+                s += &format!("T\t{}\t{}\n", clean(&link.label), link.url)
+            } else if link.url.is_empty() {
+                s += "N\n"
+            }
+        }
+        for (index, t) in &self.recent {
+            if web(&t.link.url) {
+                s += &format!(
+                    "C\t{index}\t{}\t{}\t{}\t{}\n",
+                    t.zoom,
+                    t.pinned as u8 + 2 * t.muted as u8,
+                    clean(&t.link.label),
+                    t.link.url
+                )
             }
         }
         for (i, (pinned, muted)) in self.tab_flags.iter().enumerate() {
@@ -444,7 +472,7 @@ impl Prefs {
         if let Some(([left, right], ratio)) = self.layout {
             s += &format!("L\t{left}\t{right}\t{ratio}\n");
         }
-        s
+        out.push_str(&s);
     }
     fn decode(s: &str) -> Self {
         let mut p = Self::default();
@@ -471,6 +499,32 @@ impl Prefs {
                 }
                 "W" => p.wallpaper = clean(k),
                 "D" => p.folder = clean(k),
+                "N" => {
+                    p.session.push(Link::new("Новая вкладка", ""));
+                    p.tab_zoom.push(ZOOMS[p.v[19]]);
+                    p.tab_flags.push((false, false));
+                }
+                "C" if p.recent.len() < 24 => {
+                    if let (Ok(index), Ok(zoom), Some(flags), Some(label), Some(url)) = (
+                        k.parse(),
+                        val.parse::<i32>(),
+                        a.next().and_then(|s| s.parse::<u8>().ok()),
+                        a.next(),
+                        a.next(),
+                    ) {
+                        if web(url) {
+                            p.recent.push((
+                                index,
+                                library::SavedTab {
+                                    link: Link::new(label, url),
+                                    zoom: zoom.clamp(30, 400),
+                                    pinned: flags & 1 != 0,
+                                    muted: flags & 2 != 0,
+                                },
+                            ));
+                        }
+                    }
+                }
                 "A" => p.selected = k.parse().unwrap_or(0),
                 "Z" => {
                     if let (Ok(i), Ok(z)) = (k.parse::<usize>(), val.parse::<i32>()) {
@@ -518,6 +572,16 @@ impl Prefs {
                 }
                 _ => {}
             }
+        }
+        // Old versions wrote both defaults into every profile, even untouched ones.
+        if !s.lines().any(|line| line == "S\t1") {
+            p.v[3] = 1;
+            if p.v[1] == 0 && p.v[14] != 0 {
+                p.v[1] = 1;
+            }
+        }
+        if p.v[14] == 0 || p.v[1] != 1 {
+            p.recent.clear();
         }
         p.layout = p.layout.filter(|([l, r], _)| {
             l != r && *l < p.session.len() && *r < p.session.len() && [*l, *r].contains(&p.selected)
@@ -598,6 +662,11 @@ struct App {
     favicons: std::collections::HashMap<String, std::rc::Rc<win::graphics::Picture>>,
     suggestions: suggestions::Suggestions,
     downloads: Vec<downloads::Entry>,
+    #[cfg(windows)]
+    primary: Option<fs::File>,
+    #[cfg(windows)]
+    secondary: bool,
+    cache_info: String,
     baseline: Prefs,
     prefs: Prefs,
     tabs: Vec<Tab>,
@@ -622,6 +691,7 @@ struct App {
     time: String,
     date: String,
     timing: String,
+    updating: bool,
     status: String,
     blocked: u64,
     hover: i32,
@@ -656,6 +726,11 @@ impl App {
             rail_anchor: 0,
             report: vec![],
             tab_blocked: 0,
+            #[cfg(windows)]
+            primary: None,
+            #[cfg(windows)]
+            secondary: false,
+            cache_info: "Подсчёт…".into(),
             baseline: prefs.clone(),
             #[cfg(windows)]
             favicons: Default::default(),
@@ -683,6 +758,7 @@ impl App {
             time: "10:24".into(),
             date: "воскресенье, 20 декабря".into(),
             timing: "".into(),
+            updating: false,
             status: "Проверить сейчас".into(),
             blocked: 0,
             hover: -1,
@@ -695,6 +771,9 @@ impl App {
             prefs,
         };
         if !private && a.prefs.v[1] == 1 {
+            if a.prefs.v[14] != 0 {
+                a.closed = a.prefs.recent.clone();
+            }
             for (i, link) in a.prefs.session.clone().into_iter().enumerate() {
                 a.add(link, false);
                 if let Some(&zoom) = a.prefs.tab_zoom.get(i) {
@@ -753,6 +832,16 @@ impl App {
         let Some((index, saved)) = self.closed.pop() else {
             return false;
         };
+        if self.tabs.len() == 1 && self.home() && !self.tab().pinned {
+            self.next += 1;
+            let mut tab = Tab::new(self.next, saved.zoom);
+            tab.link = saved.link;
+            tab.pinned = saved.pinned;
+            tab.muted = saved.muted;
+            self.tabs[0] = tab;
+            self.select(0);
+            return true;
+        }
         let boundary = self.tabs.iter().take_while(|t| t.pinned).count();
         let at = if saved.pinned {
             index.min(boundary)
@@ -771,6 +860,28 @@ impl App {
         }
         self.select(at);
         true
+    }
+    fn duplicates(&self, keep: usize) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        let protected = |i: usize, t: &Tab| {
+            i == keep
+                || t.pinned
+                || t.playing
+                || self.split.is_some_and(|s| s.contains(&t.id))
+                || self.downloads.iter().any(|d| d.tab == t.id && d.active())
+        };
+        for (i, t) in self.tabs.iter().enumerate() {
+            if protected(i, t) {
+                seen.insert(&t.link.url);
+            }
+        }
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                (!protected(i, t) && web(&t.link.url) && !seen.insert(&t.link.url)).then_some(i)
+            })
+            .collect()
     }
     fn bulk_close_targets(&self, keep: usize, right_only: bool) -> Vec<usize> {
         self.tabs
@@ -816,37 +927,66 @@ impl App {
         if self.private {
             return;
         }
-        self.prefs.session.clear();
-        self.prefs.tab_flags.clear();
-        self.prefs.tab_zoom.clear();
-        self.prefs.layout = None;
-        self.prefs.selected = 0;
-        if self.prefs.v[1] == 1 {
+        if self.checkpoint().is_err() {
+            self.note("Не удалось записать профиль")
+        }
+    }
+    fn checkpoint(&mut self) -> std::io::Result<()> {
+        if self.private {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if self.secondary {
+            self.primary = win::restart::primary(&self.dir);
+            self.secondary = self.primary.is_none();
+            if self.secondary {
+                return self.persist();
+            }
+        }
+        let mut snapshot = Prefs::default();
+        snapshot.v = self.prefs.v;
+        self.capture_tabs(&mut snapshot, false);
+        self.prefs.take_tabs(snapshot);
+        self.persist()
+    }
+    fn capture_tabs(&self, p: &mut Prefs, force: bool) {
+        p.session.clear();
+        p.tab_flags.clear();
+        p.tab_zoom.clear();
+        p.layout = None;
+        p.selected = 0;
+        p.recent.clear();
+        if force || p.v[1] == 1 {
+            if p.v[1] == 1 && p.v[14] != 0 {
+                p.recent = self.closed.clone();
+            }
+            let preserve_empty = force || self.tabs.iter().any(|t| web(&t.link.url));
             let mut sides = [None; 2];
             for (i, t) in self.tabs.iter().enumerate() {
-                if web(&t.link.url) {
+                if web(&t.link.url)
+                    || (preserve_empty
+                        && t.link.url.is_empty()
+                        && (force || i == self.at || t.pinned))
+                {
                     if let Some(side) = self
                         .split
                         .and_then(|pair| pair.iter().position(|&id| id == t.id))
                     {
-                        sides[side] = Some(self.prefs.session.len());
+                        sides[side] = Some(p.session.len());
                     }
-                    self.prefs.tab_zoom.push(t.zoom);
+                    p.tab_zoom.push(t.zoom);
                     if i == self.at {
-                        self.prefs.selected = self.prefs.session.len()
+                        p.selected = p.session.len()
                     }
-                    self.prefs.session.push(t.link.clone());
-                    self.prefs.tab_flags.push((t.pinned, t.muted));
+                    p.session.push(t.link.clone());
+                    p.tab_flags.push((t.pinned, t.muted));
                 }
             }
             if let [Some(l), Some(r)] = sides {
                 if self.split.is_some_and(|pair| pair.contains(&self.tab().id)) {
-                    self.prefs.layout = Some(([l, r], self.ratio));
+                    p.layout = Some(([l, r], self.ratio));
                 }
             }
-        }
-        if self.persist().is_err() {
-            self.note("Не удалось записать профиль")
         }
     }
     fn tab(&self) -> &Tab {

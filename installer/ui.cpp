@@ -118,6 +118,7 @@ struct Surface {
 };
 struct Window {
     Page page = Welcome;
+    unsigned closeChecks = 0;
     bool blocked = false, keyboard = false, runtime = false, dirty = true;
     int copied = 0;
     int step = 0, hot = 0, down = 0;
@@ -231,6 +232,37 @@ bool copyFolder(HWND h) {
         GlobalFree(handle);
     return ok;
 }
+// Older browsers launch the interactive wizard. Request normal shutdown of
+// this installation only. Browser confirmations (including downloads) still apply.
+bool requestBrowserClose(HWND h) {
+    wchar_t target[1200];
+    if (FAILED(StringCchPrintfW(target, ARRAYSIZE(target), L"%s\\NOIVARD.exe", job.folder)))
+        return false;
+    if (MessageBoxW(h,
+                    L"Закрыть окна NOIVARD и продолжить обновление?\n\n"
+                    L"Сохраните введённый текст. Если восстановление вкладок было выключено, "
+                    L"старая версия не сохранит открытые сайты. Приватные вкладки будут закрыты.",
+                    L"NOIVARD", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+        return false;
+    bool requested = false;
+    HWND window = nullptr;
+    while ((window = FindWindowExW(nullptr, window, L"NOIVARDWindow", nullptr)) != nullptr) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process)
+            continue;
+        wchar_t image[1200];
+        DWORD size = ARRAYSIZE(image);
+        if (QueryFullProcessImageNameW(process, 0, image, &size) && !_wcsicmp(target, image)) {
+            if (PostMessageW(window, WM_CLOSE, 0, 0))
+                requested = true;
+        }
+        CloseHandle(process);
+    }
+    return requested;
+}
+
 void act(HWND h, int id) {
     if (id == Minimize) {
         ShowWindow(h, SW_MINIMIZE);
@@ -248,6 +280,10 @@ void act(HWND h, int id) {
         return;
     if (id == Primary) {
         if (FindWindow(L"NOIVARDWindow", nullptr)) {
+            if (ui->closeChecks)
+                return;
+            if (job.mode == Update && requestBrowserClose(h) && SetTimer(h, 2, 200, nullptr))
+                ui->closeChecks = 150;
             ui->blocked = true;
             refresh(h);
             focus(h, Primary);
@@ -361,6 +397,16 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_TIMER:
+        if (w == 2 && ui->closeChecks) {
+            const bool closed = FindWindow(L"NOIVARDWindow", nullptr) == nullptr;
+            if (--ui->closeChecks == 0 || closed) {
+                KillTimer(h, 2);
+                ui->closeChecks = 0;
+                refresh(h);
+                if (closed && ui->page == Welcome)
+                    act(h, Primary);
+            }
+        }
         if (w == 1) {
             KillTimer(h, 1);
             ui->copied = 0;

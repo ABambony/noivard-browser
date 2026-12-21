@@ -20,6 +20,7 @@ pub struct Article {
     pub read: bool,
 }
 
+#[derive(Clone, PartialEq)]
 pub struct SavedTab {
     pub link: Link,
     pub pinned: bool,

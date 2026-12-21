@@ -112,6 +112,31 @@ try {
  Save-Chrome $p.MainWindowHandle '13-hidden-buttons'
  if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close after visibility check failed'}
 } finally {if(!$p.HasExited){$p.Kill()}}
+# Exercise the same silent handoff as Pending::launch. Use a disposable
+# profile and an identical installer, without fetching or faking a GitHub release.
+$p=Open-Browser
+$group=$p.Id
+$snapshot=Join-Path $profileDir "restart-$group-$group.tabs"
+[IO.File]::WriteAllText($snapshot,"NOIVARD4`nS`t1`nA`t0`nN`nEND`n")
+$gate=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,"Local\NOIVARD.Restart.$group")
+try{
+ $handoff=Start-Process (Resolve-Path dist/NOIVARD-Setup.exe) -ArgumentList '/S',"/NOIVARDUPDATE=$group" -PassThru
+ if(!$gate.WaitOne(10000) -or $handoff.HasExited){throw 'Installer did not acknowledge restart'}
+ if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Failed to release browser for upgrade'}
+ if(!$handoff.WaitForExit(40000) -or $handoff.ExitCode -ne 0){throw 'Silent upgrade failed'}
+ for($i=0;$i -lt 100;$i++){
+  Start-Sleep -Milliseconds 120
+  $resumed=Get-Process -Name NOIVARD -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq [IO.Path]::GetFullPath("$dir\NOIVARD.exe") -and $_.MainWindowTitle -like '* — NOIVARD'} | Select-Object -First 1
+  if($resumed -and !(Test-Path $snapshot)){break}
+ }
+ if(!$resumed -or (Test-Path $snapshot)){throw 'Restart did not consume the snapshot'}
+ if(!$resumed.CloseMainWindow() -or !$resumed.WaitForExit(8000)){throw 'Failed to close restarted browser'}
+ Write-Host 'Silent installer waited for exit, restarted and consumed the tab snapshot'
+}finally{
+ $gate.Dispose()
+ if(!$p.HasExited){$p.Kill()}
+ if($resumed -and !$resumed.HasExited){$resumed.Kill()}
+}
 $task=Start-Process "$dir/Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
 if($task.ExitCode -ne 0){throw 'Uninstall failed'}
 Rename-Item $profileDir ('chrome-smoke-'+[guid]::NewGuid())

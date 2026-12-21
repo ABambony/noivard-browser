@@ -3,6 +3,7 @@ Unicode true
 !addplugindir /x86-unicode "${PAYLOAD}"
 !include "x64.nsh"
 !include "WordFunc.nsh"
+!include "FileFunc.nsh"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NOIVARDBrowser"
 !define CLIENT "Software\Clients\StartMenuInternet\NOIVARDBrowser"
 !define URLCLASS "Software\Classes\NOIVARD.URL"
@@ -37,6 +38,7 @@ Var Interactive
 Var FirstRun
 Var Theme
 Var TempExe
+Var UpdatePID
 
 ; /S bypasses the window completely. In interactive mode only the native
 ; plug-in owns a window. Keep it loaded until the UI thread has finished.
@@ -107,6 +109,52 @@ Var TempExe
 
 Function .onInit
   !insertmacro Init install
+  ; Normal /S installation must not auto-start anything. Only a confirmed
+  ; browser update supplies a parent PID. Never accept a command or path.
+  StrCpy $UpdatePID 0
+  ${If} $Interactive == 0
+    ${GetParameters} $0
+    ${GetOptions} "$0" "/NOIVARDUPDATE=" $1
+    ${IfNot} ${Errors}
+      IntOp $UpdatePID $1 + 0
+      ${If} $UpdatePID != 0
+        System::Call 'kernel32::OpenProcess(i 0x100000, i 0, i $UpdatePID) p.r2'
+        ${If} $2 == 0
+          SetErrorLevel 2
+          Abort
+        ${EndIf}
+        System::Call 'kernel32::OpenEventW(i 2, i 0, w "Local\NOIVARD.Restart.$UpdatePID") p.r3'
+        ${If} $3 == 0
+          SetErrorLevel 2
+          Abort
+        ${EndIf}
+        System::Call 'kernel32::SetEvent(p r3) i.r4'
+        System::Call 'kernel32::CloseHandle(p r3)'
+        ${If} $4 == 0
+          SetErrorLevel 2
+          Abort
+        ${EndIf}
+        ${If} $2 != 0
+          System::Call 'kernel32::WaitForSingleObject(p r2, i 30000) i.r3'
+          System::Call 'kernel32::CloseHandle(p r2)'
+          ${If} $3 != 0
+            SetErrorLevel 2
+            Abort
+          ${EndIf}
+        ${EndIf}
+        ; Other windows may still be releasing their WebView2 controllers.
+        StrCpy $3 100
+        wait_windows:
+          Sleep 100
+          FindWindow $2 "NOIVARDWindow"
+          StrCmp $2 0 windows_closed
+          IntOp $3 $3 - 1
+          IntCmp $3 0 windows_closed windows_closed wait_windows
+        windows_closed:
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
 FunctionEnd
 Function un.onInit
   !insertmacro Init remove
@@ -135,6 +183,10 @@ Function .onInstFailed
     Delete "$TempExe"
   ${EndIf}
   !insertmacro Failed
+  ${If} $UpdatePID != 0
+    Exec '"$INSTDIR\NOIVARD.exe" --after-update=$UpdatePID --update-failed'
+    MessageBox MB_ICONEXCLAMATION "Не удалось обновить NOIVARD. Повторите проверку в разделе «О браузере»."
+  ${EndIf}
 FunctionEnd
 Function un.onUninstFailed
   !insertmacro Failed
@@ -210,7 +262,13 @@ Section
     ${EndIf}
   ${EndIf}
   !insertmacro Finish ok
-  ${If} $Launch == 1
+  ${If} $UpdatePID != 0
+    ClearErrors
+    Exec '"$INSTDIR\NOIVARD.exe" --after-update=$UpdatePID'
+    ${If} ${Errors}
+      MessageBox MB_ICONEXCLAMATION "Обновление установлено. Откройте NOIVARD через меню «Пуск»."
+    ${EndIf}
+  ${ElseIf} $Launch == 1
     ClearErrors
     Exec '"$INSTDIR\NOIVARD.exe"'
     ${If} ${Errors}

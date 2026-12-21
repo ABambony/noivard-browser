@@ -7,6 +7,8 @@ mod commands;
 pub(super) mod graphics;
 #[path = "popup.rs"]
 pub(crate) mod popup;
+#[path = "restart.rs"]
+pub(super) mod restart;
 #[path = "surface.rs"]
 mod surface;
 #[path = "tips.rs"]
@@ -230,6 +232,7 @@ fn rgb(v: u32) -> u32 {
     v.swap_bytes() >> 8
 }
 pub enum Event {
+    PrepareRestart(H, u32),
     Key(Act),
     Note(&'static str),
     Update(usize, Link, bool, bool),
@@ -532,6 +535,7 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
         0x111 if (w >> 16) == 0x300 && !IGNORE.with(Cell::get) && ED.with(Cell::get)[1] == l => {
             signal(Event::Change)
         }
+        restart::PREPARE => signal(Event::PrepareRestart(w, l as u32)),
         0x10 => signal(Event::Key(Act::Exit)),
         2 => PostQuitMessage(0),
         5 => signal(Event::Resize),
@@ -569,6 +573,7 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
             76 | 75 => return Some(Event::Loc),
             84 if shift => Act::Do(3),
             84 => Act::New,
+            87 if shift => Act::Exit,
             87 => Act::Close(usize::MAX),
             78 => Act::Do(if shift { 2 } else { 1 }),
             33 if shift => Act::Move(-1),
@@ -855,7 +860,12 @@ struct Frame {
     previous: Rect,
     wasmax: bool,
     field_mode: usize,
+    cache: Option<cache::Worker>,
+    cache_page: Option<usize>,
+    pending_save: bool,
     checking: Option<update::Check>,
+    package: Option<update::Pending>,
+    restarting: bool,
     download: Option<update::Download>,
     declined: String,
     manual: bool,
@@ -897,7 +907,48 @@ impl Frame {
             InvalidateRect(self.h, &rc, 0);
         }
     }
+    fn cache_task(&self, task: cache::Task) {
+        if let Some(c) = &self.cache {
+            let _ = c.tx.send(task);
+        }
+    }
+    unsafe fn poll_cache(&mut self, a: &mut App) -> bool {
+        let Some(c) = &self.cache else {
+            return false;
+        };
+        let mut changed = false;
+        while let Ok(item) = c.rx.try_recv() {
+            match item {
+                cache::ResultItem::Size(size) => a.cache_info = size,
+                cache::ResultItem::Icons(icons) => {
+                    if a.prefs.v[14] == 0 {
+                        continue;
+                    }
+                    for (origin, png) in icons {
+                        if a.favicons.len() >= 128 {
+                            break;
+                        }
+                        if a.favicons.contains_key(&origin) {
+                            continue;
+                        }
+                        if let Some(pic) = graphics::Picture::from_png(&png) {
+                            a.favicons.insert(origin, std::rc::Rc::new(pic));
+                        }
+                    }
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
     unsafe fn show(&mut self, a: &mut App, activate: bool) {
+        a.updating = self.package.is_some() || self.download.is_some();
+        if a.page != self.cache_page {
+            self.cache_page = a.page;
+            if matches!(a.page, Some(SMART | PRIV)) {
+                self.cache_task(cache::Task::Measure);
+            }
+        }
         popup::LIGHT.with(|v| v.set(a.prefs.v[5] != 0));
         if IsIconic(self.h) != 0 {
             return;
@@ -1175,6 +1226,10 @@ impl Frame {
             a.status = "Доступно в обычном окне".into();
             return;
         }
+        if self.package.is_some() {
+            a.note("Обновление готово. Ожидание перезапуска");
+            return;
+        }
         if self.checking.is_some() || self.download.is_some() {
             return;
         }
@@ -1191,12 +1246,35 @@ impl Frame {
         a.status = "Идёт проверка…".into()
     }
     unsafe fn poll(&mut self, a: &mut App) -> bool {
+        if self.package.is_some() {
+            if !self.transfers.is_empty() || restart::blocked(self.h) {
+                let text = "Ждём завершения загрузок и закрытия приватных окон";
+                if a.status != text {
+                    a.status = text.into();
+                    a.note(text);
+                    return true;
+                }
+                return false;
+            }
+            if a.full || IsIconic(self.h) != 0 || GetForegroundWindow() != self.h {
+                return false;
+            }
+            let pkg = self.package.take().unwrap();
+            match restart::coordinate(self.h, a, || pkg.launch()) {
+                Ok(()) => self.restarting = true,
+                Err(s) => {
+                    a.status = s.into();
+                    a.note(s);
+                }
+            }
+            return true;
+        }
         if self.download.as_ref().is_some_and(|j| j.is_finished()) {
             a.status = match self.download.take().unwrap().join() {
-                Ok(Ok(pkg)) => match pkg.launch() {
-                    Ok(()) => "Открыт мастер установки".into(),
-                    Err(_) => "Не удалось запустить установщик".into(),
-                },
+                Ok(Ok(pkg)) => {
+                    self.package = Some(pkg);
+                    "Проверено. Готовим перезапуск…".into()
+                }
                 Ok(Err(e)) => e.into(),
                 Err(_) => "Ошибка скачивания".into(),
             };
@@ -1214,7 +1292,7 @@ impl Frame {
                     let status = format!("Доступна версия {}", release.tag);
                     if self.manual || self.declined != release.tag {
                         self.declined = release.tag.clone();
-                        let s=format!("Доступна версия NOIVARD {}.\n\nСкачать и открыть мастер установки ({:.1} МБ)? Перед установкой закройте все окна NOIVARD.\n\nЕсли отложите, обновление останется в разделе «О браузере».",release.tag,release.size_mb());
+                        let s=format!("Обновить NOIVARD до {} ({:.1} МБ)?\n\nБраузер сам сохранит вкладки во всех обычных окнах, установит обновление и перезапустится. Несохранённый текст на сайтах может пропасть.\n\nПри активных загрузках или приватных окнах перезапуск подождёт. Отменить можно в разделе «О браузере».",release.tag,release.size_mb());
                         if confirm(self.h, &s) {
                             self.download = Some(update::download(release));
                             "Загрузка установщика…".into()
@@ -1304,6 +1382,7 @@ impl Frame {
                 a.tabs.iter().skip(i + 1).any(|t| !t.pinned),
             ),
             (12, "Вернуть вкладку\tCtrl+Shift+T", !a.closed.is_empty()),
+            (14, "Закрыть дубликаты", !a.duplicates(i).is_empty()),
         ] {
             let mut entry = Entry::new(label, command);
             entry.enabled = enabled;
@@ -1365,13 +1444,19 @@ impl Frame {
             7 => a.move_tab(i, i.saturating_sub(1)),
             8 => a.move_tab(i, i + 1),
             9 => signal(Event::Key(Act::Close(i))),
-            k @ 10..=11 => {
-                let closing = a.bulk_close_targets(i, k == 11);
+            k @ (10..=11 | 14) => {
+                let closing = if k == 14 {
+                    a.duplicates(i)
+                } else {
+                    a.bulk_close_targets(i, k == 11)
+                };
                 let active = a.tab().id;
                 if !closing.is_empty()
                     && confirm(
                         self.h,
-                        if self.transfers.is_empty() {
+                        if k == 14 {
+                            "Закрыть вкладки с одинаковым адресом? Несохранённые формы могут пропасть."
+                        } else if self.transfers.is_empty() {
                             "Закрыть выбранные вкладки? Закреплённые останутся открыты."
                         } else {
                             "Загрузки в закрытых вкладках могут прерваться. Продолжить?"
@@ -1568,6 +1653,8 @@ impl Frame {
                     let mut cmd = std::process::Command::new(exe);
                     if k == 2 || a.private {
                         cmd.arg("--private");
+                    } else {
+                        cmd.arg("--new-window");
                     }
                     let _ = cmd.spawn();
                 }
@@ -1618,9 +1705,14 @@ impl Frame {
                     a.removed = None;
                     a.prefs.history.clear();
                     a.closed.clear();
-                    a.favicons.clear();
+
                     a.filter.clear();
                     set(self.ed[1], "");
+                }
+                if k == 10 || k == 11 {
+                    a.favicons.clear();
+                    self.cache_task(cache::Task::Clear);
+                    self.cache_task(cache::Task::Measure);
                 }
                 if self.ensure(a)
                     && !self.web.clear(match k {
@@ -1751,6 +1843,15 @@ impl Frame {
                     self.go(a, url)
                 } else {
                     a.tabs[a.at] = Tab::new(id, ZOOMS[a.prefs.v[19]])
+                }
+            }
+            20 if self.package.is_some() || self.download.is_some() => {
+                if confirm(h, "Отменить обновление и автоматический перезапуск?")
+                {
+                    self.package = None;
+                    self.download = None;
+                    a.status = "Обновление отменено".into();
+                    a.note("Обновление отменено");
                 }
             }
             20 => self.check(a, true),
@@ -1988,6 +2089,10 @@ impl Frame {
             }
             Act::Transfer(id, cmd) => self.transfer(a, id, cmd),
             Act::Exit => {
+                if a.updating && !confirm(h, "При выходе обновление отменится. Закрыть окно?")
+                {
+                    return true;
+                }
                 if !self.transfers.is_empty()
                     && !confirm(h, "При закрытии окна загрузки прервутся. Выйти?")
                 {
@@ -2044,6 +2149,7 @@ impl Frame {
                     self.web.remove(t.id);
                     a.remember_closed(i, t);
                     if a.tabs.is_empty() {
+                        set(self.ed[1], "");
                         a.add(Link::new("Новая вкладка", ""), true)
                     } else {
                         a.select(if i < a.at {
@@ -2255,6 +2361,7 @@ impl Frame {
                     if v == 0 {
                         self.checking.take();
                         self.download.take();
+                        self.package.take();
                         a.status = "Проверить вручную".into()
                     } else {
                         self.check(a, true)
@@ -2267,6 +2374,14 @@ impl Frame {
                 }
                 if i == 11 && v > 0 {
                     a.note("После выгрузки несохранённые формы могут пропасть")
+                }
+                if i == 48 {
+                    a.note("Лимит кэша изменится после перезапуска всех окон");
+                }
+                if i == 14 && v == 0 {
+                    a.closed.clear();
+                    a.favicons.clear();
+                    self.cache_task(cache::Task::Clear);
                 }
                 if matches!(i, 15 | 20 | 21) {
                     a.note("Изменения применятся после перезагрузки сайта")
@@ -2320,6 +2435,15 @@ impl Frame {
                 self.stop_scroll();
             }
             match e {
+                Event::PrepareRestart(owner, pid) => {
+                    if self.transfers.is_empty()
+                        && self.package.is_none()
+                        && restart::peer(self.h, a, owner, pid)
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 Event::Animate => {
                     self.animate(a);
                     continue;
@@ -2409,7 +2533,12 @@ impl Frame {
                         continue;
                     }
                 }
-                Event::Note(n) => a.note(n),
+                Event::Note(n) => {
+                    if n == "Данные очищены" {
+                        self.cache_task(cache::Task::Measure);
+                    }
+                    a.note(n)
+                }
                 Event::Crashed(id, all) => {
                     let pages = a.fail_pages(id, all);
                     if a.split
@@ -2433,6 +2562,9 @@ impl Frame {
                         continue;
                     }
                     if let Some(pic) = graphics::Picture::from_png(&bytes) {
+                        if a.prefs.v[14] != 0 && self.cache.is_some() {
+                            self.cache_task(cache::Task::Put(origin.clone(), bytes));
+                        }
                         if a.favicons.len() >= 128 && !a.favicons.contains_key(&origin) {
                             if let Some(key) = a.favicons.keys().next().cloned() {
                                 a.favicons.remove(&key);
@@ -2469,6 +2601,9 @@ impl Frame {
                 }
                 Event::Update(id, l, done, ok) => {
                     if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id && t.live) {
+                        if t.link != l && !a.private && a.prefs.v[1] == 1 {
+                            self.pending_save = true;
+                        }
                         t.link = l.clone();
                         if done {
                             t.busy = false;
@@ -2970,9 +3105,19 @@ impl Frame {
                     } else {
                         a.motion.clock();
                     }
-                    let changed = self.poll(a)
-                        | self.poll_transfers(a)
+                    if self.pending_save {
+                        self.pending_save = false;
+                        a.save();
+                    }
+                    let transfers_changed = self.poll_transfers(a);
+                    restart::busy(self.h, a.private || !self.transfers.is_empty());
+                    let changed = self.poll_cache(a)
+                        | self.poll(a)
+                        | transfers_changed
                         | (a.tab_blocked != web::blocked(a.tab().id));
+                    if self.restarting {
+                        break;
+                    }
                     let prev = a.time.clone();
                     now(a);
                     self.unload(a, false);
@@ -3118,6 +3263,7 @@ impl Frame {
                 }
             }
             if save {
+                self.pending_save = false;
                 a.save()
             }
             self.show(a, focus);
@@ -3328,7 +3474,16 @@ pub unsafe fn start() {
         prefs.v[17] = 0;
         prefs.v[18] = 0;
     }
-    let mut a = App::new(prefs, private, dir);
+    let key = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+    let old = std::env::var(key).unwrap_or_default();
+    let args = cache::arguments(&old, prefs.v[48]);
+    if old != args {
+        std::env::set_var(key, args);
+    }
+    let mut a = restart::startup(prefs, private, dir);
+    if private {
+        a.cache_info = "Приватное окно".into();
+    }
     if let Some(url) = std::env::args_os()
         .skip(1)
         .filter_map(|s| s.into_string().ok())
@@ -3340,6 +3495,7 @@ pub unsafe fn start() {
             a.add(Link::new("Сайт", &url), true)
         }
     }
+    restart::busy(h, a.private);
     now(&mut a);
     let mut f = Frame {
         tips: tips::Tips::new(h),
@@ -3353,7 +3509,12 @@ pub unsafe fn start() {
         previous: Rect::default(),
         wasmax: false,
         field_mode: 1000,
+        cache: cache::Worker::start(&a),
+        cache_page: None,
+        pending_save: false,
         checking: None,
+        package: None,
+        restarting: false,
         download: None,
         declined: String::new(),
         manual: false,

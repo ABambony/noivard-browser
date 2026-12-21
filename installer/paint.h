@@ -15,7 +15,7 @@ const wchar_t *label(int id) {
         return L"Свернуть";
     case Primary:
         if (welcome)
-            return ui->blocked ? L"Повторить" : Actions[job.mode];
+            return ui->closeChecks ? L"Ожидание…" : ui->blocked ? L"Повторить" : Actions[job.mode];
         if (ui->page == Working)
             return L"";
         if (ui->page == Failed || remove)
@@ -231,7 +231,7 @@ void welcome(Graphics &g) {
     }
     if (ui->blocked)
         text(g, {Left, job.mode == Remove ? 300 : 334, Span, 36},
-             L"Закройте окна NOIVARD и нажмите «Повторить».", 15, 0xffffba91, true);
+             ui->closeChecks ? L"Ожидаем закрытия окон NOIVARD…" : L"Закройте окна NOIVARD и нажмите «Повторить».", 15, 0xffffba91, true);
 }
 
 void working(Graphics &g) {

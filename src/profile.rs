@@ -108,17 +108,25 @@ impl Prefs {
             self.pins = other.pins
         }
         if self.session == old.session
+            && self.recent == old.recent
             && self.selected == old.selected
             && self.tab_flags == old.tab_flags
             && self.tab_zoom == old.tab_zoom
             && self.layout == old.layout
             && self.v[1] == 1
         {
+            self.recent = other.recent;
             self.session = other.session;
             self.selected = other.selected;
             self.tab_flags = other.tab_flags;
             self.tab_zoom = other.tab_zoom;
             self.layout = other.layout;
+        }
+        if self.v[1] != 1 {
+            self.take_tabs(Prefs::default());
+        }
+        if self.v[14] == 0 {
+            self.recent.clear();
         }
         merge_links(&mut self.stars, &old.stars, other.stars);
         merge_links(&mut self.history, &old.history, other.history);
@@ -180,15 +188,17 @@ impl App {
         #[cfg(windows)]
         let _guard = lock(&self.dir)?;
         let path = self.dir.join("profile.txt");
+        let mut changed_on_disk = false;
         if path.try_exists()? {
             let disk = Prefs::load(&self.dir)?;
             if disk != self.baseline {
+                changed_on_disk = true;
                 self.prefs.merge(&self.baseline, disk)
             }
         }
-        let tmp = self.dir.join(format!("{}.tmp", std::process::id()));
-        fs::write(&tmp, self.prefs.encode())?;
-        fs::rename(tmp, path)?;
+        if changed_on_disk || self.prefs != self.baseline || !path.exists() {
+            session::atomic(&path, self.prefs.encode().as_bytes())?;
+        }
         self.baseline = self.prefs.clone();
         Ok(())
     }

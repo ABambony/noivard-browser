@@ -131,7 +131,7 @@ impl Entry {
         format!("{status}  ·  {size}")
     }
 }
-fn bytes(n: u64) -> String {
+pub fn bytes(n: u64) -> String {
     if n < 1024 {
         return format!("{n} Б");
     }
