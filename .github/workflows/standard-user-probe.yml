@@ -72,9 +72,49 @@ jobs:
           '@
             $script = $template.Replace('EXPECTED_SID',$sid.Value).Replace('VERIFIER_PATH',$fixture.Replace("'","''")).Replace('EXPECTED_TITLE',$title)
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
-            $credential = [pscredential]::new(('{0}\{1}' -f $env:COMPUTERNAME,$name),$secret)
+            $launcher = @'
+          using System;
+          using System.ComponentModel;
+          using System.Diagnostics;
+          using System.Runtime.InteropServices;
+          using System.Security;
+          using System.Text;
+          public static class NoivardDesktopProbe {
+              [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+              struct SI {
+                  public uint size;
+                  public string reserved, desktop, title;
+                  public uint x,y,width,height,xchars,ychars,fill,flags;
+                  public ushort show, reservedSize;
+                  public IntPtr reservedBytes, stdin, stdout, stderr;
+              }
+              [StructLayout(LayoutKind.Sequential)]
+              struct PI { public IntPtr process,thread; public int pid,tid; }
+              [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
+              static extern bool CreateProcessWithLogonW(string user, string domain, IntPtr password, uint logonFlags,
+                  string app, StringBuilder command, uint creationFlags, IntPtr env, string cwd, ref SI info, out PI child);
+              [DllImport("kernel32.dll")]
+              static extern bool CloseHandle(IntPtr handle);
+              public static Process Launch(string user, string domain, SecureString secret, string executable, string encoded, string dir) {
+                  var password=Marshal.SecureStringToGlobalAllocUnicode(secret);
+                  try {
+                      var args=new StringBuilder("\""+executable+"\" -NoLogo -NoProfile -NonInteractive -STA -EncodedCommand "+encoded);
+                      var info=new SI { size=(uint)Marshal.SizeOf<SI>() };
+                      PI child;
+                      // LOGON_WITH_PROFILE, CREATE_NO_WINDOW; do not inherit admin input/output handles.
+                      if(!CreateProcessWithLogonW(user,domain,password,1,executable,args,0x08000000,IntPtr.Zero,dir,ref info,out child)) {
+                          int e=Marshal.GetLastWin32Error();
+                          throw new Win32Exception(e, "CreateProcessWithLogonW failed with Win32 error "+e);
+                      }
+                      try { return Process.GetProcessById(child.pid); }
+                      finally { CloseHandle(child.thread); CloseHandle(child.process); }
+                  } finally { Marshal.ZeroFreeGlobalAllocUnicode(password); }
+              }
+          }
+          '@
+            Add-Type -TypeDefinition $launcher
             $engine = Join-Path $PSHOME 'pwsh.exe'
-            $child = Start-Process -FilePath $engine -Credential $credential -LoadUserProfile -WorkingDirectory $dir -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-STA','-EncodedCommand',$encoded) -PassThru
+            $child = [NoivardDesktopProbe]::Launch($name,$env:COMPUTERNAME,$secret,$engine,$encoded,$dir)
             $deadline = [DateTime]::UtcNow.AddSeconds(25)
             do {
               $child.Refresh()
