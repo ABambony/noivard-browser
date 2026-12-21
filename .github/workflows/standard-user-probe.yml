@@ -71,7 +71,8 @@ jobs:
           [Windows.Forms.Application]::Run($window)
           '@
             $script = $template.Replace('EXPECTED_SID',$sid.Value).Replace('VERIFIER_PATH',$fixture.Replace("'","''")).Replace('EXPECTED_TITLE',$title)
-            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+            $fixtureScript = Join-Path $dir 'probe-window.ps1'
+            Set-Content -LiteralPath $fixtureScript -Value $script -Encoding utf8
             $launcher = @'
           using System;
           using System.ComponentModel;
@@ -95,10 +96,10 @@ jobs:
                   string app, StringBuilder command, uint creationFlags, IntPtr env, string cwd, ref SI info, out PI child);
               [DllImport("kernel32.dll")]
               static extern bool CloseHandle(IntPtr handle);
-              public static Process Launch(string user, string domain, SecureString secret, string executable, string encoded, string dir) {
+              public static Process Launch(string user, string domain, SecureString secret, string executable, string scriptFile, string dir) {
                   var password=Marshal.SecureStringToGlobalAllocUnicode(secret);
                   try {
-                      var args=new StringBuilder("\""+executable+"\" -NoLogo -NoProfile -NonInteractive -STA -EncodedCommand "+encoded);
+                      var args=new StringBuilder("\""+executable+"\" -NoLogo -NoProfile -NonInteractive -STA -File \""+scriptFile+"\"");
                       var info=new SI { size=(uint)Marshal.SizeOf<SI>() };
                       PI child;
                       // LOGON_WITH_PROFILE, CREATE_NO_WINDOW; do not inherit admin input/output handles.
@@ -114,7 +115,7 @@ jobs:
           '@
             Add-Type -TypeDefinition $launcher
             $engine = Join-Path $PSHOME 'pwsh.exe'
-            $child = [NoivardDesktopProbe]::Launch($name,$env:COMPUTERNAME,$secret,$engine,$encoded,$dir)
+            $child = [NoivardDesktopProbe]::Launch($name,$env:COMPUTERNAME,$secret,$engine,$fixtureScript,$dir)
             $deadline = [DateTime]::UtcNow.AddSeconds(25)
             do {
               $child.Refresh()
