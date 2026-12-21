@@ -2061,9 +2061,16 @@ impl Frame {
             group("Действия со страницей", &[10, 12, 16, 22, 23]),
             row(4),
         ];
-        // The service/settings tail ends in Exit. Derive its length so adding a
-        // service cannot silently displace the last command from the native menu.
-        entries.extend((25..opts.len()).map(row));
+        // Exit is the last root item. The Find command is already in the
+        // tabs submenu; it must not appear a second time in this service tail.
+        let exit_row = opts.iter().position(|(_, act)| *act == Act::Exit).unwrap();
+        entries.extend((25..=exit_row).filter(|&i| i != find_row).map(row));
+        debug_assert_eq!(entries.last().map(|v| v.command), Some(exit_row as i32));
+        debug_assert!(entries.iter().all(|v| v.command != find_row as i32));
+        debug_assert_eq!(
+            entries.iter().flat_map(|v| &v.children).filter(|v| v.command == find_row as i32).count(),
+            1
+        );
         entries[3].enabled = !a.closed.is_empty();
         let mut rect = Rect::default();
         GetClientRect(self.h, &mut rect);

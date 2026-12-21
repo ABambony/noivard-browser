@@ -1,4 +1,24 @@
 # Dot-source only from the disposable Windows test. No production automation hooks.
+# Capture actual checkpoint bytes and file absence, never reconstruct checksums.
+function Read-SmokeSessionSidecars([string]$profileDir) {
+    $snapshot=@{}
+    foreach($name in 'session-live.v1','session-previous.v1'){
+        $path=Join-Path $profileDir $name
+        $snapshot[$name]=$null
+        if(Test-Path -LiteralPath $path){$snapshot[$name]=[IO.File]::ReadAllBytes($path)}
+    }
+    return $snapshot
+}
+function Restore-SmokeSessionSidecars([string]$profileDir,[hashtable]$snapshot) {
+    foreach($name in 'session-live.v1','session-previous.v1'){
+        $path=Join-Path $profileDir $name
+        if($null -ne $snapshot[$name]){
+            [IO.File]::WriteAllBytes($path,$snapshot[$name])
+        }elseif(Test-Path -LiteralPath $path){
+            Remove-Item -LiteralPath $path
+        }
+    }
+}
 function Wait-ServiceState([scriptblock]$probe,[string]$description) {
     $timeout=[Diagnostics.Stopwatch]::StartNew()
     while ($timeout.Elapsed.TotalSeconds -lt 15) {
@@ -22,6 +42,8 @@ function Wait-StablyClosedFlyout([IntPtr]$owner) {
 function Invoke-ServiceSmoke([string]$executable,[string]$prefsFile,[string]$wwwDir,[string]$url) {
     if ($env:GITHUB_ACTIONS -ne 'true' -or $env:OS -ne 'Windows_NT') {throw 'Requires disposable interactive Windows runner'}
     $saved=[IO.File]::ReadAllBytes($prefsFile)
+    $smokeProfileDir=[IO.Path]::GetDirectoryName($prefsFile)
+    $savedSidecars=Read-SmokeSessionSidecars $smokeProfileDir
     $prefs=[IO.File]::ReadAllText($prefsFile)
     if (!$prefs.Contains("O`t49`t0`n")) {throw 'Overlay preference must ship off by default'}
     # Only the confirmation on multi-tab window close is disabled in the fixture.
@@ -156,5 +178,6 @@ input.addEventListener('input',show); show()
     } finally {
         if ($null -ne $page -and !$page.HasExited) {$page.Kill();$null=$page.WaitForExit(10000)}
         [IO.File]::WriteAllBytes($prefsFile,$saved)
+        Restore-SmokeSessionSidecars $smokeProfileDir $savedSidecars
     }
 }

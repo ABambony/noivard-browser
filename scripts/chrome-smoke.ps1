@@ -116,13 +116,18 @@ try {
  # Reopen through the same control. Dismissal must leave it clickable.
  [ChromeWindow]::Click($window,($width-27),([ChromeWindow]::EditTop($window,101)+9))
  $popup=Wait-Popup
- # End reaches Exit even on short screens, then three up goes to Settings.
- [ChromeWindow]::Key($popup,35)
- 1..3 | ForEach-Object {[ChromeWindow]::Key($popup,38)}
- [ChromeWindow]::Key($popup,13)
- Start-Sleep -Milliseconds 500
- $p.Refresh()
- if($p.MainWindowTitle -notlike 'Основные*'){throw "Menu navigation failed $($p.MainWindowTitle)"}
+ # This owner-drawn popup has no native row IDs. Its root ends with
+ # Settings, Performance, About, Exit; End then three Up selects Settings
+ # even when the tail must scroll. Deliver keys through the real owner route.
+ foreach($key in 35,38,38,38,13){[ChromeWindow]::Key($window,$key)}
+ for($i=0;$i -lt 60;$i++){
+  $p.Refresh()
+  if($p.HasExited -or (![ChromeWindow]::IsWindow($popup) -and $p.MainWindowTitle -like 'Основные*')){break}
+  Start-Sleep -Milliseconds 100
+ }
+ if($p.HasExited -or [ChromeWindow]::IsWindow($popup) -or $p.MainWindowTitle -notlike 'Основные*'){
+  throw "Settings menu command did not open Основные: $($p.MainWindowTitle)"
+ }
  Save-Chrome $window '11-settings'
  # Use the actual visible search field and first exact result, independent of sidebar width.
  if($studioCandidate){

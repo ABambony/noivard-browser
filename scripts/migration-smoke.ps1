@@ -93,7 +93,7 @@ function Assert-Profile([string]$betaTitle) {
     }
     $required = @(
         'NOIVARD4', "S`t1", "A`t2", "F`t0`t1", "F`t1`t1", "Z`t0`t125", "Z`t2`t150",
-        "O`t1`t1", "O`t5`t1", "O`t10`t1", "O`t29`t0", "B`tMigration bookmark`t$alpha"
+        "O`t1`t1", "O`t5`t1", "O`t10`t1", "O`t27`t0", "O`t29`t0", "B`tMigration bookmark`t$alpha"
     )
     foreach ($row in $required) {
         if ($lines -cnotcontains $row) { throw "Profile lost expected row '$row'" }
@@ -118,10 +118,12 @@ try {
     New-Item -ItemType Directory -Path $profileDir | Out-Null
     # Seed once, then require the actual 0.8.7 executable to persist the
     # session, including a freshly navigated title. v0.8.7 preserves blank
-    # pinned tabs alongside sites. Disable auto-update in this fixture.
+    # pinned tabs alongside sites. Only this disposable profile opts out of the
+    # multi-tab close confirmation so WM_CLOSE exercises a real graceful exit.
+    # Disable auto-update in the fixture too.
     $seed = @(
         'NOIVARD4', "S`t1", "A`t2",
-        "O`t1`t1", "O`t5`t1", "O`t10`t1", "O`t29`t0",
+        "O`t1`t1", "O`t5`t1", "O`t10`t1", "O`t27`t0", "O`t29`t0",
         "B`tMigration bookmark`t$alpha",
         "T`tAlpha seed`t$alpha", 'N', "T`tBeta seed`t$beta",
         "F`t0`t1", "F`t1`t1", "Z`t0`t125", "Z`t2`t150"

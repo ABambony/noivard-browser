@@ -8,6 +8,7 @@ $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NOIVARDBrowser
 $profileDir = Join-Path $env:LOCALAPPDATA 'NOIVARD Studio/Browser'
 $profileFile = Join-Path $profileDir profile.txt
 if ((Test-Path $dir) -or (Test-Path $key) -or (Test-Path $profileDir)) { throw 'Not a clean user' }
+. (Join-Path $PSScriptRoot 'service-smoke.ps1')
 function Install-Browser {
     $task = Start-Process $setup -ArgumentList '/S' -PassThru -Wait
     if ($task.ExitCode -ne 0) { throw "Installer failed $($task.ExitCode)" }
@@ -70,6 +71,10 @@ try {
     # The first URL is saved by default. Verify an ordinary restart before
     # isolating later scenarios, which each expect exactly one fresh page.
     $sessionText=[IO.File]::ReadAllText($profileFile)
+    $sessionSidecars=Read-SmokeSessionSidecars $profileDir
+    if($env:EXPECTED_SOURCE -and $null -eq $sessionSidecars['session-live.v1']){
+        throw 'Missing Ready-42 native session checkpoint'
+    }
     if(!$sessionText.Contains("O`t1`t1`n") -or !$sessionText.Contains("O`t3`t1`n") -or !$sessionText.Contains("T`tReady-42`t")){throw 'Missing session or defaults'}
     $resumed=Start-Process $exe -PassThru
     try {
@@ -214,19 +219,22 @@ public class BrowserWindow {
     if ($env:EXPECTED_SOURCE -and !$servicePages) {throw 'Built candidate has no default-off service overlay setting'}
     if ($servicePages) {
         Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs')
-        . (Join-Path $PSScriptRoot 'service-smoke.ps1')
         Invoke-ServiceSmoke $exe $profileFile $www.FullName 'http://127.0.0.1:17836/service-probe.html'
     }
     # Resume the real session saved above. The window opens the second local URL,
     # then creates a third, blank tab through the UI. It must not drop that blank
     # tab just because a different tab was selected when the window closed.
     $sessionControls = [IO.File]::ReadAllText($profileFile)
+    $sessionControlSidecars=Read-SmokeSessionSidecars $profileDir
     # Exercise an existing profile whose old startup preference was "new tab".
     # The multi-tab fixture disables the confirm-on-close modal in this
     # disposable profile only, so WM_CLOSE can exercise real checkpointing.
     $resumeFixture = $sessionText.Replace("O`t1`t1`n","O`t1`t0`n").Replace("O`t39`t1`n","O`t39`t0`n").Replace("O`t27`t1`n","O`t27`t0`n")
     if(!$resumeFixture.Contains("O`t27`t0`n")){throw 'Could not prepare noninteractive session close'}
     [IO.File]::WriteAllText($profileFile,$resumeFixture)
+    # Ordinary launch gives the journal priority over the profile's tab rows.
+    # Restore the original Ready-42 journal, not the download/service probe.
+    Restore-SmokeSessionSidecars $profileDir $sessionSidecars
     $secondUrl = 'http://127.0.0.1:17836/session-two.html'
     Set-Content "$www/session-two.html" -Encoding utf8 -Value '<!doctype html><script>document.title="SessionTwo-"+Date.now()</script>'
     $page = Start-Process $exe -ArgumentList $secondUrl -PassThru
@@ -258,6 +266,7 @@ public class BrowserWindow {
         if (!$page.HasExited) { $page.Kill() }
     }
     [IO.File]::WriteAllText($profileFile,$sessionControls)
+    Restore-SmokeSessionSidecars $profileDir $sessionControlSidecars
     # Use two different hosts on one loopback server. Give each request its own
     # URL so a cached script cannot mask changes to the filter or exceptions.
     Set-Content "$www/probe.js" -Encoding utf8 -Value 'window.probe = "Allowed";'
