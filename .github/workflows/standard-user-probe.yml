@@ -1,0 +1,98 @@
+name: NOIVARD standard Windows user probe
+on:
+  push:
+    branches: ['ci/noivard-standard-user-probe']
+    paths: ['.github/workflows/standard-user-probe.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify an ordinary Windows user and a visible window
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or !$IsWindows){
+            throw 'Disposable GitHub-hosted Windows only'
+          }
+          $id = [guid]::NewGuid().ToString('N')
+          $name = 'nprobe' + $id.Substring(0,9)
+          $title = 'NOIVARD Windows desktop probe ' + $id
+          $dir = Join-Path $env:PUBLIC ('NoivardProbe-' + $id)
+          $secret = ConvertTo-SecureString ('Z9!' + [guid]::NewGuid().ToString('N') + 'q') -AsPlainText -Force
+          $user = $null
+          $child = $null
+          try {
+            $user = New-LocalUser -Name $name -Password $secret -Description 'Disposable NOIVARD CI window probe'
+            $sid = $user.SID
+            $users = Get-LocalGroup -SID 'S-1-5-32-545'
+            $admins = Get-LocalGroup -SID 'S-1-5-32-544'
+            if(!(Get-LocalGroupMember -Group $users | Where-Object {$_.SID.Value -eq $sid.Value})){
+              Add-LocalGroupMember -Group $users -Member $user
+            }
+            if(Get-LocalGroupMember -Group $admins | Where-Object {$_.SID.Value -eq $sid.Value}){
+              throw 'Probe account must not be administrator'
+            }
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            $acl = Get-Acl -LiteralPath $dir
+            $acl.SetAccessRuleProtection($true,$false)
+            $ourSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+            foreach($entry in @(@{id=$ourSid; rights='FullControl'},@{id=$sid;rights='ReadAndExecute'})){
+              $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                $entry.id,[Security.AccessControl.FileSystemRights]$entry.rights,
+                $inherit,[Security.AccessControl.PropagationFlags]::None,
+                [Security.AccessControl.AccessControlType]::Allow)
+              $acl.AddAccessRule($rule)
+            }
+            Set-Acl -LiteralPath $dir -AclObject $acl
+            Copy-Item -LiteralPath 'scripts/smoke-medium-browser.cs' -Destination $dir
+            $fixture = Join-Path $dir 'smoke-medium-browser.cs'
+            $template = @'
+          $ErrorActionPreference = 'Stop'
+          if([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne 'EXPECTED_SID'){throw 'Wrong probe account'}
+          if(![Environment]::UserInteractive){throw 'Probe is not interactive'}
+          Add-Type -Path 'VERIFIER_PATH'
+          [SmokeMediumBrowser]::AssertMedium([Diagnostics.Process]::GetCurrentProcess())
+          Add-Type -AssemblyName System.Windows.Forms
+          $window = [Windows.Forms.Form]::new()
+          $window.Text = 'EXPECTED_TITLE'
+          $window.Width = 320
+          $window.Height = 100
+          [Windows.Forms.Application]::Run($window)
+          '@
+            $script = $template.Replace('EXPECTED_SID',$sid.Value).Replace('VERIFIER_PATH',$fixture.Replace("'","''")).Replace('EXPECTED_TITLE',$title)
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+            $credential = [pscredential]::new(('{0}\{1}' -f $env:COMPUTERNAME,$name),$secret)
+            $engine = Join-Path $PSHOME 'pwsh.exe'
+            $child = Start-Process -FilePath $engine -Credential $credential -LoadUserProfile -WorkingDirectory $dir -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-STA','-EncodedCommand',$encoded) -PassThru
+            $deadline = [DateTime]::UtcNow.AddSeconds(25)
+            do {
+              $child.Refresh()
+              if($child.HasExited){throw "Probe child exited before showing a verified window (exit $($child.ExitCode))"}
+              if($child.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId){throw 'Probe child is in the wrong session'}
+              if($child.MainWindowHandle -ne [IntPtr]::Zero -and $child.MainWindowTitle -ceq $title){
+                Write-Host 'Verified non-admin medium token and visible window on the runner desktop.'
+                return
+              }
+              Start-Sleep -Milliseconds 250
+            } while ([DateTime]::UtcNow -lt $deadline)
+            throw 'No verified standard-user window on the runner desktop'
+          } finally {
+            if($child){try {if(!$child.HasExited){$child.Kill();$null=$child.WaitForExit(5000)}} finally {$child.Dispose()}}
+            if($user){
+              Get-CimInstance Win32_UserProfile | Where-Object {$_.SID -eq $user.SID.Value -and !$_.Loaded} | Remove-CimInstance -ErrorAction Continue
+              Remove-LocalUser -SID $user.SID -ErrorAction Continue
+            }
+            if(Test-Path -LiteralPath $dir){Remove-Item -LiteralPath $dir -Recurse -Force}
+            $secret.Dispose()
+          }
