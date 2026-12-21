@@ -12,7 +12,7 @@ jobs:
     if: >-
       github.repository == 'ABambony/noivard-browser' &&
       github.ref == 'refs/heads/release-noivard-089-once' &&
-      github.event.before == 'e1a207b9439c42e58acb1221230cb7d8be317ae7'
+      github.event.before == '91d7f87b6f92de36bfed01ef0fed3c58b6953155'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     permissions:
@@ -80,7 +80,7 @@ jobs:
           ### Установка
           Скачайте NOIVARD-Setup.exe для Windows x64. При обновлении не нужно удалять браузер или профиль.
 
-Основной Windows-тест, включая установку и запуск, прошёл. Расширенная проверка расширений WebView2 не завершена и продолжится после выпуска.
+          Основной Windows-тест, включая установку и запуск, прошёл. Расширенная проверка расширений WebView2 не завершена и продолжится после выпуска.
           NOTES
           gh release create v0.8.9 --repo "$GITHUB_REPOSITORY" --target "$SOURCE" \
             --title 'NOIVARD Browser 0.8.9 · Windows x64' --notes-file "$notes" \
