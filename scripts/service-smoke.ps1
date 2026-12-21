@@ -72,7 +72,7 @@ function Invoke-ServiceSmoke([string]$executable,[string]$prefsFile,[string]$www
         # Each document has its own nonpersisted nonce; typed text also lives only in this DOM.
         # A recreated or navigated WebView cannot pass by showing the old saved title.
         @'
-<!doctype html><meta charset="utf-8"><style>html,body,input{box-sizing:border-box;width:100%;height:100%;margin:0}input{background:#dfaa74;color:#141414}</style>
+<!doctype html><meta charset="utf-8"><style>html,body,input{box-sizing:border-box;width:100%;height:100%;margin:0;background:#dfaa74}input{border:0;outline:none;color:#141414}</style>
 <input id="q" aria-label="probe"><script>
 const input=document.querySelector('#q'), id=crypto.randomUUID();
 function show(){document.title='Surface-'+id+'-'+input.value}
@@ -132,16 +132,33 @@ input.addEventListener('input',show); show()
         SendToBrowser $owner 'again'
         $after=$before.Replace('live —','liveagain —')
         $null=WaitOwnerTitle $owner $after
-        [ServiceSmoke]::ClickDownloadsArrow($owner)
-        $fly=Wait-ServiceFlyout $owner
-        [ServiceSmoke]::AssertRoundedFlyout($owner,$fly)
-        $edgeProbe=[ServiceSmoke]::SampleDownloadEdge($owner,$fly)
-        if ([ServiceSmoke]::Title($owner) -cne $after) {throw 'Download button replaced active page'}
-        # Click the same physical point again with the popup active. A posted down/up
-        # skips WM_MOUSEACTIVATE/WM_ACTIVATE ordering and cannot catch immediate reopen.
-        [ServiceSmoke]::ClickDownloadsArrow($owner)
-        Wait-StablyClosedFlyout $owner
-        [ServiceSmoke]::VerifyDownloadEdgeAfterClose($owner,$edgeProbe)
+        $edgeReport=$null
+        if($env:EXPECTED_SOURCE){
+            $diag=(New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot '../dist/download-edge-qa') -Force).FullName
+            $edgeReport=Join-Path $diag 'synthetic-corner.txt'
+        }
+        try {
+            # Maximize only this disposable local window so the lower control
+            # strip can fit entirely over the synthetic WebView, not the desktop.
+            [ServiceSmoke]::MaximizeDownloadsFixture($owner)
+            $null=Wait-ServiceState { [ServiceSmoke]::IsZoomed($owner) -and [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner) } 'maximized disposable Downloads fixture'
+            [ServiceSmoke]::ClickDownloadsArrow($owner)
+            $fly=Wait-ServiceFlyout $owner
+            [ServiceSmoke]::AssertRoundedFlyout($owner,$fly)
+            $edgeProbe=[ServiceSmoke]::SampleDownloadEdge($owner,$fly)
+            if ([ServiceSmoke]::Title($owner) -cne $after) {throw 'Download button replaced active page'}
+            # Click the same physical point again with the popup active. A posted down/up
+            # skips WM_MOUSEACTIVATE/WM_ACTIVATE ordering and cannot catch immediate reopen.
+            [ServiceSmoke]::ClickDownloadsArrow($owner)
+            Wait-StablyClosedFlyout $owner
+            Write-Host ([ServiceSmoke]::VerifyDownloadEdgeAfterClose($owner,$edgeProbe,$edgeReport))
+        } catch {
+            # Even an early capture/geometry failure gets a diagnostic, no raw pixels.
+            if($edgeReport -and !(Test-Path -LiteralPath $edgeReport)){
+                [IO.File]::WriteAllText($edgeReport,$_.Exception.Message)
+            }
+            throw
+        }
         # Same DOM nonce and continuous typed text prove keyboard focus returned, not just the title.
         SendToBrowser $owner 'arrow'
         $after=$after.Replace('liveagain —','liveagainarrow —')

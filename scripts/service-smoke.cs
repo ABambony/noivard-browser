@@ -118,20 +118,103 @@ public static class ServiceSmoke {
     }
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd,IntPtr dc);
-    [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc,int x,int y);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd,int command);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hwnd);
+    public static void MaximizeDownloadsFixture(IntPtr owner) {
+        if(!BelongsTo(GetForegroundWindow(),owner))throw new Exception("Synthetic Downloads fixture is not foreground");
+        if(!IsZoomed(owner) && !ShowWindowAsync(owner,3))throw new Exception("Cannot maximize synthetic Downloads fixture");
+    }
+    [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")] static extern IntPtr WindowStyle(IntPtr hwnd,int slot);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc,IntPtr gdi);
+    [DllImport("gdi32.dll")] static extern bool GdiFlush();
+    [DllImport("gdi32.dll",SetLastError=true)] static extern bool BitBlt(IntPtr dest,int x,int y,int w,int h,IntPtr src,int sx,int sy,uint operation);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr h,ref DibHeader header,uint usage,out IntPtr pixels,IntPtr section,uint offset);
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
-
-    // The inset HWND alone cannot demonstrate a smooth visible edge. Collect a
-    // tiny, foreground-only sample over our disposable local WebView. Do not
-    // capture the desktop or save pixels, URLs, filenames or screenshots.
+    [StructLayout(LayoutKind.Sequential)] struct DibHeader {
+        public uint size;
+        public int width,height;
+        public ushort planes,bits;
+        public uint compression,imageSize;
+        public int xppm,yppm;
+        public uint colors,important;
+    }
+    const uint SrcCopy=0x00cc0020, CaptureBlt=0x40000000;
+    static int[] CaptureCorner(int x,int y,int width,int height,bool layered) {
+        var screen=GetDC(IntPtr.Zero);
+        var scratch=IntPtr.Zero;var bitmap=IntPtr.Zero;var old=IntPtr.Zero;var invalid=new IntPtr(-1);
+        if(screen==IntPtr.Zero)throw new Exception("No screen DC for controlled corner crop");
+        try {
+            scratch=CreateCompatibleDC(screen);
+            if(scratch==IntPtr.Zero)throw new Exception("Could not create corner crop DC");
+            IntPtr pixels;
+            var header=new DibHeader{size=40,width=width,height=-height,planes=1,bits=32};
+            bitmap=CreateDIBSection(screen,ref header,0,out pixels,IntPtr.Zero,0);
+            if(bitmap==IntPtr.Zero || pixels==IntPtr.Zero)throw new Exception("Could not create corner crop DIB");
+            old=SelectObject(scratch,bitmap);
+            if(old==IntPtr.Zero || old==invalid)throw new Exception("Could not select corner crop DIB");
+            // CAPTUREBLT explicitly includes the separate WS_EX_LAYERED edge.
+            if(!BitBlt(scratch,0,0,width,height,screen,x,y,SrcCopy|(layered?CaptureBlt:0)))
+                throw new Exception("Corner BitBlt failed; layered="+layered+" Win32="+Marshal.GetLastWin32Error());
+            if(!GdiFlush())throw new Exception("Corner crop GDI flush failed");
+            var result=new int[width*height];Marshal.Copy(pixels,result,0,result.Length);
+            return result;
+        } finally {
+            if(old!=IntPtr.Zero && old!=invalid)SelectObject(scratch,old);
+            if(bitmap!=IntPtr.Zero)DeleteObject(bitmap);
+            if(scratch!=IntPtr.Zero)DeleteDC(scratch);
+            ReleaseDC(IntPtr.Zero,screen);
+        }
+    }
+    static bool SameRgb(int[] a,int[] b) {
+        for(int i=0;i<a.Length;i++)if(((a[i]^b[i])&0x00ffffff)!=0)return false;
+        return true;
+    }
+    static bool IsLocalPageHit(IntPtr live,IntPtr hit) {
+        return hit!=IntPtr.Zero && (hit==live || IsChild(live,hit));
+    }
+    static int[] StableCorner(IntPtr owner,IntPtr live,IntPtr fly,EdgeProbe probe) {
+        int[] prior=null;
+        for(int attempt=0;attempt<5;++attempt) {
+            if(!BelongsTo(GetForegroundWindow(),owner) ||
+                (fly==IntPtr.Zero ? Flyout(owner)!=IntPtr.Zero : Flyout(owner)!=fly))
+                throw new Exception("Controlled browser/flyout changed during corner capture");
+            if(DwmFlush()<0)throw new Exception("Desktop compositor did not flush the synthetic frame");
+            for(int j=0;j<probe.Height;j++)for(int i=0;i<probe.Side;i++) {
+                int k=j*probe.Side+i;
+                var hit=WindowFromPoint(new Point{X=probe.X+i,Y=probe.Y+j});
+                if(!BelongsTo(hit,owner))throw new Exception("Synthetic corner crop is obscured");
+                if(fly==IntPtr.Zero || probe.Exterior[k]) {
+                    // A cross-thread WindowFromPoint may report the owned layered HWND
+                    // without asking WM_NCHITTEST. Accept only the actual checked,
+                    // click-through Edge; never the opaque input window or another app.
+                    bool checkedEdge=fly!=IntPtr.Zero && hit==probe.Edge &&
+                        probe.EdgeVisible && probe.EdgeLayered && probe.EdgeTransparent;
+                    if(!IsLocalPageHit(live,hit) && !checkedEdge)
+                        throw new Exception("Download corner hits an opaque or unexpected window rather than the local WebView");
+                }
+            }
+            var frame=CaptureCorner(probe.X,probe.Y,probe.Side,probe.Height,true);
+            if(prior!=null && SameRgb(frame,prior))return frame;
+            prior=frame;
+            System.Threading.Thread.Sleep(45);
+        }
+        throw new Exception("The synthetic corner did not produce two stable composed frames");
+    }
+    // Only a tiny, foreground-owned synthetic WebView crop is sampled.
+    // Persist categorical deltas, never the actual RGB data or any desktop pixels.
     public sealed class EdgeProbe {
-        internal int X,Y,Side;
-        internal uint[] Shown;
+        internal int X,Y,Side,Height,Dpi;
+        internal int[] Shown,Plain;
         internal bool[] Exterior;
+        internal bool EdgeVisible,EdgeLayered,EdgeTransparent,EdgeBehindFront,EdgeContainsCorner,ControlOutsideLayer;
+        internal IntPtr Edge;
+        internal string PlainStatus;
     }
     public static EdgeProbe SampleDownloadEdge(IntPtr owner,IntPtr fly) {
         var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
-        var region=CreateRectRgn(0,0,0,0); var dc=IntPtr.Zero;
+        var region=CreateRectRgn(0,0,0,0);
         try {
             Rect r,site;
             var live=Child(owner,"Static","NOIVARD Web");
@@ -139,57 +222,118 @@ public static class ServiceSmoke {
                GetWindow(fly,4)!=owner || GetWindowRgn(fly,region)<=1 ||
                !GetWindowRect(fly,out r) || live==IntPtr.Zero || !GetWindowRect(live,out site))
                 throw new Exception("Missing local foreground surface for edge verification");
-            var probe=new EdgeProbe();
-            probe.Side=Math.Min(54,Math.Max(22,(int)Math.Round(27*GetDpiForWindow(fly)/96.0)));
+            var probe=new EdgeProbe{Dpi=(int)GetDpiForWindow(fly)};
+            probe.Side=Math.Min(54,Math.Max(22,(int)Math.Round(27*probe.Dpi/96.0)));
             probe.X=r.R-probe.Side;probe.Y=r.B-probe.Side;
-            if(probe.X<site.L || probe.Y<site.T || r.R>site.R || r.B>site.B)
-                throw new Exception("Bottom rounded corner must be over the controlled local page");
-            probe.Shown=new uint[probe.Side*probe.Side]; probe.Exterior=new bool[probe.Shown.Length];
-            if(DwmFlush()<0 || (dc=GetDC(IntPtr.Zero))==IntPtr.Zero) throw new Exception("No composed desktop");
-            for(int j=0;j<probe.Side;j++)for(int i=0;i<probe.Side;i++) {
-                var k=j*probe.Side+i; int x=probe.X+i,y=probe.Y+j;
-                var hit=WindowFromPoint(new Point{X=x,Y=y});
-                // No reading from another app even on a shared test desktop.
-                if(!BelongsTo(hit,owner)) throw new Exception("Local fixture is obscured");
-                probe.Exterior[k]=!PtInRegion(region,x-r.L,y-r.T);
-                probe.Shown[k]=GetPixel(dc,x,y);
-                if(probe.Shown[k]==0xffffffff)throw new Exception("Screen pixel unavailable");
+            // Existing square sees the contour, not necessarily any unaffected
+            // background: at 96 DPI the rounded corner is only ~5.5 px from
+            // the path, inside the 8 px cubic shadow. The final row is beyond it.
+            int shadowPad=(8*probe.Dpi+48)/96;
+            probe.Height=probe.Side+shadowPad+1;
+            if(probe.X<site.L || probe.Y<site.T || r.R>site.R || r.B+shadowPad+1>site.B)
+                throw new Exception("Corner crop and "+(shadowPad+1)+" px below it must fit over the controlled local page");
+            probe.Exterior=new bool[probe.Side*probe.Height];
+            for(int j=0;j<probe.Height;j++)for(int i=0;i<probe.Side;i++)
+                probe.Exterior[j*probe.Side+i]=!PtInRegion(region,probe.X+i-r.L,probe.Y+j-r.T);
+
+            var edge=IntPtr.Zero;
+            while((edge=FindWindowEx(IntPtr.Zero,edge,"NOIVARDDownloadEdge",null))!=IntPtr.Zero)
+                if(GetWindow(edge,4)==owner && IsWindowVisible(edge))break;
+            if(edge!=IntPtr.Zero) {
+                Rect bounds;
+                long style=WindowStyle(edge,-20).ToInt64();
+                probe.Edge=edge;
+                probe.EdgeVisible=true;
+                probe.EdgeLayered=(style&0x80000)!=0;
+                probe.EdgeTransparent=(style&0x20)!=0;
+                if(GetWindowRect(edge,out bounds)) {
+                    probe.EdgeContainsCorner=bounds.L<=probe.X && bounds.T<=probe.Y && bounds.R>=r.R && bounds.B>=r.B;
+                    probe.ControlOutsideLayer=bounds.B<=probe.Y+probe.Height-1;
+                }
+                var below=fly;
+                for(int step=0;step<128;++step) {
+                    below=GetWindow(below,2);
+                    if(below==edge){probe.EdgeBehindFront=true;break;}
+                    if(below==IntPtr.Zero || below==owner)break;
+                }
             }
+            probe.Shown=StableCorner(owner,live,fly,probe);
+            try {
+                probe.Plain=CaptureCorner(probe.X,probe.Y,probe.Side,probe.Height,false);
+                probe.PlainStatus="ok";
+            } catch(Exception e) {probe.PlainStatus=e.Message;}
             return probe;
         } finally {
-            if(dc!=IntPtr.Zero)ReleaseDC(IntPtr.Zero,dc);
             if(region!=IntPtr.Zero)DeleteObject(region);
             if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);
         }
     }
-    public static void VerifyDownloadEdgeAfterClose(IntPtr owner,EdgeProbe probe) {
-        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));var dc=IntPtr.Zero;
+    public sealed class EdgeCoverage {
+        public int Changed,Unchanged,Levels,Max,CornerExterior,ControlExterior,ControlUnchanged;
+        public bool Passed {
+            get { return Unchanged>=3 && Changed>=4 && Levels>=3 && (ControlExterior==0 || ControlUnchanged>=3); }
+        }
+        internal char[] Categories;
+        public override string ToString() {
+            return "cornerExterior="+CornerExterior+" cornerChanged="+Changed+" cornerLevels="+Levels+
+                " cornerMaxDifference="+Max+" allUnchanged="+Unchanged+" farControlUnchanged="+ControlUnchanged+"/"+ControlExterior;
+        }
+    }
+    public static EdgeCoverage CompareDownloadCoverage(int[] shown,int[] background,bool[] exterior) {
+        return CompareDownloadCoverage(shown,background,exterior,shown.Length,shown.Length);
+    }
+    public static EdgeCoverage CompareDownloadCoverage(int[] shown,int[] background,bool[] exterior,int cornerEnd,int controlStart) {
+        if(shown.Length!=background.Length || shown.Length!=exterior.Length ||
+            cornerEnd<0 || controlStart<cornerEnd || controlStart>shown.Length)
+            throw new ArgumentException("Corner arrays and control bounds must match");
+        var stats=new EdgeCoverage{Categories=new char[shown.Length]};
+        var levels=new System.Collections.Generic.HashSet<int>();
+        for(int k=0;k<shown.Length;k++) {
+            if(!exterior[k]){stats.Categories[k]='I';continue;}
+            int d=0;
+            for(int shift=0;shift<24;shift+=8)
+                d=Math.Max(d,Math.Abs(((background[k]>>shift)&255)-((shown[k]>>shift)&255)));
+            // Only the original corner square contributes changed levels.
+            // The lower strip cannot turn a hard contour into a passing one.
+            if(k<cornerEnd) {
+                stats.CornerExterior++;
+                stats.Max=Math.Max(stats.Max,d);
+                if(d>=2){stats.Changed++;levels.Add(d/4);}
+            }
+            if(k>=controlStart){stats.ControlExterior++;if(d<2)stats.ControlUnchanged++;}
+            if(d<2){stats.Unchanged++;stats.Categories[k]='.';}
+            else {stats.Categories[k]=d<8?'+':d<32?'*':'#';}
+        }
+        stats.Levels=levels.Count;
+        return stats;
+    }
+    public static string VerifyDownloadEdgeAfterClose(IntPtr owner,EdgeProbe probe,string diagnosticsPath) {
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
         try {
             var live=Child(owner,"Static","NOIVARD Web");
-            if(!BelongsTo(GetForegroundWindow(),owner) || live==IntPtr.Zero ||
-               Flyout(owner)!=IntPtr.Zero || DwmFlush()<0 || (dc=GetDC(IntPtr.Zero))==IntPtr.Zero)
+            if(!BelongsTo(GetForegroundWindow(),owner) || live==IntPtr.Zero || Flyout(owner)!=IntPtr.Zero)
                 throw new Exception("Controlled page unavailable after close");
-            var levels=new System.Collections.Generic.HashSet<int>(); int changed=0,unchanged=0;
-            for(int j=0;j<probe.Side;j++)for(int i=0;i<probe.Side;i++) {
-                int k=j*probe.Side+i;if(!probe.Exterior[k])continue;
-                int x=probe.X+i,y=probe.Y+j;
-                var hit=WindowFromPoint(new Point{X=x,Y=y});
-                if(hit!=live && !IsChild(live,hit))throw new Exception("Comparison would sample a foreign window");
-                uint background=GetPixel(dc,x,y);if(background==0xffffffff)throw new Exception("No comparison pixel");
-                int d=0;
-                for(int shift=0;shift<24;shift+=8)
-                    d=Math.Max(d,Math.Abs((int)((background>>shift)&255)-(int)((probe.Shown[k]>>shift)&255)));
-                if(d<2)unchanged++;
-                else {changed++;levels.Add(d/4);}
+            var background=StableCorner(owner,live,IntPtr.Zero,probe);
+            int cornerEnd=probe.Side*probe.Side,controlStart=probe.Side*(probe.Height-1);
+            var composite=CompareDownloadCoverage(probe.Shown,background,probe.Exterior,cornerEnd,controlStart);
+            string summary="CAPTUREBLT "+composite+"; dpi="+probe.Dpi+" sample="+probe.Side+"x"+probe.Height+
+                " edgeVisible="+probe.EdgeVisible+" layered="+probe.EdgeLayered+" transparent="+probe.EdgeTransparent+
+                " behindFront="+probe.EdgeBehindFront+" containsCorner="+probe.EdgeContainsCorner+
+                " controlOutsideLayer="+probe.ControlOutsideLayer+
+                "; plain capture: "+(probe.Plain==null?probe.PlainStatus:CompareDownloadCoverage(probe.Plain,background,probe.Exterior,cornerEnd,controlStart).ToString());
+            if(!String.IsNullOrEmpty(diagnosticsPath)) {
+                var rows=new StringBuilder().AppendLine(summary).AppendLine("I=inside . unchanged + low * medium # high");
+                for(int j=0;j<probe.Height;j++)rows.Append(composite.Categories,j*probe.Side,probe.Side).AppendLine();
+                System.IO.File.WriteAllText(diagnosticsPath,rows.ToString());
             }
-            // Some exterior must show the page unchanged, while several pixels
-            // outside the binary HWND must have distinct blended strengths.
-            if(unchanged<3 || changed<4 || levels.Count<3)
-                throw new Exception("Composited download corner has insufficient blended coverage beyond the HWND");
-        } finally {
-            if(dc!=IntPtr.Zero)ReleaseDC(IntPtr.Zero,dc);
-            if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);
-        }
+            // Preserve exact existing changed/unchanged/distinct-level thresholds.
+            if(!composite.Passed || composite.ControlExterior!=probe.Side)
+                throw new Exception("Composited download corner has insufficient blended coverage beyond the HWND; "+summary);
+            if(!probe.EdgeVisible || !probe.EdgeLayered || !probe.EdgeTransparent || !probe.EdgeBehindFront ||
+                !probe.EdgeContainsCorner || !probe.ControlOutsideLayer)
+                throw new Exception("Composited pixels do not match the expected owned, input-transparent layer; "+summary);
+            return summary;
+        } finally {if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
     }
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd,IntPtr dc,uint flags);
     public static int WindowDpi(IntPtr hwnd) {return (int)GetDpiForWindow(hwnd);}
