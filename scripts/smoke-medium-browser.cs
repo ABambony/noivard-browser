@@ -1,5 +1,5 @@
-// Test-only launcher: lower the current interactive user's privileges. No
-// account switching, rights grants, registry changes, or production app hooks.
+// Test-only launcher: use Windows' real standard token for the same user and
+// desktop session. No token mutation, accounts, ACLs or production app hooks.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -10,9 +10,10 @@ using System.Security.Principal;
 using System.Text;
 
 public static class SmokeMediumBrowser {
-    const uint QueryAndDuplicate=0x000a, RestrictAccess=0x008b, DisableMaxPrivilege=1;
+    const uint QueryAndDuplicate=0x000a, PrimaryAccess=0x000b;
     const uint CreateSuspended=4, UnicodeEnvironment=0x400;
-    const int TokenElevation=20, TokenIntegrityLevel=25, MediumRid=0x2000;
+    const int TokenSessionId=12, TokenElevationType=18, TokenLinkedToken=19, TokenElevation=20, TokenIntegrityLevel=25;
+    const int Full=2, Limited=3, MediumRid=0x2000;
     [StructLayout(LayoutKind.Sequential)] struct SidLabel { public IntPtr sid; public uint attributes; }
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct StartupInfo {
         public uint size;
@@ -30,10 +31,16 @@ public static class SmokeMediumBrowser {
     [DllImport("kernel32.dll",SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process,uint code);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
-    [DllImport("advapi32.dll",SetLastError=true)] static extern bool CreateRestrictedToken(
-        IntPtr token,uint flags,uint denyCount,ref SidLabel deny,uint deleteCount,IntPtr deletePrivileges,
-        uint restrictCount,IntPtr restrictSids,out IntPtr result);
-    [DllImport("advapi32.dll",SetLastError=true)] static extern bool SetTokenInformation(IntPtr token,int kind,IntPtr data,int length);
+    [DllImport("advapi32.dll",SetLastError=true)] static extern bool DuplicateTokenEx(
+        IntPtr token,uint access,IntPtr attributes,int impersonationLevel,int type,out IntPtr result);
+    [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool QueryFullProcessImageName(
+        IntPtr process,uint flags,StringBuilder path,ref int length);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateProcess(
+        string app,StringBuilder args,IntPtr processSecurity,IntPtr threadSecurity,bool inherit,uint flags,
+        IntPtr environment,string cwd,ref StartupInfo startup,out ProcessInfo info);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr data,int length,out int used);
     [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
     [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid,uint index);
@@ -45,26 +52,30 @@ public static class SmokeMediumBrowser {
         string cwd,ref StartupInfo startup,out ProcessInfo info);
 
     static Exception Last(string what) { int error=Marshal.GetLastWin32Error();return new Win32Exception(error,what+" (Win32 "+error+")"); }
-    static byte[] SidBytes(string name) {
-        var sid=new SecurityIdentifier(name);
-        var bytes=new byte[sid.BinaryLength];sid.GetBinaryForm(bytes,0);return bytes;
-    }
-    static void LowerIntegrity(IntPtr token) {
-        byte[] medium=SidBytes("S-1-16-8192");
-        int head=Marshal.SizeOf(typeof(SidLabel)),length=head+medium.Length;
-        var data=Marshal.AllocHGlobal(length);
-        try {
-            var sid=IntPtr.Add(data,head);
-            Marshal.Copy(medium,0,sid,medium.Length);
-            Marshal.StructureToPtr(new SidLabel{sid=sid,attributes=0x20},data,false); // SE_GROUP_INTEGRITY
-            if(!SetTokenInformation(token,TokenIntegrityLevel,data,length))throw Last("Lower fixture token to Medium");
-        } finally {Marshal.FreeHGlobal(data);}
-    }
-    static int ReadElevation(IntPtr token) {
+    static int ReadTokenNumber(IntPtr token,int kind,string what) {
         var value=Marshal.AllocHGlobal(4);
-        try {int used;if(!GetTokenInformation(token,TokenElevation,value,4,out used)||used!=4)throw Last("Read fixture token elevation");
-            return Marshal.ReadInt32(value);}
-        finally {Marshal.FreeHGlobal(value);}
+        try {
+            int used;
+            if(!GetTokenInformation(token,kind,value,4,out used)||used!=4)throw Last(what);
+            return Marshal.ReadInt32(value);
+        } finally {Marshal.FreeHGlobal(value);}
+    }
+    static IntPtr ReadLinkedLimited(IntPtr source) {
+        if(ReadTokenNumber(source,TokenElevationType,"Read current UAC token type")!=Full)
+            throw new InvalidOperationException("Current user does not expose a full split-UAC token");
+        var value=Marshal.AllocHGlobal(IntPtr.Size);
+        try {
+            int used;
+            if(!GetTokenInformation(source,TokenLinkedToken,value,IntPtr.Size,out used)||used!=IntPtr.Size)
+                throw Last("Query linked standard UAC token");
+            var token=Marshal.ReadIntPtr(value);
+            if(token==IntPtr.Zero)throw new InvalidOperationException("Windows returned no linked UAC token");
+            try {
+                if(ReadTokenNumber(token,TokenElevationType,"Read linked UAC token type")!=Limited)
+                    throw new InvalidOperationException("Linked token is not UAC Limited");
+                return token;
+            } catch {CloseHandle(token);throw;}
+        } finally {Marshal.FreeHGlobal(value);}
     }
     static int ReadIntegrity(IntPtr token) {
         int length;
@@ -79,22 +90,76 @@ public static class SmokeMediumBrowser {
             return Marshal.ReadInt32(GetSidSubAuthority(sid,(uint)(count-1)));
         } finally {Marshal.FreeHGlobal(data);}
     }
-    static void CheckMedium(IntPtr process,string expectedUser) {
+    public static bool IsStandardContext(int integrity,int elevated,bool admin,bool sameUser,bool sameSession) {
+        return integrity==MediumRid && elevated==0 && !admin && sameUser && sameSession;
+    }
+    static void CheckStandardToken(IntPtr token,string expectedUser,int expectedSession) {
+        int integrity=ReadIntegrity(token),elevated=ReadTokenNumber(token,TokenElevation,"Read fixture token elevation");
+        bool sameSession=ReadTokenNumber(token,TokenSessionId,"Read fixture token session")==expectedSession;
+        using(var identity=new WindowsIdentity(token)) {
+            bool admin=new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            bool sameUser=identity.User!=null && identity.User.Value==expectedUser;
+            if(!IsStandardContext(integrity,elevated,admin,sameUser,sameSession))
+                throw new InvalidOperationException("Fixture token refused: medium="+(integrity==MediumRid)+
+                    ", elevated="+(elevated!=0)+", administrator="+admin+", sameUser="+sameUser+", sameSession="+sameSession);
+        }
+    }
+    static void CheckMedium(IntPtr process,string expectedUser,int expectedSession) {
         IntPtr token;
         if(!OpenProcessToken(process,QueryAndDuplicate,out token))throw Last("Open actual fixture process token");
+        try {CheckStandardToken(token,expectedUser,expectedSession);}
+        finally {CloseHandle(token);}
+    }
+    static IntPtr DuplicateVerifiedStandard(IntPtr candidate,string user,int session) {
+        CheckStandardToken(candidate,user,session);
+        IntPtr duplicate;
+        if(!DuplicateTokenEx(candidate,PrimaryAccess,IntPtr.Zero,2,1,out duplicate))
+            throw Last("Duplicate verified standard primary token");
+        try {CheckStandardToken(duplicate,user,session);return duplicate;}
+        catch {CloseHandle(duplicate);throw;}
+    }
+    static IntPtr DesktopShellToken(string user,int session) {
+        var window=GetShellWindow();uint pid;
+        if(window==IntPtr.Zero || GetWindowThreadProcessId(window,out pid)==0 || pid==0)
+            throw new InvalidOperationException("This fixture session has no interactive Explorer shell");
+        var process=OpenProcess(0x1000,false,pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if(process==IntPtr.Zero)throw Last("Read fixture Explorer shell identity");
+        IntPtr token=IntPtr.Zero;
         try {
-            int integrity=ReadIntegrity(token),elevated=ReadElevation(token);
-            using(var identity=new WindowsIdentity(token)) {
-                bool admin=new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
-                if(integrity!=MediumRid || elevated!=0 || admin || identity.User.Value!=expectedUser)
-                    throw new InvalidOperationException("Fixture token refused: medium="+(integrity==MediumRid)+
-                        ", elevated="+(elevated!=0)+", administrator="+admin+", sameUser="+(identity.User.Value==expectedUser));
-            }
-        } finally {CloseHandle(token);}
+            int length=32768;var path=new StringBuilder(length);
+            if(!QueryFullProcessImageName(process,0,path,ref length))throw Last("Identify fixture desktop shell");
+            string expected=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe");
+            if(!String.Equals(path.ToString(),expected,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Interactive shell is not Windows Explorer");
+            if(!OpenProcessToken(process,QueryAndDuplicate,out token))throw Last("Open fixture Explorer token");
+            return DuplicateVerifiedStandard(token,user,session);
+        } finally {if(token!=IntPtr.Zero)CloseHandle(token);CloseHandle(process);}
+    }
+    static IntPtr SelectStandardPrimary(IntPtr current,string user,int session,out string source) {
+        try {CheckStandardToken(current,user,session);source="current standard user";return IntPtr.Zero;}
+        catch(InvalidOperationException) {}
+        IntPtr linked=IntPtr.Zero;string linkedError;
+        try {
+            linked=ReadLinkedLimited(current);
+            var standard=DuplicateVerifiedStandard(linked,user,session);
+            source="Windows UAC-linked Limited";
+            return standard;
+        } catch(Exception e) when(e is InvalidOperationException || e is Win32Exception) {
+            linkedError=e.Message;
+        } finally {if(linked!=IntPtr.Zero)CloseHandle(linked);}
+        try {
+            var standard=DesktopShellToken(user,session);
+            source="verified same-user Windows Explorer";
+            return standard;
+        } catch(Exception e) when(e is InvalidOperationException || e is Win32Exception) {
+            throw new InvalidOperationException("No real standard token available; refusing to start the fixture. Linked token: "+
+                linkedError+"; desktop token: "+e.Message,e);
+        }
     }
     public static void AssertMedium(Process child) {
-        using(var identity=WindowsIdentity.GetCurrent())CheckMedium(child.Handle,identity.User.Value);
-        if(child.SessionId!=Process.GetCurrentProcess().SessionId)
+        int session=Process.GetCurrentProcess().SessionId;
+        using(var identity=WindowsIdentity.GetCurrent())CheckMedium(child.Handle,identity.User.Value,session);
+        if(child.SessionId!=session)
             throw new InvalidOperationException("Fixture browser is not in the current interactive session");
     }
     public static string Quote(string value) {
@@ -121,54 +186,54 @@ public static class SmokeMediumBrowser {
         foreach(var item in items)b.Append(item.Key).Append('=').Append(item.Value).Append('\0');
         return b.Append('\0').ToString();
     }
-    public static Process StartRestricted(string exe,string[] args) {
+    public static Process StartStandard(string exe,string[] args) {
         if(!OperatingSystem.IsWindows() || !Environment.UserInteractive ||
             Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
             Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
             String.IsNullOrEmpty(Environment.GetEnvironmentVariable("RUNNER_TEMP")))
-            throw new InvalidOperationException("Restricted fixture launch requires a disposable interactive GitHub-hosted Windows runner");
+            throw new InvalidOperationException("Standard fixture launch requires a disposable interactive GitHub-hosted Windows runner");
         string expected=Path.GetFullPath(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","NOIVARD Browser","NOIVARD.exe"));
         if(!String.Equals(Path.GetFullPath(exe),expected,StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Restricted fixture launch requires the ordinary installed executable");
-        IntPtr primary=IntPtr.Zero,token=IntPtr.Zero,denyData=IntPtr.Zero,environment=IntPtr.Zero;
+            throw new InvalidOperationException("Standard fixture launch requires the ordinary installed executable");
+        IntPtr primary=IntPtr.Zero,token=IntPtr.Zero,environment=IntPtr.Zero;
         var pi=new ProcessInfo();Process child=null;bool resumed=false;
         try {
-            if(!OpenProcessToken(GetCurrentProcess(),RestrictAccess,out primary))throw Last("Open test runner token for restriction");
-            byte[] deny=SidBytes("S-1-5-32-544"); // Administrators -> deny-only
-            denyData=Marshal.AllocHGlobal(deny.Length);Marshal.Copy(deny,0,denyData,deny.Length);
-            var label=new SidLabel{sid=denyData};
-            if(!CreateRestrictedToken(primary,DisableMaxPrivilege,1,ref label,0,IntPtr.Zero,0,IntPtr.Zero,out token))
-                throw Last("Restrict test runner token");
-            LowerIntegrity(token);
+            string user;
+            using(var identity=WindowsIdentity.GetCurrent())user=identity.User.Value;
+            int session=Process.GetCurrentProcess().SessionId;
+            if(!OpenProcessToken(GetCurrentProcess(),QueryAndDuplicate,out primary))throw Last("Open current test runner token");
+            string source;
+            token=SelectStandardPrimary(primary,user,session,out source);
             var command=new StringBuilder(Quote(exe));
             foreach(string arg in args)command.Append(' ').Append(Quote(arg));
             string cwd=Path.GetDirectoryName(exe);
             environment=Marshal.StringToHGlobalUni(FixtureEnvironment());
             var si=new StartupInfo{size=(uint)Marshal.SizeOf(typeof(StartupInfo)),desktop=@"winsta0\default"};
             uint flags=CreateSuspended|UnicodeEnvironment;
-            if(!CreateProcessAsUser(token,exe,new StringBuilder(command.ToString()),IntPtr.Zero,IntPtr.Zero,false,
-                flags,environment,cwd,ref si,out pi)) {
+            if(token==IntPtr.Zero) {
+                if(!CreateProcess(exe,command,IntPtr.Zero,IntPtr.Zero,false,flags,environment,cwd,ref si,out pi))
+                    throw Last("Create suspended already-standard NOIVARD fixture");
+            } else if(!CreateProcessWithTokenW(token,0,exe,new StringBuilder(command.ToString()),flags,
+                environment,cwd,ref si,out pi)) {
                 int error=Marshal.GetLastWin32Error();
-                // Some hosted tokens lack SeIncreaseQuota for CreateProcessAsUser.
-                // The alternate API receives the very same restricted token.
-                if(error!=1314)throw new Win32Exception(error,"Create suspended restricted NOIVARD fixture (Win32 "+error+")");
-                if(!CreateProcessWithTokenW(token,0,exe,new StringBuilder(command.ToString()),flags,
-                    environment,cwd,ref si,out pi))throw Last("Create suspended restricted NOIVARD fixture (token API)");
+                if(error!=1314)throw new Win32Exception(error,"Create suspended standard NOIVARD fixture (Win32 "+error+")");
+                if(!CreateProcessAsUser(token,exe,command,IntPtr.Zero,IntPtr.Zero,false,flags,environment,cwd,ref si,out pi))
+                    throw Last("Create suspended standard NOIVARD fixture (user API)");
             }
-            using(var identity=WindowsIdentity.GetCurrent())CheckMedium(pi.process,identity.User.Value);
+            CheckMedium(pi.process,user,session);
             child=Process.GetProcessById(pi.pid);
-            if(child.SessionId!=Process.GetCurrentProcess().SessionId)
-                throw new InvalidOperationException("Restricted browser did not inherit the test desktop session");
+            if(child.SessionId!=session)
+                throw new InvalidOperationException("Standard browser did not inherit the test desktop session");
             if(ResumeThread(pi.thread)!=1)throw Last("Resume verified Medium NOIVARD fixture");
             resumed=true;
+            Console.WriteLine("Verified exact Medium, non-elevated fixture browser via "+source);
             return child;
         } finally {
             if(!resumed){if(pi.process!=IntPtr.Zero)TerminateProcess(pi.process,1);if(child!=null)child.Dispose();}
             if(pi.thread!=IntPtr.Zero)CloseHandle(pi.thread);
             if(pi.process!=IntPtr.Zero)CloseHandle(pi.process);
             if(environment!=IntPtr.Zero)Marshal.FreeHGlobal(environment);
-            if(denyData!=IntPtr.Zero)Marshal.FreeHGlobal(denyData);
             if(token!=IntPtr.Zero)CloseHandle(token);
             if(primary!=IntPtr.Zero)CloseHandle(primary);
         }

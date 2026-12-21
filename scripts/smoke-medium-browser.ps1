@@ -33,7 +33,7 @@ function Start-VerifiedMediumBrowser {
         foreach($dir in @($file.Directory,$file.Directory.Parent)){
             if($dir.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Installed fixture path must not be redirected'}
         }
-        return [SmokeMediumBrowser]::StartRestricted($file.FullName,$Arguments)
+        return [SmokeMediumBrowser]::StartStandard($file.FullName,$Arguments)
     }
     [SmokeMediumBrowser]::AssertMedium([Diagnostics.Process]::GetCurrentProcess())
     $psi=[Diagnostics.ProcessStartInfo]::new($file.FullName)
