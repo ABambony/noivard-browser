@@ -70,7 +70,9 @@ fn settings() {
 #[test]
 fn malformed() {
     let p = Prefs::decode("VALE3\nO\t0\t100\nO\t100\t4\nT\ta\tfile:///etc");
-    assert_eq!(p.v, Prefs::default().v);
+    let mut expected = Prefs::default().v;
+    expected[40] = 0; // A historical profile without a stored shape.
+    assert_eq!(p.v, expected);
     assert!(p.session.is_empty())
 }
 #[test]
@@ -115,11 +117,14 @@ fn roundtrip() {
     let mut a = Prefs::default();
     let e = Link::new("Мій сайт & <1>", "https://domain.org/test?a=1&b=2");
     a.star(e.clone());
-    let doc = export(&a.stars);
-    let mut list = vec![];
-    assert_eq!(import(&mut list, &doc), 1);
-    assert_eq!(import(&mut list, &doc), 0);
-    assert_eq!(list, a.stars);
+    let doc = bookmark_tree::export(&a.stars, &[]);
+    let first = bookmark_import::plan(doc.as_bytes(), &[], &[]).unwrap();
+    assert_eq!(first.counts.bookmarks, 1);
+    assert_eq!(first.entries[0].link(), Some(&e));
+    assert!(bookmark_import::plan(doc.as_bytes(), &[], &first.entries)
+        .unwrap()
+        .counts
+        .empty());
     a.star(e);
     assert!(a.stars.is_empty())
 }
@@ -180,7 +185,7 @@ fn full_screen() {
     assert!(render(&a, 1440, 900).list.is_empty());
     a.full = false;
     a.prefs.v[7] = 1;
-    assert_eq!(a.top(), 68);
+    assert_eq!(a.top(), 76);
 }
 #[test]
 fn resource_layout() {
@@ -210,9 +215,9 @@ fn reorder_keeps_active() {
 #[test]
 fn toolbar() {
     let mut a = new();
-    assert_eq!(a.top(), 92);
+    assert_eq!(a.top(), 100);
     a.prefs.v[10] = 1;
-    assert_eq!(a.top(), 122);
+    assert_eq!(a.top(), 130);
     a.open_panel(FILES);
     let scene = render(&a, 1100, 800);
     for k in [6, 13, 14, 15, 16, 17] {
@@ -262,9 +267,9 @@ fn large_session() {
     a.tabs[125].muted = true;
     a.save();
     let b = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
-    assert_eq!(b.tabs.len(), 125);
-    assert_eq!(b.at, 124);
-    assert!(b.tab().muted && b.tabs[0].pinned);
+    assert_eq!(b.tabs.len(), 126);
+    assert_eq!(b.at, 125);
+    assert!(b.tab().muted && b.tabs[1].pinned);
     fs::remove_dir_all(dir).unwrap()
 }
 #[test]
@@ -274,6 +279,7 @@ fn import_v02() {
     fs::write(dir.join("preferences.json"), json).unwrap();
     let p = Prefs::load(&dir).unwrap();
     assert_eq!(p.pins.len(), 1);
+    assert_eq!(p.v[40], 0);
     assert_eq!((p.v[0], p.v[6], p.v[14]), (2, 1, 0));
     assert_eq!(
         fs::read_to_string(dir.join("preferences.json")).unwrap(),
@@ -305,7 +311,7 @@ fn tab_search() {
     assert!(scene
         .hits
         .iter()
-        .any(|(r, k)| *k == Act::Tab(1) && r[1] > a.top()));
+        .any(|(r, k)| *k == Act::FinderOpen(a.tabs[1].id) && r[1] > a.top()));
     a.filter = "example.org".into();
     assert_eq!(a.matching_tabs().count(), 1);
 }
@@ -462,7 +468,9 @@ fn downloads_fit_and_filter_without_replacing_a_tab() {
         .hits
         .iter()
         .any(|(_, act)| *act == Act::Transfer(14, Command::Cancel)));
-    assert_eq!(a.tab().link, original);
+    assert_eq!(a.tabs[0].link, original);
+    assert_eq!(a.tab().link.url, "noivard://downloads");
+    assert_eq!(a.tabs.len(), 2);
     assert!(!a.tab().live);
 }
 #[test]
@@ -472,25 +480,102 @@ fn suggestions_prioritize_existing_tabs_and_respect_privacy() {
     a.add(l.clone(), false);
     a.prefs.stars.push(l.clone());
     a.prefs.visit(l);
-    a.suggest("НОВО");
-    assert_eq!(a.suggestions.list.len(), 1);
+    a.suggest(suggestions::Field::Address, "НОВО");
+    assert_eq!(a.suggestions.list.len(), 2);
     assert_eq!(a.suggestions.list[0].tab, Some(a.tabs[1].id));
-    a.suggestions.step(-1);
+    a.suggestions.step(1);
     assert_eq!(a.suggestions.selected, Some(0));
+    a.suggestions.step(1);
+    assert_eq!(a.suggestions.selected, Some(1));
+    assert_eq!(a.suggestions.list[1].target, suggestions::Target::Search);
     a.suggestions.step(1);
     assert!(a.suggestions.selected.is_none());
     a.prefs
         .visit(Link::new("Secret", "https://private.example/"));
-    a.suggest("secret");
-    assert_eq!(a.suggestions.list.len(), 1);
+    a.suggest(suggestions::Field::Address, "secret");
+    assert_eq!(a.suggestions.list.len(), 2);
     a.private = true;
-    a.suggest("secret");
-    assert!(a.suggestions.list.is_empty());
+    a.suggest(suggestions::Field::Address, "secret");
+    assert!(a.suggestions.list.iter().all(|s| s.target == suggestions::Target::Search));
     a.private = false;
     a.prefs.v[14] = 0;
-    a.suggest("secret");
-    assert!(a.suggestions.list.is_empty());
+    a.suggest(suggestions::Field::Address, "secret");
+    assert!(a.suggestions.list.iter().all(|s| s.target == suggestions::Target::Search));
 }
+#[test]
+fn start_suggestions_are_local_field_scoped_and_respect_history() {
+    use suggestions::Field;
+    let mut a = new();
+    let open = Link::new("Local open tab", "https://local.example/tab");
+    a.add(open.clone(), false);
+    a.prefs.stars.push(open.clone());
+    a.prefs.stars.push(Link::new(
+        "Local bookmark",
+        "https://local.example/bookmark",
+    ));
+    a.prefs
+        .pins
+        .push(Link::new("Local pin", "https://local.example/pin"));
+    a.prefs
+        .visit(Link::new("Local history", "https://local.example/history"));
+    a.suggest(Field::Start, "local");
+    assert!(a.suggestions.from(Field::Start));
+    assert!(!a.suggestions.from(Field::Address));
+    assert_eq!(
+        a.suggestions
+            .list
+            .iter()
+            .map(|s| s.source)
+            .collect::<Vec<_>>(),
+        ["Вкладка", "Закладка", "Ярлык", "История", "Поиск"]
+    );
+    assert_eq!(a.suggestions.list[0].tab, Some(a.tabs[1].id));
+    a.suggestions.step(1);
+    assert_eq!(a.suggestions.selected, Some(0));
+    a.suggest(Field::Address, "local");
+    assert!(a.suggestions.from(Field::Address));
+    assert!(!a.suggestions.from(Field::Start));
+    assert_eq!(a.suggestions.selected, None);
+    a.private = true;
+    a.suggest(Field::Start, "history");
+    assert_eq!(a.suggestions.list.len(), 1);
+    assert_eq!(a.suggestions.list[0].target, suggestions::Target::Search);
+    a.private = false;
+    a.prefs.v[14] = 0;
+    a.suggest(Field::Start, "history");
+    assert_eq!(a.suggestions.list.len(), 1);
+    assert_eq!(a.suggestions.list[0].target, suggestions::Target::Search);
+    a.customize = true;
+    a.suggest(Field::Start, "local");
+    assert!(!a.suggestions.from(Field::Start));
+    a.customize = false;
+    a.open_panel(LOOK);
+    a.suggest(Field::Start, "local");
+    assert!(!a.suggestions.from(Field::Start));
+    a.select(1);
+    a.suggest(Field::Start, "local");
+    assert!(!a.suggestions.from(Field::Start));
+}
+#[test]
+fn start_suggestions_anchor_moves_with_rail_and_rows_fit() {
+    use suggestions::{fit_rows, Field};
+    let mut a = new();
+    a.prefs.v[VERTICAL] = 1;
+    let s = render(&a, 660, 510);
+    let [x, y, w, h] = s.suggestion_anchor(Field::Start).unwrap();
+    let [ex, ey, ew, eh] = s.field.unwrap().0;
+    assert!(x >= a.rail(660) && x <= ex && ex + ew <= x + w);
+    assert!(y < ey && ey + eh < y + h);
+    a.customize = true;
+    assert!(render(&a, 660, 510)
+        .suggestion_anchor(Field::Start)
+        .is_none());
+    assert_eq!(fit_rows(284, 400, 5, 44, 48), (5, false));
+    assert_eq!(fit_rows(120, 284, 5, 44, 48), (5, true));
+    assert_eq!(fit_rows(188, 100, 5, 44, 48), (3, false));
+    assert_eq!(fit_rows(91, 0, 5, 44, 48), (0, false));
+}
+
 #[test]
 fn favicon_scope_and_dimensions() {
     assert_eq!(
@@ -709,7 +794,7 @@ fn scrollbar_reaches_both_ends_and_clips_partially_visible_rows() {
 }
 
 #[test]
-fn restore_layout_remaps_blank_tabs_and_preserves_side_and_zoom() {
+fn restore_layout_preserves_blank_tabs_and_side_and_zoom() {
     let dir = test_dir("restore-layout");
     let mut a = App::new(Prefs::default(), false, dir.clone());
     a.prefs.v[1] = 1;
@@ -722,15 +807,235 @@ fn restore_layout_remaps_blank_tabs_and_preserves_side_and_zoom() {
     a.ratio = 37;
     a.save();
     let mut b = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
-    assert_eq!(b.tabs.len(), 2);
-    assert_eq!(b.at, 1);
-    assert_eq!(b.split, Some([b.tabs[1].id, b.tabs[0].id]));
+    assert_eq!(b.tabs.len(), 4);
+    assert_eq!(b.at, 3);
+    assert_eq!(b.split, Some([b.tabs[3].id, b.tabs[1].id]));
     assert_eq!(b.ratio, 37);
-    assert_eq!([b.tabs[0].zoom, b.tabs[1].zoom], [135, 90]);
+    assert_eq!([b.tabs[1].zoom, b.tabs[3].zoom], [135, 90]);
     b.prefs.v[1] = 0;
     b.save();
     let p = Prefs::load(&dir).unwrap();
-    assert!(p.layout.is_none() && p.tab_zoom.is_empty() && p.session.is_empty());
+    assert_eq!(p.session.len(), 4);
+    assert_eq!(p.layout, Some(([3, 1], 37)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn regular_exit_always_restores_tabs_regardless_of_startup_fallback() {
+    for fallback in 0..3 {
+        let dir = test_dir("always-restore");
+        let mut p = Prefs::default();
+        p.v[1] = fallback;
+        p.v[14] = 0; // History off does not turn this into a private window.
+        p.home = "https://fallback.example/".into();
+        let mut a = App::new(p, false, dir.clone());
+        if fallback == 2 {
+            assert_eq!(a.tab().link.url, "https://fallback.example/");
+        }
+        a.tabs[0].link = Link::new("Pinned", "https://one.example/");
+        a.tabs[0].pinned = true;
+        a.tabs[0].muted = true;
+        a.tabs[0].zoom = 150;
+        a.add(Link::new("Background blank", ""), false);
+        a.add(Link::new("Another site", "https://two.example/"), false);
+        a.add(Link::new("Active blank", ""), true);
+        a.checkpoint().unwrap();
+
+        let saved = Prefs::load(&dir).unwrap();
+        assert_eq!(saved.v[1], fallback);
+        assert!(saved.recent.is_empty());
+        let mut b = App::new(saved, false, dir.clone());
+        assert_eq!(
+            b.tabs
+                .iter()
+                .map(|t| t.link.url.as_str())
+                .collect::<Vec<_>>(),
+            ["https://one.example/", "", "https://two.example/", ""]
+        );
+        assert_eq!(b.at, 3);
+        assert!(b.tabs[0].pinned && b.tabs[0].muted);
+        assert_eq!(b.tabs[0].zoom, 150);
+        b.startup_link("https://external.example/", false);
+        assert_eq!(b.tabs.len(), 5);
+        assert!(b.tabs[3].link.url.is_empty());
+        assert_eq!(b.tab().link.url, "https://external.example/");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn legacy_profile_retains_data_when_opting_into_service_overlays() {
+    // Synthetic subset of the public 0.8.7 NOIVARD4 shape. The separate
+    // migration smoke must still exercise both real Windows installers.
+    let dir = test_dir("legacy-profile-overlay");
+    let profile = dir.join("profile.txt");
+    let seed = concat!(
+        "NOIVARD4\nS\t1\nA\t2\n",
+        "O\t1\t2\nO\t5\t1\nO\t6\t2\nO\t29\t0\n",
+        "H\thttps://home.example/\n",
+        "D\tC:\\Users\\NOIVARD Fixture\\Downloads\n",
+        "P\tЗакреплённый сайт\thttps://start.example/\n",
+        "B\tМоя закладка\thttps://bookmark.example/\n",
+        "V\tНедавний сайт\thttps://visit.example/\n",
+        "R\tblocked.example\nX\tallow.example\n",
+        "T\tПервый\thttps://one.example/\nN\nT\tТретий\thttps://two.example/\n",
+        "F\t0\t1\nF\t1\t1\nF\t2\t2\nZ\t0\t125\nZ\t2\t150\n"
+    );
+    fs::write(&profile, seed).unwrap();
+    let baseline = Prefs::load(&dir).unwrap();
+    assert_eq!(fs::read_to_string(&profile).unwrap(), seed);
+    assert_eq!(baseline.v[49], 0);
+    let mut browser = App::new(baseline.clone(), false, dir.clone());
+    assert_eq!(browser.tabs.len(), 3);
+    assert_eq!(browser.at, 2);
+    assert!(browser.tabs[1].link.url.is_empty() && browser.tabs[1].pinned);
+    assert!(browser.tabs[2].muted);
+    assert_eq!(browser.tabs[2].zoom, 150);
+    browser.prefs.v[49] = 1;
+    browser.checkpoint().unwrap();
+    let migrated = Prefs::load(&dir).unwrap();
+    assert_eq!(migrated.v[49], 1);
+    assert_eq!(
+        (migrated.v[1], migrated.v[5], migrated.v[6], migrated.v[29]),
+        (2, 1, 2, 0)
+    );
+    assert_eq!(
+        (migrated.home, migrated.folder),
+        (baseline.home, baseline.folder)
+    );
+    assert_eq!(
+        (migrated.pins, migrated.stars, migrated.history),
+        (baseline.pins, baseline.stars, baseline.history)
+    );
+    assert_eq!(
+        (migrated.blocked_domains, migrated.exceptions),
+        (baseline.blocked_domains, baseline.exceptions)
+    );
+    assert_eq!(
+        (migrated.session, migrated.selected),
+        (baseline.session, baseline.selected)
+    );
+    assert_eq!(
+        (migrated.tab_flags, migrated.tab_zoom),
+        (baseline.tab_flags, baseline.tab_zoom)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn restoring_a_window_of_only_blank_tabs_does_not_collapse_it() {
+    let dir = test_dir("only-blank");
+    let mut a = App::new(Prefs::default(), false, dir.clone());
+    a.tabs[0].pinned = true;
+    a.add(Link::new("Draft", ""), false);
+    a.add(Link::new("Draft two", ""), true);
+    a.checkpoint().unwrap();
+    let b = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    assert_eq!((b.tabs.len(), b.at), (3, 2));
+    assert!(b.tabs[0].pinned);
+    assert!(b.tabs.iter().all(|t| t.link.url.is_empty()));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_unused_auxiliary_window_is_not_a_replacement_session() {
+    let mut a = new();
+    assert!(!a.meaningful_window());
+    a.tabs[0].pinned = true;
+    assert!(a.meaningful_window());
+    a.tabs[0].pinned = false;
+    a.tabs[0].muted = true;
+    assert!(a.meaningful_window());
+    a.tabs[0].muted = false;
+    a.tabs[0].zoom += 10;
+    assert!(a.meaningful_window());
+    a.tabs[0].zoom -= 10;
+    a.add(Link::new("Second blank", ""), false);
+    assert!(a.meaningful_window());
+    a.tabs.pop();
+    a.tabs[0].link = Link::new("Site", "https://site.example/");
+    assert!(a.meaningful_window());
+    a.private = true;
+    assert!(!a.meaningful_window());
+}
+
+#[cfg(windows)]
+#[test]
+fn secondary_only_takes_the_unlocked_session_on_meaningful_graceful_exit() {
+    let dir = test_dir("secondary-exit");
+    let mut first = App::new(Prefs::default(), false, dir.clone());
+    first.primary = win::restart::primary(&dir);
+    assert!(first.primary.is_some());
+    first.tabs[0].link = Link::new("Primary", "https://primary.example/");
+    first.checkpoint().unwrap();
+
+    let mut later = App::new(Prefs::default(), false, dir.clone());
+    later.prefs = Prefs::load(&dir).unwrap();
+    later.baseline = later.prefs.clone();
+    later.secondary = true;
+    later.tabs[0].link = Link::new("Secondary", "https://secondary.example/");
+    later.checkpoint_on_exit(false).unwrap();
+    assert!(later.secondary);
+    assert_eq!(
+        Prefs::load(&dir).unwrap().session[0].url,
+        "https://primary.example/"
+    );
+
+    drop(first);
+    later.tabs[0].link = Link::new("New tab", "");
+    later.checkpoint_on_exit(false).unwrap();
+    assert!(later.secondary);
+    later.tabs[0].link = Link::new("Secondary", "https://secondary.example/");
+    later.checkpoint().unwrap();
+    assert_eq!(
+        Prefs::load(&dir).unwrap().session[0].url,
+        "https://primary.example/"
+    );
+
+    later.checkpoint_on_exit(false).unwrap();
+    assert!(!later.secondary);
+    assert_eq!(
+        Prefs::load(&dir).unwrap().session[0].url,
+        "https://secondary.example/"
+    );
+    drop(later);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn closing_the_only_tab_does_not_reopen_it_as_part_of_the_session() {
+    let dir = test_dir("closed-last-tab");
+    let mut a = App::new(Prefs::default(), false, dir.clone());
+    a.tabs[0].link = Link::new("Deliberately closed", "https://closed.example/");
+    a.checkpoint().unwrap();
+    a.checkpoint_window(true).unwrap();
+    let mut b = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    assert!(b.home());
+    assert!(b.reopen());
+    assert_eq!(b.tab().link.url, "https://closed.example/");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_exit_checkpoint_preserves_live_tabs_and_private_never_writes() {
+    let dir = test_dir("blocked-exit");
+    let impossible_dir = dir.join("not-a-dir");
+    fs::write(&impossible_dir, "file").unwrap();
+    let mut a = App::new(Prefs::default(), false, impossible_dir);
+    a.tabs[0].link = Link::new("Keep this tab", "https://keep.example/");
+    assert!(a.checkpoint().is_err());
+    assert!(a.checkpoint_window(true).is_err());
+    assert_eq!(a.tab().link.url, "https://keep.example/");
+
+    let mut public = App::new(Prefs::default(), false, dir.clone());
+    public.tabs[0].link = Link::new("Regular", "https://regular.example/");
+    public.checkpoint().unwrap();
+    let before = fs::read(dir.join("profile.txt")).unwrap();
+    let mut private = App::new(Prefs::load(&dir).unwrap(), true, dir.clone());
+    assert!(private.home());
+    private.tabs[0].link = Link::new("Private", "https://private.example/");
+    private.checkpoint().unwrap();
+    private.checkpoint_window(true).unwrap();
+    assert_eq!(fs::read(dir.join("profile.txt")).unwrap(), before);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -944,6 +1249,150 @@ fn start_grid_and_customization_fit_even_at_maximum_density() {
     }
 }
 #[test]
+fn board_keeps_targets_still_and_labels_inside_cards() {
+    let mut a = new();
+    assert_eq!(a.prefs.v[40], 2);
+    for old in 0..3 {
+        a.prefs.v[40] = old;
+        assert_eq!(Prefs::decode(&a.prefs.encode()).v[40], old);
+    }
+    a.prefs.pins = (0..MAX_PINS)
+        .map(|i| {
+            Link::new(
+                &format!("Мой сайт {i}"),
+                &format!("https://site{i}.example/p"),
+            )
+        })
+        .collect();
+    a.prefs.v[10] = 1;
+    for (w, h) in [(660, 510), (900, 510), (1280, 790)] {
+        for layout in 0..4 {
+            for size in 0..3 {
+                a.prefs.v[47] = layout;
+                a.prefs.v[41] = size;
+                a.prefs.v[VERTICAL] = size % 2;
+                a.sync_motion(w, h, true);
+                let pending = render(&a, w, h);
+                a.motion.now += 1.;
+                let still = render(&a, w, h);
+                let hits = |s: &ui::Scene| {
+                    s.hits
+                        .iter()
+                        .copied()
+                        .filter(|(_, a)| matches!(a, Act::Open(ADD, _)))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(hits(&pending), hits(&still));
+                assert_eq!(hits(&still).len(), MAX_PINS);
+                for (r, act) in hits(&still) {
+                    let [x, y, width, height] = r;
+                    assert_eq!(
+                        still.hits[still.hit(x + width / 2, y + height / 2) as usize].1,
+                        act
+                    );
+                    let Act::Open(_, i) = act else { unreachable!() };
+                    let name = &a.prefs.pins[i].label;
+                    assert!(still.list.iter().any(|item| matches!(item, ui::Item::Text([tx, ty, tw, th], text, ..)
+                        if text == name && *tx >= x && *ty >= y && tx + tw <= x + width && ty + th <= y + height)),
+                        "{name}: {r:?} at {w}x{h} / {layout} / {size}");
+                }
+            }
+        }
+    }
+    a.prefs.v[42] = 0;
+    let scene = render(&a, 1280, 790);
+    assert!(!scene.list.iter().any(|i| matches!(i, ui::Item::Text(_, text, ..) if text == "Мой сайт 0" || text == "site0.example")));
+}
+
+#[test]
+fn hover_reversals_and_fast_sweeps_are_continuous() {
+    let mut a = new();
+    a.sync_motion(1200, 700, true);
+    let m = &mut a.motion;
+    m.hover(Some(Act::Back));
+    m.now += 0.035;
+    let back = m.heat(Act::Back);
+    assert!(back > 0. && back < 1.);
+    m.hover(Some(Act::Forward));
+    assert_eq!(m.heat(Act::Back), back);
+    assert_eq!(m.heat(Act::Forward), 0.);
+    m.now += 0.018;
+    let levels = (m.heat(Act::Back), m.heat(Act::Forward));
+    m.hover(Some(Act::New));
+    assert_eq!((m.heat(Act::Back), m.heat(Act::Forward)), levels);
+    m.hover(Some(Act::Back));
+    assert_eq!(m.heat(Act::Back), levels.0);
+    m.now += 0.2;
+    assert_eq!((m.heat(Act::Back), m.heat(Act::Forward)), (1., 0.));
+    a.sync_motion(1200, 700, false);
+    a.motion.hover(Some(Act::New));
+    assert_eq!(
+        (a.motion.heat(Act::New), a.motion.heat(Act::Back)),
+        (1., 0.)
+    );
+    assert!(!a.motion.running());
+}
+
+#[test]
+fn start_pin_shortcuts_follow_visible_cards() {
+    let mut a = new();
+    a.prefs.pins.clear();
+    a.prefs.v[9] = 1;
+    a.prefs.v[VERTICAL] = 1;
+    a.prefs.pins = (0..9)
+        .map(|i| Link::new(&format!("Pin {i}"), &format!("https://example.org/{i}")))
+        .collect();
+    let s = render(&a, 660, 510);
+    for i in 0..9 {
+        let key = 0x31 + i;
+        assert_eq!(
+            s.start_pin_shortcut(key, true, false, false),
+            Some(Act::Open(ADD, i))
+        );
+        assert_eq!(s.start_pin_shortcut(key, false, false, false), None);
+        assert_eq!(s.start_pin_shortcut(key, true, true, false), None);
+        assert_eq!(s.start_pin_shortcut(key, true, false, true), None);
+    }
+    for key in [0x30, 0x41, 0x61] {
+        // zero, A, and numeric keypad 1
+        assert_eq!(s.start_pin_shortcut(key, true, false, false), None);
+    }
+    a.prefs.pins.truncate(1);
+    let mut s = render(&a, 660, 510);
+    assert_eq!(s.start_pin_shortcut(0x32, true, false, false), None); // Add tile
+    let (pin, _) = *s
+        .hits
+        .iter()
+        .find(|(_, act)| *act == Act::Open(ADD, 0))
+        .unwrap();
+    s.hits.push((pin, Act::Add));
+    assert_eq!(s.start_pin_shortcut(0x31, true, false, false), None);
+    a.customize = true;
+    assert_eq!(
+        render(&a, 660, 510).start_pin_shortcut(0x31, true, false, false),
+        None
+    );
+    a.customize = false;
+    a.prefs.v[9] = 0;
+    assert_eq!(
+        render(&a, 660, 510).start_pin_shortcut(0x31, true, false, false),
+        None
+    );
+    a.prefs.v[9] = 1;
+    a.open_panel(LOOK);
+    assert_eq!(
+        render(&a, 660, 510).start_pin_shortcut(0x31, true, false, false),
+        None
+    );
+    a.page = None;
+    a.tabs[0].link = Link::new("Site", "https://example.org");
+    assert_eq!(
+        render(&a, 660, 510).start_pin_shortcut(0x31, true, false, false),
+        None
+    );
+}
+
+#[test]
 fn start_reveal_reorder_reduced_motion() {
     let mut a = new();
     a.sync_motion(1200, 700, true);
@@ -1092,7 +1541,7 @@ fn handoff_restores_once_without_changing_startup() {
     let pid = std::process::id();
     a.stage_restart(pid).unwrap();
     let p = Prefs::load(&dir).unwrap();
-    assert!(p.session.is_empty());
+    assert_eq!(p.session.len(), 3);
     let b = App::resume(p.clone(), dir.clone(), pid, pid).unwrap();
     assert!(App::resume(p.clone(), dir.clone(), pid, pid).is_err());
     assert_eq!((b.tabs.len(), b.at, b.ratio, b.prefs.v[1]), (3, 2, 44, 0));
@@ -1119,4 +1568,554 @@ fn duplicates_never_include_pinned_playing_or_downloading_tabs() {
     assert_eq!(a.duplicates(2), vec![5]);
     a.tabs[5].link.url.push_str("#different");
     assert!(a.duplicates(2).is_empty());
+}
+
+#[test]
+fn sage_marks_follow_the_selected_tab_only() {
+    let mut a = new();
+    let (w, h) = (1280, 790);
+    a.tabs[0].link = Link::new("One", "https://one.example/");
+    a.add(Link::new("Two", "https://two.example/"), false);
+    let marks = |a: &App| {
+        render(a, w, h)
+            .list
+            .into_iter()
+            .filter_map(|it| match it {
+                ui::Item::Box(b, _, 0x9caf9b) => Some(b),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for selected in [0, 1] {
+        a.select(selected);
+        a.prefs.v[VERTICAL] = 0;
+        a.sync_motion(w, h, false);
+        let m = marks(&a);
+        let [x, y, _, _] = ui::chrome::tabs(&a, w, h)[selected].1;
+        assert_eq!(m, [[x + 16, y + 1, 36, 2]]);
+
+        a.prefs.v[VERTICAL] = 1;
+        for thin in [true, false] {
+            a.rail_collapsed = thin;
+            assert_eq!(marks(&a), [[7, a.top() + 52 + 38 * selected as i32, 3, 18]]);
+        }
+    }
+    a.prefs.v[VERTICAL] = 0;
+    for t in &mut a.tabs {
+        t.live = true;
+    }
+    a.split = Some([a.tabs[0].id, a.tabs[1].id]);
+    for selected in [0, 1] {
+        a.select(selected);
+        a.sync_motion(w, h, false);
+        let m = marks(&a);
+        assert_eq!(m.len(), 2); // strip and active split-pane header
+        assert_eq!(m[1][0], if selected == 0 { 6 } else { a.divider(w) + 23 });
+    }
+    for private in [false, true] {
+        for light in [0, 1] {
+            for wallpaper in 0..=3 {
+                a.private = private;
+                a.prefs.v[5] = light;
+                a.prefs.v[6] = wallpaper;
+                assert_eq!(
+                    marks(&a).is_empty(),
+                    private || light != 0 || wallpaper != 2
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sage_soft_address_keeps_native_edit_and_popup_inside_chrome() {
+    let mut a = new();
+    let field = suggestions::Field::Address;
+    a.tabs[0].link = Link::new("Новости", "https://news.example/");
+    a.add(Link::new("Новая глава", "https://chapters.example/"), false);
+    a.suggest(field, "НОВАЯ");
+    assert_eq!(a.suggestions.list[0].tab, Some(a.tabs[1].id));
+    a.tabs[0].zoom = 150;
+    for width in [660, 744, 1280] {
+        for compact in [0, 1] {
+            for focused in [false, true] {
+                for controls in [false, true] {
+                    a.prefs.v[7] = compact;
+                    a.address_focus = focused;
+                    for setting in 32..=38 {
+                        a.prefs.v[setting] = controls as usize;
+                    }
+                    a.prefs.v[6] = 3;
+                    a.sync_motion(width, 650, false);
+                    let original = render(&a, width, 650);
+                    a.prefs.v[6] = 2;
+                    let soft = render(&a, width, 650);
+                    let [x, y, w, h] = soft.address;
+                    let corner = 16.min(h / 2);
+                    let [old_x, old_y, old_w, old_h] = original.suggestion_anchor(field).unwrap();
+                    let shift = 0; // all appearances use the same field geometry
+                    assert_eq!([x, w], [old_x, old_w]);
+                    assert_eq!(y + h / 2, old_y + old_h / 2 + shift);
+                    assert_eq!(soft.suggestion_anchor(field), Some(soft.address));
+                    assert!(soft.hits.contains(&(soft.address, Act::AddressFocus)));
+                    let ([ix, iy, iw, ih], fill, _) = soft.input.unwrap();
+                    let ([ox, oy, ow, oh], _, _) = original.input.unwrap();
+                    assert_eq!((ix, iy, ih), (ox, oy + shift, oh));
+                    assert!(iw <= ow && iw >= 100);
+                    assert!(soft
+                        .list
+                        .iter()
+                        .any(|it| matches!(it, ui::Item::Box(r, rad, c)
+                        if *r == soft.address && *rad == corner && *c == fill)));
+                    for dpi in [96, 120, 144, 192] {
+                        // Win32 positions the HWND by rounding x and width independently.
+                        let px = |n| (n * dpi + 48) / 96;
+                        assert!(px(ix) >= px(x) + px(corner) + 1);
+                        assert!(px(ix) + px(iw) < px(x + w) - px(corner));
+                        assert!(px(iy) > px(y));
+                        assert!(px(iy) + px(ih) < px(y + h));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sage_soft_face_keeps_tab_motion_and_fits_pinned_tabs() {
+    let mut a = new();
+    let (w, h) = (1280, 790);
+    a.tabs[0].pinned = true;
+    a.add(Link::new("Second", ""), false);
+    let tabs = ui::chrome::tabs(&a, w, h);
+    let first = tabs[0].1;
+    let second = tabs[1].1;
+    let parts = |a: &App| {
+        let s = render(a, w, h);
+        let face = s.list.iter().find_map(|item| match item {
+            ui::Item::Box(r, 17, 0x2c2c2c) if r[1] == 6 => Some(*r),
+            _ => None,
+        });
+        let mark = s.list.iter().find_map(|item| match item {
+            ui::Item::Box(r, 1, 0x9caf9b) => Some(*r),
+            _ => None,
+        });
+        (face.unwrap(), mark.unwrap())
+    };
+    a.sync_motion(w, h, true);
+    a.motion.now += 1.;
+    assert_eq!(parts(&a), (first, [first[0] + 16, first[1] + 1, 12, 2]));
+    a.select(1);
+    a.sync_motion(w, h, true);
+    a.motion.now += 0.1;
+    let (face, mark) = parts(&a);
+    assert!(face[0] > first[0] && face[0] < second[0]);
+    assert_eq!((mark[0], mark[1]), (face[0] + 16, face[1] + 1));
+    assert!(mark[0] + mark[2] <= face[0] + face[2] - 16);
+    a.motion.now += 1.;
+    assert_eq!(parts(&a), (second, [second[0] + 16, second[1] + 1, 36, 2]));
+    a.select(0);
+    a.sync_motion(w, h, false);
+    assert_eq!(parts(&a), (first, [first[0] + 16, first[1] + 1, 12, 2]));
+    assert!(!a.motion.running());
+}
+
+#[test]
+fn sage_chrome_gap_is_clear_without_moving_hotspots_outside_header() {
+    let mut a = new();
+    a.tabs[0].link = Link::new("One", "https://one.example/");
+    a.add(Link::new("Two", "https://two.example/"), false);
+    for tab in &mut a.tabs {
+        tab.live = true;
+    }
+    let mut entry = downloads::Entry::new(1, "Отчёт.pdf".into());
+    entry.update(downloads::State::Running, false, 20, 50);
+    a.downloads.push(entry);
+    for setting in 32..=38 {
+        a.prefs.v[setting] = 1;
+    }
+    for w in [660, 900, 1280] {
+        for compact in [0, 1] {
+            a.prefs.v[7] = compact;
+            for vertical in [0, 1] {
+                a.prefs.v[VERTICAL] = vertical;
+                for menu_page in [None, Some(DOWNLOADS)] {
+                    a.page = menu_page;
+                    for split in [false, true] {
+                        a.split = split.then(|| [a.tabs[0].id, a.tabs[1].id]);
+                        a.sync_motion(w, 510, false);
+                        let s = render(&a, w, 510);
+                        let [x, y, aw, ah] = s.address;
+                        let tabs_end = if compact == 0 { 42 } else { 32 };
+                        let expected_gap = if compact == 0 { 13 } else { 8 };
+                        assert_eq!(y - 1 - tabs_end, expected_gap);
+                        assert_eq!(s.header.1, a.top());
+                        assert!(y + ah + 4 <= a.top());
+                        assert_eq!(s.hit(x + aw / 2, tabs_end + expected_gap / 2), -1);
+                        let controls = [Act::Do(21), Act::Do(6), Act::Split(None)];
+                        for act in controls {
+                            let [bx, by, bw, bh] = s.hits.iter().find(|v| v.1 == act).unwrap().0;
+                            assert!(by > tabs_end && by + bh <= a.top());
+                            let hit = s.hit(bx + bw / 2, by + bh / 2);
+                            assert!(hit >= 0);
+                            assert_eq!(s.hits[hit as usize].1, act);
+                        }
+                        if a.rail(w) != 0 || a.pair().is_some() {
+                            assert!(s
+                                .hits
+                                .iter()
+                                .any(|(r, op)| r[1] >= a.top() && *op == Act::Tab(a.at)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_appearance_has_the_same_soft_chrome_and_native_target() {
+    let mut a = new();
+    a.add(
+        Link::new("Другая вкладка · Ї", "https://example.test/"),
+        false,
+    );
+    for compact in [0, 1] {
+        for width in [660, 910, 1440] {
+            for private in [false, true] {
+                a.private = private;
+                a.prefs.v[7] = compact;
+                let mut reference = None;
+                for light in [0, 1] {
+                    for flavor in 0..4 {
+                        a.prefs.v[5] = light;
+                        a.prefs.v[6] = flavor;
+                        a.sync_motion(width, 670, false);
+                        let t = crate::studio_theme::for_app(&a);
+                        let s = render(&a, width, 670);
+                        let face = ui::chrome::tabs(&a, width, 670)[a.at].1;
+                        assert!(s.list.iter().any(|it| matches!(it,ui::Item::Box(r,rad,c)
+                if *r==face && *rad==17.min(face[3]/2) && *c==t.active)));
+                        assert!(s.list.iter().any(|it| matches!(it,ui::Item::Box(r,1,c)
+                if r[0]==face[0]+16 && r[3]==2 && *c==t.mark)));
+                        let edit = s.input.unwrap();
+                        assert_eq!((edit.1, edit.2), (t.well, t.text));
+                        assert_eq!(
+                            s.address[1] - 1 - if compact == 0 { 42 } else { 32 },
+                            if compact == 0 { 13 } else { 8 }
+                        );
+                        assert_eq!(
+                            *reference.get_or_insert((s.address, edit.0, s.header.1)),
+                            (s.address, edit.0, s.header.1)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+fn studio_roles_keep_text_icons_and_selected_mark_legible() {
+    fn contrast(a: u32, b: u32) -> f64 {
+        let luminance = |v: u32| {
+            let c = |s: u32| {
+                let n = ((v >> s) & 255) as f64 / 255.0;
+                if n <= 0.04045 {
+                    n / 12.92
+                } else {
+                    ((n + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * c(16) + 0.7152 * c(8) + 0.0722 * c(0)
+        };
+        let x = luminance(a);
+        let y = luminance(b);
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+    for light in [false, true] {
+        for private in [false, true] {
+            for flavor in 0..4 {
+                let t = crate::studio_theme::for_mode(light, flavor, private);
+                for bg in [t.bg, t.panel, t.well, t.active, t.hover] {
+                    for fg in [t.text, t.soft, t.accent, t.danger, t.success] {
+                        assert!(
+                            contrast(fg, bg) >= 4.5,
+                            "{fg:x} on {bg:x} = {}",
+                            contrast(fg, bg)
+                        );
+                    }
+                }
+                assert!(contrast(t.mark, t.active) >= 3.0);
+                assert!(contrast(t.on_accent, t.accent) >= 4.5);
+                if flavor != 2 {
+                    assert_ne!(t.bg, crate::studio_theme::for_mode(light, 2, private).bg);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn downloads_raster_matches_each_physical_sample_after_dpi_switch() {
+    use crate::downloads::edge_mask::Outline;
+    // Odd widths and fractional display scales exercise both the optimised
+    // row fill and the individual edge path. A shadow/edge pixel must never
+    // be replaced with a solid stretch or with unpremultiplied white.
+    for dpi in [96, 120, 144, 168, 192] {
+        let px = |dip| (dip * dpi + 48) / 96;
+        let pad = px(8);
+        for (top, tip) in [(true, -1), (true, px(87)), (false, px(127))] {
+            for (light, fill, line) in [(true, 0xfcfcf7, 0xc2c6bf), (false, 0x222725, 0x515a55)] {
+                let shape = Outline {
+                    w: px(261),
+                    h: px(197),
+                    radius: px(15),
+                    tip,
+                    top,
+                    rise: px(8),
+                };
+                let stride = (shape.w + 2 * pad) as usize;
+                let mut out = vec![0u32; stride * (shape.h + 2 * pad) as usize];
+                shape.raster(&mut out, pad, fill, line, light);
+                for (idx, &v) in out.iter().enumerate() {
+                    let x = (idx % stride) as i32 - pad;
+                    let y = (idx / stride) as i32 - pad;
+                    assert_eq!(
+                        v,
+                        shape.pixel(x as f32 + 0.5, y as f32 + 0.5, pad, fill, line, light),
+                        "device scale={dpi}, tip={tip}, {x},{y}"
+                    );
+                    let a = v >> 24;
+                    assert!(((v >> 16) & 255) <= a && ((v >> 8) & 255) <= a && (v & 255) <= a);
+                }
+            }
+        }
+    }
+}
+
+#[path = "polish_acceptance_tests.rs"]
+mod polish_acceptance_tests;
+
+#[path = "settings_integration_tests.rs"]
+mod settings_integration_tests;
+
+#[test]
+fn bookmark_star_and_bar_use_same_canonical_root_record() {
+    use crate::{bookmark_tree::Entry, ui::Item};
+    let mut a = new();
+    a.prefs.v[10] = 1;
+    a.prefs.v[37] = 1;
+    let shown = Link::new("Открытая страница", "https://example.test/");
+    a.tabs[0].link = shown.clone();
+    let imported = Link::new("Корневой импорт", "HTTPS://EXAMPLE.test:443");
+    let nested = Link::new("Вложенная копия", "https://example.test/");
+    a.prefs.bookmark_tree = vec![
+        Entry::Folder {
+            name: "Другое".into(),
+            children: vec![Entry::Bookmark(nested.clone())],
+        },
+        Entry::Bookmark(imported.clone()),
+    ];
+    let scene = render(&a, 1000, 740);
+    let (star, _) = scene
+        .hits
+        .iter()
+        .find(|(_, act)| *act == Act::Star)
+        .unwrap();
+    let [sx, sy, sw, sh] = *star;
+    let star_color = |scene: &ui::Scene| {
+        scene
+            .list
+            .iter()
+            .find_map(|it| match it {
+                Item::Glyph(r, _, c)
+                    if r[0] + r[2] / 2 == sx + sw / 2 && r[1] + r[3] / 2 == sy + sh / 2 =>
+                {
+                    Some(*c)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let checked = star_color(&scene);
+    let y = a.top() - 16;
+    let route = scene.hits[scene.hit(28, y) as usize].1;
+    let Act::Open(BOOK, index) = route else {
+        panic!("not a bookmark: {route:?}")
+    };
+    assert_eq!(a.link_at(BOOK, index), Some(&imported));
+    assert!(!scene
+        .list
+        .iter()
+        .any(|it| matches!(it,Item::Text(_,label,_,_,_,_) if label=="Вложенная копия")));
+    a.toggle_root_bookmark(shown.clone());
+    assert_eq!(
+        a.prefs.bookmark_tree[0].folder().unwrap().1[0].link(),
+        Some(&nested)
+    );
+    assert!(!a.prefs.is_star(&shown.url));
+    let after = render(&a, 1000, 740);
+    assert_ne!(star_color(&after), checked);
+    assert!(after.hits.iter().any(|(_, act)| *act == Act::UndoLink));
+    a.restore_link();
+    assert_eq!(a.prefs.bookmark_tree[1].link(), Some(&imported));
+    a.toggle_root_bookmark(shown.clone());
+    a.toggle_root_bookmark(shown.clone());
+    assert_eq!(a.prefs.stars, [shown]);
+    assert_eq!(
+        a.prefs.bookmark_tree[0].folder().unwrap().1[0].link(),
+        Some(&nested)
+    );
+}
+
+#[test]
+fn imported_links_in_all_folders_are_suggested_with_one_row_per_equivalent_url() {
+    use crate::{bookmark_tree::Entry, suggestions::Field};
+    let mut a = new();
+    a.prefs.bookmark_tree = vec![
+        Entry::Folder {
+            name: "Корпус".into(),
+            children: vec![
+                Entry::Bookmark(Link::new("Вложенный маркер", "https://EXAMPLE.test:443")),
+                Entry::Bookmark(Link::new("Вложенный маркер", "https://unrelated.test/path")),
+            ],
+        },
+        Entry::Bookmark(Link::new("Тоже маркер", "https://example.test/")),
+    ];
+    a.suggest(Field::Address, "маркер");
+    assert_eq!(a.suggestions.list.len(), 3);
+    assert!(a
+        .suggestions
+        .list
+        .iter()
+        .any(|s| s.link.url == "https://unrelated.test/path"));
+    assert!(a.suggestions.list[..2].iter().all(|s| s.source == "Закладка"));
+    a.suggest(Field::Address, "example");
+    assert_eq!(a.suggestions.list.len(), 2);
+}
+
+#[test]
+fn latest_bookmark_export_never_replaces_a_backup_with_stale_or_unreadable_data() {
+    let dir = test_dir("latest-bookmark-export");
+    let stale = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    let mut fresh = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    let doc = b"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><DT><H3>Work</H3><DL><A HREF=\"https://latest.test\">Latest</A></DL></DL>";
+    let p = bookmark_import::plan(doc, &[], &[]).unwrap();
+    fresh.save_confirmed_import(p).unwrap();
+    let export = dir.join("test.html");
+    stale.export_bookmarks(&export, false).unwrap();
+    let bytes = fs::read(&export).unwrap();
+    assert_eq!(
+        bookmark_import::plan(&bytes, &[], &[])
+            .unwrap()
+            .counts
+            .bookmarks,
+        1
+    );
+    // Small but structurally unbounded data is rejected before constructing a Value.
+    let mut malformed = String::from("{\"version\":1,\"entries\":[],\"other\":[");
+    for _ in 0..bookmark_tree::MAX_NODES * 6 + 30 {
+        malformed += "0,";
+    }
+    malformed += "0]}";
+    fs::write(dir.join(bookmark_tree::FILE), malformed.as_bytes()).unwrap();
+    assert!(Prefs::load(&dir).unwrap().bookmark_tree_unavailable);
+    assert!(stale.export_bookmarks(&export, true).is_err());
+    assert_eq!(fs::read(&export).unwrap(), bytes);
+    assert_eq!(
+        fs::read_to_string(dir.join(bookmark_tree::FILE)).unwrap(),
+        malformed
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn concurrent_flat_star_and_import_keep_existing_root_title_and_nested_placement() {
+    let dir = test_dir("bookmark-cross-store-race");
+    let mut added = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    let mut importing = App::new(Prefs::load(&dir).unwrap(), false, dir.clone());
+    added.toggle_root_bookmark(Link::new("Stale addition", "https://race.test/"));
+    let doc = br#"{"roots":{"bookmark_bar":{"type":"folder","children":[
+      {"type":"url","url":"HTTPS://RACE.test:443","name":"Saved first"},
+      {"type":"folder","name":"Nested","children":[{"type":"url","url":"https://race.test/","name":"Keep nested"}]}
+    ]}}}"#;
+    let mut p = bookmark_import::plan(doc, &[], &[]).unwrap();
+    importing
+        .save_confirmed_import(bookmark_import::plan(doc, &[], &[]).unwrap())
+        .unwrap();
+    added.persist().unwrap();
+    let prefs = Prefs::load(&dir).unwrap();
+    assert!(prefs.stars.is_empty());
+    assert_eq!(prefs.root_bookmarks().count(), 1);
+    assert_eq!(
+        prefs.root_bookmarks().next().unwrap().1.label,
+        "Saved first"
+    );
+    assert_eq!(
+        prefs.bookmark_tree[1].folder().unwrap().1[0]
+            .link()
+            .unwrap()
+            .label,
+        "Keep nested"
+    );
+    let mut stale = App::new(Prefs::default(), false, dir.clone());
+    stale.refresh_import_preview(&mut p).unwrap();
+    assert!(p.counts.empty());
+    assert_eq!(stale.prefs.bookmark_tree, prefs.bookmark_tree);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[path = "continuity_acceptance_tests.rs"]
+mod continuity_acceptance_tests;
+
+#[test]
+fn bookmark_search_enter_uses_the_first_displayed_result() {
+    use crate::bookmark_tree::Entry;
+    let mut a = new();
+    a.prefs.v[10] = 1;
+    a.prefs
+        .stars
+        .push(Link::new("Б поиск", "https://flat.test/"));
+    a.prefs.bookmark_tree = vec![
+        Entry::Folder {
+            name: "А поиск".into(),
+            children: vec![Entry::Bookmark(Link::new(
+                "Поиск внутри",
+                "https://inside.test/",
+            ))],
+        },
+        Entry::Folder {
+            name: "Где я сейчас".into(),
+            children: vec![],
+        },
+    ];
+    a.open_panel(BOOK);
+    assert!(a.bookmark_enter(1));
+    a.filter = "поиск".into();
+    for sort in 0..3 {
+        a.link_sort[0] = sort;
+        let scene = render(&a, 1200, 820);
+        let (r, visible_first) = scene
+            .hits
+            .iter()
+            .find(|(r, act)| {
+                r[1] > a.top() && matches!(act, Act::BookmarkFolder(_) | Act::Open(BOOK, _))
+            })
+            .unwrap();
+        let expected = if sort == 0 {
+            Act::Open(BOOK, 0)
+        } else {
+            Act::BookmarkFolder(0)
+        };
+        assert_eq!(*visible_first, expected);
+        assert_eq!(scene.bookmark_search_target, Some(expected));
+        let hit = scene.hit(r[0] + 7, r[1] + r[3] / 2);
+        assert_eq!(scene.hits[hit as usize].1, expected);
+    }
+    a.filter = "нет такого результата".into();
+    let scene = render(&a, 1200, 820);
+    assert_eq!(scene.bookmark_search_target, None);
+    assert!(scene.field.is_some());
+    a.filter.clear();
+    assert_eq!(render(&a, 1200, 820).bookmark_search_target, None);
 }

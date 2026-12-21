@@ -65,12 +65,71 @@ pub fn domain_rule(input: &str) -> Option<String> {
         .then_some(name)
 }
 
+// Transient, per WebView. Never serialized with preferences or session tabs.
+#[derive(Default)]
+pub struct SitePauses {
+    tabs: HashMap<usize, (String, std::time::Instant)>,
+}
+impl SitePauses {
+    pub fn paused(&self, id: usize, site: &str, now: std::time::Instant) -> bool {
+        self.tabs
+            .get(&id)
+            .is_some_and(|(host, until)| host == site && *until > now)
+    }
+    pub fn toggle(&mut self, id: usize, site: &str, now: std::time::Instant) -> bool {
+        if site.is_empty() || self.paused(id, site, now) {
+            self.close(id);
+            return false;
+        }
+        self.tabs.insert(
+            id,
+            (site.to_owned(), now + std::time::Duration::from_secs(600)),
+        );
+        true
+    }
+    pub fn navigate(&mut self, id: usize, site: &str) {
+        if self.tabs.get(&id).is_some_and(|(host, _)| host != site) {
+            self.close(id);
+        }
+    }
+    pub fn close(&mut self, id: usize) {
+        self.tabs.remove(&id);
+    }
+    pub fn expire(&mut self, now: std::time::Instant) -> Vec<usize> {
+        let mut expired = Vec::new();
+        self.tabs.retain(|id, (_, until)| {
+            if *until > now {
+                true
+            } else {
+                expired.push(*id);
+                false
+            }
+        });
+        expired
+    }
+}
+
 #[derive(Default)]
 pub struct Rules {
     pub exceptions: BTreeSet<String>,
     pub blocked: BTreeSet<String>,
 }
 impl Rules {
+    pub fn custom_blocked(&self, host: &str, origin: &str) -> bool {
+        if self.exceptions.contains(origin) {
+            return false;
+        }
+        let mut suffix = host;
+        loop {
+            if self.blocked.contains(suffix) {
+                return !within(origin, suffix);
+            }
+            let Some((_, next)) = suffix.split_once('.') else {
+                return false;
+            };
+            suffix = next;
+        }
+    }
     // 'origin' is the normalized top-level host. Keep third-party-only
     // matching even for custom hosts so navigating to a site remains possible.
     pub fn blocked_host(&self, url: &str, origin: &str) -> Option<String> {
@@ -111,7 +170,7 @@ pub fn filtered(url: &str, origin: &str, exceptions: &BTreeSet<String>) -> bool 
 // Keep the report strictly per navigation, without paths, parameters or headers.
 // Bound memory under repeated requests to unique generated host names.
 const MAX_HOSTS: usize = 64;
-const KINDS: [&str; 8] = [
+const KINDS: [&str; 9] = [
     "Скрипты",
     "Запросы",
     "Изображения",
@@ -120,6 +179,7 @@ const KINDS: [&str; 8] = [
     "Шрифты",
     "Маяки",
     "Прочее",
+    "Всплывающие окна",
 ];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedHost {
@@ -141,6 +201,7 @@ impl Buckets {
             2 => 4,
             5 => 5,
             14 => 6,
+            -1 => 8,
             _ => 7,
         };
         self.0[index] = self.0[index].saturating_add(1);
@@ -192,6 +253,32 @@ impl Counters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn temporary_pause_is_exact_local_reversible_and_expires() {
+        use std::time::{Duration, Instant};
+        let mut pauses = SitePauses::default();
+        let now = Instant::now();
+        assert!(pauses.toggle(5, "news.example", now));
+        assert!(pauses.paused(5, "news.example", now));
+        assert!(!pauses.paused(6, "news.example", now));
+        assert!(!pauses.paused(5, "cdn.news.example", now));
+        pauses.navigate(5, "news.example");
+        assert!(pauses.paused(5, "news.example", now + Duration::from_secs(599)));
+        let end = now + Duration::from_secs(600);
+        assert!(!pauses.paused(5, "news.example", end)); // even before UI ticks
+        assert_eq!(pauses.expire(end), [5]);
+        assert!(pauses.toggle(5, "news.example", now));
+        assert!(!pauses.toggle(5, "news.example", now));
+        assert!(pauses.toggle(5, "news.example", now));
+        pauses.navigate(5, "other.example");
+        pauses.navigate(5, "news.example");
+        assert!(!pauses.paused(5, "news.example", now));
+        assert!(pauses.toggle(5, "news.example", now));
+        pauses.close(5);
+        assert!(!pauses.paused(5, "news.example", now));
+        assert!(!pauses.toggle(5, "", now));
+    }
+
     #[test]
     fn normalize_custom_domains() {
         for (input, want) in [

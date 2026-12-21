@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "roots": {
+    "bookmark_bar": {"type":"folder","name":"Bookmarks","children":[
+      {"type":"url","name":"Корневая закладка","url":"https://root.example/"},
+      {"type":"folder","name":"Инженерия & дизайн","children":[
+        {"type":"url","name":"Чай & кофе","url":"https://docs.example/guide?a=1&b=2"},
+        {"type":"url","name":"Дубликат в папке","url":"https://DOCS.example:443/guide?a=1&b=2"},
+        {"type":"folder","name":"Графика","children":[
+          {"type":"url","name":"Тот же адрес в подпапке","url":"https://docs.example/guide?a=1&b=2"},
+          {"type":"url","name":"Пропустить","url":"javascript:alert(1)"}
+        ]}
+      ]},
+      {"type":"folder","name":"Инженерия & дизайн","children":[
+        {"type":"url","name":"Одноимённая, но отдельная папка","url":"https://other.example/"},
+        {"type":"folder","name":"Пустая папка","children":[]}
+      ]}
+    ]},
+    "other": {"type":"folder","name":"Other","children":[]},
+    "synced": {"type":"folder","name":"Mobile bookmarks","children":[]}
+  }
+}

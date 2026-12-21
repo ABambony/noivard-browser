@@ -1,5 +1,4 @@
-//! Native 32-bit DIBs. Draw the small, high-contrast surfaces at 2x and
-//! resolve a 2x2 box in physical pixels, including at fractional Windows DPI.
+//! Native-resolution DIBs. The host already buffers its paint in physical pixels.
 use super::*;
 #[link(name = "gdi32")]
 extern "system" {
@@ -65,68 +64,22 @@ impl Surface {
         GdiFlush();
         std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize)
     }
-    pub unsafe fn render(&mut self, items: &[Item], large: &mut Surface) {
-        assert_eq!(
-            (large.width, large.height),
-            (self.width * 2, self.height * 2)
-        );
-        let dpi = SCALE.with(|s| s.replace(s.get() * 2));
-        draw_items(large.dc, items);
-        SCALE.with(|s| s.set(dpi));
-        let w = self.width as usize;
-        let high = large.pixels();
-        for (row, pair) in self
-            .pixels()
-            .chunks_exact_mut(w)
-            .zip(high.chunks_exact(w * 4))
-        {
-            let (a, b) = pair.split_at(w * 2);
-            for ((pixel, p), q) in row.iter_mut().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
-                let avg = |mask| {
-                    ((p[0] & mask) + (p[1] & mask) + (q[0] & mask) + (q[1] & mask)) >> 2 & mask
-                };
-                *pixel = 0xff000000u32 | avg(0xff00ff) | avg(0xff00);
-            }
+    // GDI does not maintain DIB alpha. Inside a layered menu, pixels must
+    // be fully opaque before its edge/shadow mask is applied.
+    pub unsafe fn render_opaque(&mut self, items: &[Item]) {
+        draw_items(self.dc, items);
+        for pixel in self.pixels() {
+            *pixel |= 0xff000000;
         }
     }
 }
-struct Buffers {
-    small: Surface,
-    large: Surface,
-}
-thread_local! {static TOP_BUFFERS:RefCell<Option<Buffers>>=const{RefCell::new(None)};}
-pub(super) unsafe fn draw(dc: H, scene: &Scene, width: i32, top_only: bool) {
-    let (end, h) = scene.header;
-    let height = px(h);
-    let mut rendered = false;
-    if end > 0 && width > 0 && height > 0 {
-        TOP_BUFFERS.with(|buf| {
-            let mut buf = buf.borrow_mut();
-            if !buf
-                .as_ref()
-                .is_some_and(|b| b.small.width == width && b.small.height == height)
-            {
-                *buf = None;
-                if let (Some(small), Some(large)) = (
-                    Surface::new(width, height),
-                    Surface::new(width * 2, height * 2),
-                ) {
-                    *buf = Some(Buffers { small, large });
-                }
-            }
-            if let Some(b) = buf.as_mut() {
-                b.small.render(&scene.list[..end], &mut b.large);
-                BitBlt(dc, 0, 0, width, height, b.small.dc, 0, 0, 0xcc0020);
-                rendered = true;
-            }
-        });
-    }
-    if !rendered {
-        draw_items(dc, &scene.list[..end]);
-    }
-    if !top_only {
-        draw_items(dc, &scene.list[end..]);
-    }
+pub(super) unsafe fn draw(dc: H, scene: &Scene, top_only: bool) {
+    let end = if top_only {
+        scene.header.0
+    } else {
+        scene.list.len()
+    };
+    draw_items(dc, &scene.list[..end]);
 }
 
 type WallKey = (usize, bool, usize, String, usize);
@@ -154,7 +107,7 @@ pub(super) unsafe fn backdrop(
             let Some(mut surface) = Surface::new(w, h) else {
                 return;
             };
-            let base = if light { 0xeff2fa } else { 0x141620 };
+            let base = crate::studio_theme::for_mode(light, theme, false).bg;
             surface.pixels().fill(base);
             let photo = if path.is_empty() {
                 None
@@ -196,23 +149,16 @@ pub(super) unsafe fn backdrop(
 unsafe fn aurora(s: &mut Surface, theme: usize, light: bool) {
     use crate::motion::mix;
     let (w, h) = (s.width as usize, s.height);
-    let (base, deep, a, b, edge) = if light {
-        (
-            0xf5f7ff,
-            0xe4e9f6,
-            [0x80daed, 0xffbf9d, 0xa3bcff][theme],
-            [0x86a3fb, 0xeb96b1, 0xc3adff][theme],
-            0xffffff,
-        )
-    } else {
-        (
-            0x171923,
-            0x0e101b,
-            [0x1484bc, 0xd55c33, 0x456fc6][theme],
-            [0x256cbb, 0xa93263, 0x7a53c2][theme],
-            [0x92f8ff, 0xffbb85, 0xaacbff][theme],
-        )
-    };
+    // The fabric keeps the named wallpaper's hue instead of borrowing a
+    // saturated blue gradient (particularly noticeable on graphite).
+    let p = crate::studio_theme::for_mode(light, theme, false);
+    let (base, deep, a, b, edge) = (
+        p.bg,
+        p.well,
+        mix(p.bg, p.mark, 0.33),
+        mix(p.bg, p.active, 0.80),
+        mix(p.bg, p.mark, 0.51),
+    );
     let cols: Vec<_> = (0..w)
         .map(|i| {
             let u = i as f32 / w as f32;
@@ -250,5 +196,55 @@ unsafe fn aurora(s: &mut Surface, theme: usize, light: bool) {
                 ((seed >> 23) & 3) as f32 / 256.,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_toolbar_and_menu_match_physical_glyph_raster_at_each_monitor_scale() {
+        let mut a = App::new(Prefs::default(), false, std::path::PathBuf::new());
+        a.tabs[0].link = Link::new("Закладка · Їжак", "https://example.org/");
+        let mut scene = crate::ui::render(&a, 400, 150);
+        scene.list = vec![
+            Item::Box([0, 0, 250, 40], 0, 0x27272b),
+            Item::Text(
+                [7, 4, 233, 31],
+                "Вкладка · Їжак".into(),
+                14,
+                400,
+                0xeeeeee,
+                false,
+            ),
+        ];
+        scene.header = (scene.list.len(), 40);
+        let prior = SCALE.with(Cell::get);
+        for dpi in [96, 120, 144, 192] {
+            SCALE.with(|s| s.set(dpi));
+            unsafe {
+                let (w, h) = (px(250), px(40));
+                let mut reference = Surface::new(w, h).unwrap();
+                draw_items(reference.dc, &scene.list);
+                let expected: Vec<_> = reference.pixels().iter().map(|p| p & 0xffffff).collect();
+                assert!(expected.iter().any(|&p| p == 0xeeeeee || (p & 0xff) > 0x90));
+                let mut toolbar = Surface::new(w, h).unwrap();
+                draw(toolbar.dc, &scene, true);
+                assert!(toolbar
+                    .pixels()
+                    .iter()
+                    .zip(&expected)
+                    .all(|(p, e)| (p & 0xffffff) == *e));
+                let mut menu = Surface::new(w, h).unwrap();
+                menu.render_opaque(&scene.list);
+                assert!(menu
+                    .pixels()
+                    .iter()
+                    .zip(&expected)
+                    .all(|(p, e)| *p == (0xff000000 | *e)));
+            }
+        }
+        SCALE.with(|s| s.set(prior));
     }
 }

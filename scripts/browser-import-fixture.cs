@@ -1,0 +1,138 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class ImportTripwire : IDisposable {
+    readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+    readonly Thread thread;
+    int attempts;
+    volatile bool stopped;
+    public string Url { get; private set; }
+    public int Attempts { get { return Volatile.Read(ref attempts); } }
+
+    public ImportTripwire() {
+        listener.Start();
+        Url = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port;
+        thread = new Thread(Run); thread.IsBackground = true; thread.Start();
+    }
+    void Run() {
+        while (!stopped) {
+            try {
+                using (var client = listener.AcceptTcpClient()) {
+                    Interlocked.Increment(ref attempts);
+                    // A connection alone fails the test. No imported URL is
+                    // ever fetched by the test or served as active content.
+                }
+            } catch (SocketException) { if (!stopped) throw; }
+              catch (ObjectDisposedException) { if (!stopped) throw; }
+        }
+    }
+    public void Dispose() { stopped = true; listener.Stop(); thread.Join(2000); }
+}
+
+// Only creates the exact synthetic database under the test temp directory.
+public static class ImportFixtureDb {
+    [DllImport("winsqlite3.dll", EntryPoint="sqlite3_open", CallingConvention=CallingConvention.Cdecl)] static extern int OpenWindows(byte[] name, out IntPtr db);
+    [DllImport("winsqlite3.dll", EntryPoint="sqlite3_exec", CallingConvention=CallingConvention.Cdecl)] static extern int ExecWindows(IntPtr db, byte[] sql, IntPtr callback, IntPtr data, IntPtr error);
+    [DllImport("winsqlite3.dll", EntryPoint="sqlite3_close", CallingConvention=CallingConvention.Cdecl)] static extern int CloseWindows(IntPtr db);
+    [DllImport("libsqlite3.so.0", EntryPoint="sqlite3_open", CallingConvention=CallingConvention.Cdecl)] static extern int OpenLinux(byte[] name, out IntPtr db);
+    [DllImport("libsqlite3.so.0", EntryPoint="sqlite3_exec", CallingConvention=CallingConvention.Cdecl)] static extern int ExecLinux(IntPtr db, byte[] sql, IntPtr callback, IntPtr data, IntPtr error);
+    [DllImport("libsqlite3.so.0", EntryPoint="sqlite3_close", CallingConvention=CallingConvention.Cdecl)] static extern int CloseLinux(IntPtr db);
+    static byte[] Utf8z(string s) { return Encoding.UTF8.GetBytes(s+"\0"); }
+    public static void Create(string filename, string origin, bool firefox) {
+        if(File.Exists(filename) || !origin.StartsWith("http://127.0.0.1:",StringComparison.Ordinal))
+            throw new Exception("Fixture may only create a new local file");
+        bool win=Path.DirectorySeparatorChar=='\\';
+        IntPtr db;
+        int rc=win ? OpenWindows(Utf8z(filename),out db) : OpenLinux(Utf8z(filename),out db);
+        try {
+            if(rc!=0 || db==IntPtr.Zero) throw new Exception("Could not create fixture SQLite database");
+            string table=firefox ? "moz_places" : "urls";
+            string time=firefox ? "last_visit_date" : "last_visit_time";
+            string kind=firefox ? "firefox" : "chromium";
+            string sql="PRAGMA journal_mode=DELETE; CREATE TABLE "+table+"(id INTEGER PRIMARY KEY, url TEXT,title TEXT, "+time+" INTEGER,hidden INTEGER);"+
+                "INSERT INTO "+table+" VALUES(1,'"+origin+"/"+kind+"-history','Visible "+kind+"',3,0);"+
+                "INSERT INTO "+table+" VALUES(2,'"+origin+"/hidden-history','hidden-fixture',4,1);"+
+                "INSERT INTO "+table+" VALUES(3,'"+origin+"/unvisited-history','unvisited-fixture',0,0);"+
+                "CREATE TABLE moz_bookmarks(id INTEGER PRIMARY KEY,title TEXT); INSERT INTO moz_bookmarks VALUES(1,'MIGRATION-BLOCKED-catalog');"+
+                "CREATE TABLE logins(secret TEXT); INSERT INTO logins VALUES('MIGRATION-BLOCKED-database');";
+            rc=win ? ExecWindows(db,Utf8z(sql),IntPtr.Zero,IntPtr.Zero,IntPtr.Zero)
+                   : ExecLinux(db,Utf8z(sql),IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+            if(rc!=0) throw new Exception("Could not seed synthetic SQLite database: "+rc);
+        } finally {
+            if(db!=IntPtr.Zero){if(win) CloseWindows(db); else CloseLinux(db);}
+        }
+    }
+}
+
+public static class ImportUi {
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window,uint command);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr window,int id);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window,uint message,IntPtr word,IntPtr value);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] static extern IntPtr SetText(IntPtr h,uint msg,IntPtr w,string text,uint flags,uint ms,out UIntPtr result);
+    public static IntPtr Dialog(IntPtr owner,int pid,string titlePrefix) {
+        IntPtr h=IntPtr.Zero;
+        while((h=FindWindowEx(IntPtr.Zero,h,"#32770",null))!=IntPtr.Zero) {
+            uint process; GetWindowThreadProcessId(h,out process);
+            if(process==(uint)pid && GetWindow(h,4)==owner && IsWindowVisible(h)
+               && ServiceSmoke.Title(h).StartsWith(titlePrefix,StringComparison.Ordinal)) return h;
+        }
+        return IntPtr.Zero;
+    }
+    public static void Search(IntPtr owner,string query) {
+        if(!ServiceSmoke.BelongsTo(GetForegroundWindow(),owner)) throw new Exception("Refusing input to a different window");
+        Write(GetDlgItem(owner,102),query);
+    }
+    static void Write(IntPtr field,string value) {
+        UIntPtr wrote;
+        if(field==IntPtr.Zero || !IsWindowVisible(field) || !IsWindowEnabled(field) ||
+           SetText(field,0x000C,IntPtr.Zero,value,2,1300,out wrote)==IntPtr.Zero ||
+           ServiceSmoke.Title(field)!=value) throw new Exception("Could not fill verified visible edit");
+    }
+    public static void OpenFile(IntPtr dialog,string chosen) {
+        if(GetForegroundWindow()!=dialog) throw new Exception("Refusing input outside fixture file picker");
+        IntPtr edit=GetDlgItem(dialog,0x480);
+        if(edit==IntPtr.Zero || !IsWindowVisible(edit)) {
+            var wrapper=GetDlgItem(dialog,0x47c);
+            if(wrapper==IntPtr.Zero) wrapper=FindWindowEx(dialog,IntPtr.Zero,"ComboBoxEx32",null);
+            if(wrapper!=IntPtr.Zero) {
+                var combo=FindWindowEx(wrapper,IntPtr.Zero,"ComboBox",null);
+                edit=FindWindowEx(combo!=IntPtr.Zero ? combo : wrapper,IntPtr.Zero,"Edit",null);
+            }
+        }
+        Write(edit,chosen);
+        ClickButton(dialog,1);
+    }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] static extern IntPtr Send(IntPtr h,uint msg,IntPtr w,IntPtr l,uint flags,uint ms,out UIntPtr result);
+    public static int DefaultButton(IntPtr dialog) {
+        UIntPtr result;
+        if(Send(dialog,0x400,IntPtr.Zero,IntPtr.Zero,2,1300,out result)==IntPtr.Zero) return 0;
+        ulong value=result.ToUInt64();
+        return (value >> 16)==0x534B ? (int)(value & 0xffff) : 0;
+    }
+    public static bool HasConfirmationButtons(IntPtr dialog) {
+        return GetDlgItem(dialog,6)!=IntPtr.Zero && GetDlgItem(dialog,7)!=IntPtr.Zero;
+    }
+    public static string MessageText(IntPtr dialog) {
+        var text=new StringBuilder();
+        var child=IntPtr.Zero;
+        while((child=FindWindowEx(dialog,child,"Static",null))!=IntPtr.Zero)
+            text.AppendLine(ServiceSmoke.Title(child));
+        return text.ToString();
+    }
+    public static void ClickButton(IntPtr dialog,int id) {
+        var ctrl=GetDlgItem(dialog,id);
+        if(GetForegroundWindow()!=dialog || ctrl==IntPtr.Zero || !IsWindowVisible(ctrl) ||
+           !IsWindowEnabled(ctrl) || !PostMessage(ctrl,0x00F5,IntPtr.Zero,IntPtr.Zero))
+            throw new Exception("Expected an active native dialog button: "+id);
+    }
+}

@@ -1,0 +1,75 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+public sealed class PageToolsOrigin : IDisposable {
+    readonly TcpListener listener=new TcpListener(IPAddress.Loopback,0);
+    readonly Thread accept;
+    readonly ManualResetEventSlim flip=new ManualResetEventSlim(false);
+    readonly object gate=new object();
+    readonly Dictionary<string,int> docs=new Dictionary<string,int>();
+    volatile bool ending;
+    int changed, duplex;
+    public string Url {get; private set;}
+    public bool Changed {get{return Volatile.Read(ref changed)>0;}}
+    public bool ListeningForFlip {get{return Volatile.Read(ref duplex)>0;}}
+    public PageToolsOrigin() {
+        listener.Start();
+        Url="http://127.0.0.1:"+((IPEndPoint)listener.LocalEndpoint).Port;
+        accept=new Thread(Loop);accept.IsBackground=true;accept.Start();
+    }
+    public int Loads(string route){lock(gate){int n;return docs.TryGetValue(route,out n)?n:0;}}
+    public void Rewrite(){flip.Set();}
+    void Loop(){
+        while(!ending){
+            try{ThreadPool.QueueUserWorkItem(Serve,listener.AcceptTcpClient());}
+            catch(SocketException){if(!ending)throw;}
+            catch(ObjectDisposedException){if(!ending)throw;}
+        }
+    }
+    static void Write(NetworkStream s,string text){var b=Encoding.UTF8.GetBytes(text);s.Write(b,0,b.Length);}
+    static string Line(NetworkStream s){
+        var b=new StringBuilder();
+        for(int i=0;i<8192;i++){
+            int c=s.ReadByte();if(c<0||c==10)return b.ToString().TrimEnd('\r');b.Append((char)c);
+        }
+        return "";
+    }
+    static void Reply(NetworkStream s,string status,string body){
+        Write(s,"HTTP/1.1 "+status+"\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+Encoding.UTF8.GetByteCount(body)+"\r\n\r\n"+body);
+    }
+    void Serve(object state){
+        using(var c=(TcpClient)state){
+            try {
+                c.ReceiveTimeout=4000;c.SendTimeout=4000;
+                var s=c.GetStream();var request=Line(s).Split(' ');
+                if(request.Length!=3||request[0]!="GET")return;
+                for(int i=0;i<=100;i++){if(Line(s)==String.Empty)break;if(i==100)return;}
+                string path=request[1];
+                if(path=="/changed"){Interlocked.Increment(ref changed);Reply(s,"204 No Content","");return;}
+                if(path=="/flip"){
+                    Interlocked.Exchange(ref duplex,1);
+                    Write(s,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+                    if(flip.Wait(115000)&&!ending)Write(s,"data: apply\n\n");
+                    return;
+                }
+                if(path!="/a"&&path!="/b"&&path!="/sleep"&&path!="/translate"){Reply(s,"404 Not Found","");return;}
+                lock(gate){int n;docs.TryGetValue(path,out n);docs[path]=n+1;}
+                const string page="<!doctype html><meta charset=utf-8><link rel=icon href='data:,'><style>body{margin:0;font:22px Segoe UI}#jump{margin-top:1700px}#box,#typed{height:46vh;width:100%;display:block;box-sizing:border-box;margin:0}#box{position:relative}#snippet{position:absolute;left:30%;top:15vh;white-space:nowrap}#box small{position:absolute;left:32%;bottom:10%}</style>";
+                string body;
+                switch(path){
+                    case "/a":body="<title>Probe-A</title><p>Ordinary local page</p><p hidden>Hidden Thistle</p><input value='Form Acorn'><textarea>Editable Hemlock</textarea><div contenteditable>Editor Maple</div><span aria-hidden='true' style='display:none'>Hidden Lilac</span>";break;
+                    case "/b":body="<title>Probe-B</title><p id='stale'>Stale Eucalyptus</p><p id='jump'>Cobble Prism</p><div style='height:900px'></div><script>const e=new EventSource('/flip');e.onmessage=()=>{stale.textContent='Updated document';document.title='Probe-B-Changed';fetch('/changed');e.close();};addEventListener('scroll',()=>{if(scrollY>1000)document.title='Probe-B-Jump';});</script>";break;
+                    case "/sleep":body="<title>Probe-Sleep</title><p>Unloaded Citron</p>";break;
+                    default:body="<title>Probe-Translate</title><p id='box'><span id='snippet'>Ordinary selected thyme</span><small>Neighbor Cedar</small></p><textarea id='typed'>Editable Amber</textarea><span hidden>Hidden Rowan</span><script>box.onclick=()=>{getSelection().selectAllChildren(snippet);document.title='Probe-Selected';};typed.onfocus=()=>{typed.select();document.title='Probe-Editable';};</script>";break;
+                }
+                Reply(s,"200 OK",page+body);
+            }catch(IOException){}catch(SocketException){}
+        }
+    }
+    public void Dispose(){ending=true;flip.Set();listener.Stop();accept.Join(2000);}
+}

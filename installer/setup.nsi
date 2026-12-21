@@ -208,6 +208,9 @@ Section
   File "${PAYLOAD}/NOTICE.txt"
   File "${PAYLOAD}/ThirdParty.txt"
   File "../assets/AdAway.txt"
+  SetOutPath "$INSTDIR\filters"
+  File "../assets/filters/*.txt"
+  SetOutPath "$INSTDIR"
   IfErrors failed
   System::Call 'kernel32::MoveFileExW(w "$TempExe", w "$INSTDIR\NOIVARD.exe", i 1) i.r0'
   StrCmp $0 1 0 failed
@@ -293,6 +296,13 @@ Section "Uninstall"
   Delete "$INSTDIR\NOTICE.txt"
   Delete "$INSTDIR\ThirdParty.txt"
   Delete "$INSTDIR\AdAway.txt"
+  Delete "$INSTDIR\filters\easylist.txt"
+  Delete "$INSTDIR\filters\easyprivacy.txt"
+  Delete "$INSTDIR\filters\CC-BY-SA-3.0.txt"
+  Delete "$INSTDIR\filters\GPL-3.0.txt"
+  Delete "$INSTDIR\filters\README.txt"
+  Delete "$INSTDIR\filters\SHA256SUMS.txt"
+  RMDir "$INSTDIR\filters"
   ${If} ${FileExists} "$INSTDIR\initial-theme.txt"
     Delete "$INSTDIR\initial-theme.txt"
   ${EndIf}

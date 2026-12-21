@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "roots": {
+    "bookmark_bar": {"type":"folder","name":"Bookmarks","children":[
+      {"type":"url","name":"Existing in profile","url":"https://existing.example/"},
+      {"type":"folder","name":"Проверка","children":[
+        {"type":"url","name":"Чай & кофе","url":"https://docs.example/manual?q=1&lang=ru"},
+        {"type":"url","name":"Same target","url":"https://docs.example/manual?q=1&lang=ru"}
+      ]}
+    ]},
+    "other": {"type":"folder","name":"Other","children":[
+      {"type":"url","name":"Local file intentionally excluded","url":"file:///test/path"}
+    ]},
+    "synced": {"type":"folder","name":"Mobile bookmarks","children":[]}
+  }
+}

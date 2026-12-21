@@ -67,17 +67,9 @@ impl Scene {
         self.hits.retain(|(r, _)| r[3] > 0);
         if let Some(bar) = self.bar {
             let x = bar.track[0];
-            let light = a.prefs.v[5] == 1;
-            self.rect(
-                [x + 6, top, 6, h],
-                3,
-                if light { 0xe2e6ed } else { 0x26272c },
-            );
-            self.rect(
-                [x + 5, bar.top, 8, bar.thumb],
-                4,
-                if light { 0x929dab } else { 0x777b89 },
-            );
+            let theme = crate::studio_theme::for_app(a);
+            self.rect([x + 6, top, 6, h], 3, theme.well);
+            self.rect([x + 5, bar.top, 8, bar.thumb], 4, theme.soft);
         }
     }
 }

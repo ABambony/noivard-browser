@@ -8,126 +8,23 @@ pub(super) fn render(
 ) {
     let right = x + w;
     let light = a.prefs.v[5] == 1;
-    let focus = if light {
-        0x205aa5
-    } else {
-        [0x79d2ff, 0xff935e, 0xbad4ff, 0xbad4ff][a.prefs.v[6]]
-    };
-    let green = if light { 0x19704e } else { 0x91debf };
+    let theme = crate::studio_theme::for_app(a);
+    let focus = theme.accent;
     let count = match page {
         READING => a.library.reading.iter().filter(|e| !e.read).count(),
         SETS => a.library.sets.len(),
         RULES => a.prefs.blocked_domains.len(),
-        _ => a.tab_blocked as usize,
+        _ => 0,
     };
     let status = match page {
         READING => format!("Непрочитанных материалов   {count}"),
         SETS => format!("Сохранено наборов   {count}"),
         RULES => format!("Доменов в фильтре   {count}"),
-        _ => format!("Заблокировано запросов   {count}"),
+        _ => String::new(),
     };
     let mut rows = Vec::new();
-    let mut row_y = y + 89;
-    if page == SHIELD {
-        let host = privacy::site(&a.tab().link.url);
-        let on = a.prefs.v[15] > 0
-            && !host
-                .as_ref()
-                .is_some_and(|h| a.prefs.exceptions.contains(h));
-        let tone = if on { green } else { dim };
-        s.rect([x, y, w, 68], 13, base);
-        s.glyph(x + 32, y + 34, 32, icons::SHIELD, tone);
-        if on {
-            s.glyph(x + 32, y + 34, 32, icons::CHECK, tone)
-        }
-        s.text(
-            [x + 60, y + 9, w - 204, 25],
-            host.as_deref().unwrap_or("Все сайты"),
-            15,
-            600,
-            ink,
-            false,
-        );
-        s.text(
-            [x + 60, y + 33, w - 204, 24],
-            if on {
-                "Фильтр включён"
-            } else {
-                "Фильтр выключен"
-            },
-            13,
-            500,
-            tone,
-            false,
-        );
-        let b = [right - 140, y + 15, 126, 38];
-        s.rect(b, 9, active);
-        s.hitbox(b, Act::ToggleShield, a);
-        s.text(
-            b,
-            if on {
-                "Выключить"
-            } else {
-                "Включить"
-            },
-            13,
-            600,
-            ink,
-            true,
-        );
-        for (i, (title, act)) in [
-            ("Свой фильтр", Act::Panel(RULES)),
-            ("Настройки", Act::Panel(PRIV)),
-            (
-                if w < 580 {
-                    "Без меток"
-                } else {
-                    "Копировать без меток"
-                },
-                Act::CopyClean,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let b = [x + i as i32 * (w + 8) / 3, y + 78, (w - 16) / 3, 34];
-            s.rect(b, 9, base);
-            s.hitbox(b, act, a);
-            if i == 2 {
-                s.glyph(b[0] + 18, b[1] + 17, 16, icons::COPY, dim)
-            }
-            s.text(
-                [
-                    b[0] + if i == 2 { 12 } else { 0 },
-                    b[1],
-                    b[2] - if i == 2 { 12 } else { 0 },
-                    34,
-                ],
-                title,
-                13,
-                500,
-                ink,
-                true,
-            )
-        }
-        row_y = y + 154;
-        for e in &a.report {
-            let types = e
-                .kinds
-                .iter()
-                .map(|(k, n)| format!("{k}  {n}"))
-                .collect::<Vec<_>>()
-                .join("   ·   ");
-            rows.push((
-                e.host.as_str(),
-                types,
-                None,
-                None,
-                None,
-                e.count.to_string(),
-            ))
-        }
-    } else {
+    let row_y = y + 89;
+    {
         let (title, action, icon) = match page {
             READING => ("Читать позже", Act::SaveArticle, icons::READING),
             SETS => ("Сохранить", Act::SaveSet, icons::STACK),
@@ -240,11 +137,7 @@ pub(super) fn render(
                 "Например, tracker.example или его URL",
                 icons::SHIELD,
             ),
-            _ => (
-                "Нет заблокированных запросов",
-                "Здесь появятся домены и типы запросов",
-                icons::SHIELD,
-            ),
+            _ => ("", "", icons::SHIELD),
         };
         let mid = (row_y + y + h - 37) / 2;
         s.glyph(x + w / 2, mid - 32, 32, icon, focus);
@@ -284,12 +177,12 @@ pub(super) fn render(
                     SETS => icons::STACK,
                     _ => icons::SHIELD,
                 },
-                if page == SHIELD { green } else { focus },
+                focus,
             );
         }
         if let Some(Act::Mark(_, false)) = mark {
             s.rect([x + 36, y + 35, 16, 16], 8, base);
-            s.glyph(x + 44, y + 43, 15, icons::DONE, green)
+            s.glyph(x + 44, y + 43, 15, icons::DONE, theme.success)
         }
         let limit = w - if mark.is_some() { 208 } else { 130 };
         s.text([x + 61, y + 7, limit, 24], title, 14, 600, ink, false);
@@ -316,7 +209,7 @@ pub(super) fn render(
             s.hitbox(b, *act, a);
             s.glyph(right - 24, y + 30, 16, icons::CLOSE, dim)
         } else {
-            s.text([right - 67, y, 60, 61], badge, 16, 600, green, true)
+            s.text([right - 67, y, 60, 61], badge, 16, 600, theme.success, true)
         }
     }
     s.end_list(a, view);
@@ -325,8 +218,6 @@ pub(super) fn render(
         "Только в этом приватном окне".to_string()
     } else if page == RULES {
         "Изменения применятся после обновления сайта".into()
-    } else if page == SHIELD {
-        "Данные только для этой страницы".into()
     } else if rows.is_empty() {
         String::new()
     } else {

@@ -2,6 +2,29 @@
 use super::*;
 use crate::motion::mix;
 
+use crate::studio_theme::{for_app as palette, Palette};
+
+pub(crate) struct Metrics {
+    strip: i32,
+    nav: i32,
+    field: i32,
+    pub(crate) bottom: i32,
+}
+
+pub(crate) fn metrics(a: &App) -> Metrics {
+    let (strip, nav, field, bottom) = if a.prefs.v[7] == 0 {
+        (42, 74, 36, 100)
+    } else {
+        (32, 56, 30, 76)
+    };
+    Metrics {
+        strip,
+        nav,
+        field,
+        bottom,
+    }
+}
+
 fn space(a: &App, w: i32) -> i32 {
     (w - 286 - if a.private { 92 } else { 0 }).max(104)
 }
@@ -49,46 +72,6 @@ pub fn tabs(a: &App, w: i32, _h: i32) -> Vec<(usize, R)> {
             (j + first, rect)
         })
         .collect()
-}
-#[derive(Clone, Copy)]
-struct Palette {
-    bg: C,
-    panel: C,
-    text: C,
-    soft: C,
-    line: C,
-    well: C,
-    accent: C,
-    hover: C,
-}
-fn palette(a: &App) -> Palette {
-    if a.prefs.v[5] == 1 {
-        Palette {
-            bg: if a.private { 0xe4def6 } else { 0xe4e8ef },
-            panel: 0xffffff,
-            text: 0x202633,
-            soft: 0x525c6d,
-            line: 0xd3d9e3,
-            well: 0xeff2f7,
-            accent: if a.private { 0x7242cf } else { 0x425cd4 },
-            hover: 0xe4e9f3,
-        }
-    } else {
-        Palette {
-            bg: if a.private { 0x211933 } else { 0x15161d },
-            panel: if a.private { 0x322a46 } else { 0x292b35 },
-            text: 0xf2f3fa,
-            soft: 0xb3b7c7,
-            line: 0x40434f,
-            well: if a.private { 0x211c33 } else { 0x191b23 },
-            accent: if a.private {
-                0xcbb0ff
-            } else {
-                [0x83dbff, 0xffad82, 0xabbcff, 0xabbcff][a.prefs.v[6]]
-            },
-            hover: if a.private { 0x47395d } else { 0x40434f },
-        }
-    }
 }
 fn button(
     s: &mut Scene,
@@ -146,7 +129,8 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
             let moving = a.motion.tab(a.tabs[index].id, target);
             face[1] = moving[1];
             face[3] = moving[3];
-            s.list.push(Item::TabFace(face, p.panel));
+            let radius = 17.min(face[2] / 2).min(face[3] / 2);
+            s.rect(face, radius, p.active);
         }
         // Animate each tab by its persistent ID. Paint the selected label last.
         for selected in [false, true] {
@@ -159,7 +143,7 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
                 next = next.max(x + tw + 5);
                 let hot = a.motion.heat(Act::Tab(i)).max(a.motion.heat(Act::Close(i)));
                 let fill = if selected {
-                    p.panel
+                    p.active
                 } else {
                     mix(p.bg, p.hover, hot * 0.75)
                 };
@@ -192,8 +176,8 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
                         fill,
                         p.line,
                     );
-                } else if selected && a.page.is_some() {
-                    s.glyph(cx, cy, 17, icons::SLIDERS, p.accent);
+                } else if let Some(page) = service_page(&t.link.url) {
+                    s.glyph(cx, cy, 17, super::page_icon(page), p.accent);
                 } else if t.link.url.is_empty() {
                     s.list.push(Item::Image([cx - 9, cy - 8, 18, 16], "mark"));
                 } else if let Some(pic) = s.site_image(a, &t.link.url, [cx - 8, cy - 8, 16, 16]) {
@@ -202,16 +186,12 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
                     s.glyph(cx, cy, 17, icons::GLOBE, ink)
                 }
                 if !t.pinned {
-                    let label = if selected && a.page.is_some() {
-                        a.page_title(a.page.unwrap())
-                    } else {
-                        &t.link.label
-                    };
+                    let label = &t.link.label;
                     s.text(
                         [x + 31, cy - 12, (tw - 62).max(1), 24],
                         label,
                         13,
-                        if selected { 500 } else { 400 },
+                        crate::typography::tab_weight(selected),
                         ink,
                         false,
                     );
@@ -234,13 +214,12 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
         }
         if let Some(&(_, dest)) = layout.iter().find(|(i, _)| *i == a.at) {
             let [x, _, tw, _] = a.motion.selection(dest);
-            let len =
-                ((tw - 12).min(48) as f32 * (0.5 + 0.5 * a.motion.selected_phase())).round() as i32;
-            s.rect(
-                [x + (tw - len) / 2, r - 3, len, 2],
-                1,
-                mix(p.panel, p.accent, 0.92),
-            );
+            let phase = 0.5 + 0.5 * a.motion.selected_phase();
+            let top = a.motion.tab(a.tabs[a.at].id, dest)[1];
+            let len = ((tw - 32).clamp(0, 36) as f32 * phase).round() as i32;
+            if len > 0 {
+                s.rect([x + 16, top + 1, len, 2], 1, p.mark);
+            }
         }
         next = a.motion.new_button(next).min(right - 34);
         button(
@@ -322,18 +301,19 @@ fn strip(s: &mut Scene, a: &App, w: i32, h: i32, p: Palette, r: i32) {
 pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
     let p = palette(a);
     let compact = a.prefs.v[7] > 0;
-    let (r, nav, bh, bottom) = if compact {
-        (32, 50, 30, 68)
-    } else {
-        (42, 67, 38, 92)
-    };
+    let Metrics {
+        strip: r,
+        nav,
+        field: bh,
+        bottom,
+    } = metrics(a);
     s.rect([0, 0, w, r], 0, p.bg);
-    s.rect([0, r, w, bottom - r], 0, p.panel);
+    s.rect([0, r, w, bottom - r], 0, p.bg);
     strip(s, a, w, h, p, r);
     let t = a.tab();
     let sz = if compact { 30 } else { 34 };
     let light = a.prefs.v[5] == 1;
-    let muted = mix(p.panel, p.soft, 0.48);
+    let muted = mix(p.bg, p.soft, 0.48);
     let mut left = 8;
     for (act, icon, on) in [
         (Act::Back, icons::BACK, a.page.is_some() || t.can_back),
@@ -356,7 +336,7 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
             icon,
             19,
             if on { p.text } else { muted },
-            p.panel,
+            p.bg,
             p.hover,
         );
         left += 36;
@@ -388,12 +368,12 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
         right -= 36;
         let on = match act {
             Act::Panel(section) => a.page == Some(section),
-            Act::Do(6) => a.page == Some(DOWNLOADS),
+            Act::Do(6) => a.quick_downloads_open || a.page == Some(DOWNLOADS),
             _ => a.pair().is_some(),
         };
         let b = [right, nav - sz / 2, sz, sz];
         if on {
-            s.rect(b, sz / 2, mix(p.panel, p.accent, 0.16));
+            s.rect(b, sz / 2, mix(p.bg, p.accent, 0.16));
         }
         button(
             s,
@@ -403,7 +383,7 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
             icon,
             19,
             if on { p.accent } else { p.text },
-            p.panel,
+            p.bg,
             p.hover,
         );
         if idx == 36 && count > 0 {
@@ -413,30 +393,25 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
     right -= 8;
     let aw = right - left;
     let y = nav - bh / 2;
+    let radius = 16.min(bh / 2);
     let f = a.motion.focused();
     let fill = p.well;
-    let line = mix(
-        mix(
-            p.panel,
-            p.soft,
-            0.12 + a.motion.heat(Act::AddressFocus) * 0.25,
-        ),
-        p.accent,
-        f,
-    );
+    let hover = a.motion.heat(Act::AddressFocus);
+    let edge = mix(p.line, p.soft, hover * 0.19);
+    let line = mix(edge, p.accent, f);
     if f > 0. {
         s.rect(
             [left - 3, y - 3, aw + 6, bh + 6],
-            bh / 2 + 3,
-            mix(p.panel, p.accent, f * 0.18),
+            radius + 3,
+            mix(p.bg, p.accent, f * 0.18),
         );
     }
-    s.rect([left - 1, y - 1, aw + 2, bh + 2], bh / 2 + 1, line);
-    s.rect([left, y, aw, bh], bh / 2, fill);
+    s.rect([left - 1, y - 1, aw + 2, bh + 2], radius + 1, line);
+    s.rect([left, y, aw, bh], radius, fill);
     s.address = [left, y, aw, bh];
     s.hits.push((s.address, Act::AddressFocus));
     let q = if compact { 24 } else { 28 };
-    let mid = left + bh / 2 + 2;
+    let mid = left + if compact { 17 } else { 21 };
     let site = web(&t.link.url) && !a.address_focus;
     let leading = if site {
         Act::Panel(SHIELD)
@@ -461,14 +436,12 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
     if a.prefs.v[34] != 0 {
         tail -= q;
         let on = a.prefs.v[15] != 0
-            && !privacy::site(&t.link.url).is_some_and(|name| a.prefs.exceptions.contains(&name));
-        let c = if !on {
-            p.soft
-        } else if light {
-            0x28725b
-        } else {
-            0x90e3c0
-        };
+            && !a.shield_paused
+            && !a
+                .page_source()
+                .and_then(|t| privacy::site(&t.link.url))
+                .is_some_and(|name| a.prefs.exceptions.contains(&name));
+        let c = if !on { p.soft } else { p.success };
         button(
             s,
             a,
@@ -490,7 +463,7 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
     }
     if a.prefs.v[37] != 0 {
         tail -= q;
-        let saved = a.prefs.stars.iter().any(|e| e.url == t.link.url);
+        let saved = a.prefs.is_star(&t.link.url);
         let star = if saved {
             if light {
                 0xb4650c
@@ -543,16 +516,15 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
         s.text(b, &format!("{}%", t.zoom), 12, 600, p.accent, true);
     }
     let start = mid + q / 2 + 8;
+    // The native EDIT paints an opaque rectangle. Keep it in the flat band,
+    // with room for independent coordinate and width rounding at native DPI.
+    let input_end = (tail - 6).min(right - radius - 2);
     s.input = Some((
-        [start, nav - 9, (tail - start - 6).max(32), 20],
+        [start, nav - 9, (input_end - start).max(32), 20],
         fill,
         p.text,
     ));
-    s.rect(
-        [0, bottom - 1, w, 1],
-        0,
-        if light { 0xd8dce4 } else { 0x17181e },
-    );
+    s.rect([0, bottom - 1, w, 1], 0, mix(p.bg, p.line, 0.45));
     if let Some((phase, k)) = a.motion.loading() {
         let len = if phase == 1. { w } else { w / 3 };
         let x = if phase == 1. {
@@ -560,7 +532,7 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
         } else {
             ((w + len) as f32 * phase) as i32 - len
         };
-        s.rect([x, bottom - 3, len, 3], 2, mix(p.panel, p.accent, k));
+        s.rect([x, bottom - 3, len, 3], 2, mix(p.bg, p.accent, k));
     }
 }
 fn badge(s: &mut Scene, x: i32, y: i32, n: u64, c: C, bg: C) {

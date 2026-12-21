@@ -5,7 +5,6 @@ pub(super) fn shift_home(s: &mut Scene, dx: i32, (list, hits): (usize, usize)) {
         let r = match item {
             Item::Clip(_) | Item::EndClip => continue,
             Item::Backdrop(r, ..)
-            | Item::TabFace(r, _)
             | Item::Image(r, _)
             | Item::Glyph(r, ..)
             | Item::Box(r, ..)
@@ -19,6 +18,9 @@ pub(super) fn shift_home(s: &mut Scene, dx: i32, (list, hits): (usize, usize)) {
         b[0] += dx
     }
     if let Some((r, _, _)) = s.field.as_mut() {
+        r[0] += dx
+    }
+    if let Some(r) = s.start_search.as_mut() {
         r[0] += dx
     }
 }
@@ -55,11 +57,11 @@ pub(super) fn render(
         let y = top + 44 + j as i32 * 38;
         let b = [7, y, width - 14, 34];
         if i == a.at {
-            s.rect(b, 9, active)
+            s.rect(b, 14, active)
         }
         s.hitbox(b, Act::Tab(i), a);
         if i == a.at {
-            s.rect([7, y + 8, 3, 18], 2, accent)
+            s.rect([7, y + 8, 3, 18], 2, crate::studio_theme::for_app(a).mark)
         }
         let col = if i == a.at { ink } else { dim };
         if tab.muted || tab.playing {
@@ -75,6 +77,8 @@ pub(super) fn render(
                 },
                 col,
             )
+        } else if let Some(page) = service_page(&tab.link.url) {
+            s.glyph(27, y + 17, 17, super::page_icon(page), col)
         } else if let Some(item) = s.site_image(a, &tab.link.url, [19, y + 9, 16, 16]) {
             s.list.push(item)
         } else if tab.link.url.is_empty() {
@@ -91,14 +95,14 @@ pub(super) fn render(
             s.text([17, y + 7, 20, 20], &name, 12, 600, col, true)
         }
         if tab.busy {
-            s.rect([33, y + 4, 6, 6], 3, 0xe9b35f)
+            s.rect([33, y + 4, 6, 6], 3, accent)
         }
         if !thin {
             s.text(
                 [46, y, width - 91, 34],
                 &tab.link.label,
                 13,
-                if i == a.at { 600 } else { 400 },
+                crate::typography::tab_weight(i == a.at),
                 col,
                 false,
             );
@@ -176,8 +180,12 @@ pub(super) fn panes(
         let right = if i == 0 { x - 23 } else { w - 40 };
         let b = [left, y + 3, right - left, 29];
         if id == a.tab().id {
-            s.rect(b, 8, active);
-            s.rect([left, y + 33, right - left, 2], 1, accent)
+            s.rect(b, 12, active);
+            s.rect(
+                [left, y + 33, right - left, 2],
+                1,
+                crate::studio_theme::for_app(a).mark,
+            )
         }
         s.hitbox(b, Act::Tab(index), a);
         if let Some(item) = s.site_image(a, &t.link.url, [left + 10, y + 10, 15, 15]) {

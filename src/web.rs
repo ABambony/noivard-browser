@@ -3,10 +3,13 @@
 use super::*;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    rc::{Rc, Weak},
     sync::atomic::{AtomicU32, Ordering},
 };
 use win::{readw, signal, wide, Event, Rect, H};
+#[path = "ext_options.rs"]
+mod ext_options;
 #[path = "ids.rs"]
 mod ids;
 use ids::*;
@@ -36,8 +39,18 @@ unsafe fn slot<T: Copy>(p: H, i: usize) -> T {
     std::mem::transmute_copy(&*(*(p as *const *const H)).add(i))
 }
 macro_rules! call{($p:expr,$i:expr $(,$ty:ty=>$v:expr)*)=>{{let p=$p;slot::<unsafe extern "system" fn(H,$($ty),*)->i32>(p,$i)(p,$($v),*)}}}
+#[path = "guide_web.rs"]
+mod guide_web;
+pub(crate) use guide_web::GuideView;
 #[path = "context.rs"]
 pub(crate) mod context;
+#[path = "ext_web.rs"]
+mod ext_web;
+pub(crate) use ext_web::TIMEOUT as EXTENSION_TIMEOUT;
+#[path = "ext_picker.rs"]
+mod ext_picker;
+pub(crate) use ext_picker::folder as choose_extension_folder;
+
 unsafe fn dropref(p: H) {
     if p != 0 {
         slot::<unsafe extern "system" fn(H) -> u32>(p, 2)(p);
@@ -82,12 +95,87 @@ unsafe fn strval(p: H, i: usize) -> String {
     s
 }
 thread_local! {
+ static FIND_DOCUMENTS:RefCell<HashMap<usize,u64>>=Default::default();
+ static FIND_EPOCH:Cell<u64>=const{Cell::new(0)};
  static READY:Cell<Option<H>>=const{Cell::new(None)};
  static POLICY:Cell<[usize;OPTS.len()]>=const{Cell::new([0;OPTS.len()])};
  static RULES:RefCell<privacy::Rules>=Default::default();
  static BLOCKED:RefCell<HashMap<usize,privacy::Counters>>=Default::default();
  static ORIGINS:RefCell<HashMap<usize,String>>=RefCell::new(HashMap::new());
+ static PAUSES:RefCell<privacy::SitePauses>=Default::default();
  static COUNT:Cell<u64>=const{Cell::new(0)};
+ static HAD_STYLE:RefCell<HashSet<usize>>=RefCell::new(HashSet::new());
+ static CSS_SEQUENCE:Cell<u32>=const{Cell::new(0)};
+}
+fn denied(id: usize, url: &str, kind: &str, method: &str) -> Option<String> {
+    ORIGINS.with(|origins| {
+        let origins = origins.borrow();
+        let site = origins.get(&id).map_or("", String::as_str);
+        if paused(id, site) {
+            return None;
+        }
+        RULES.with(|r| network_shield::blocked(&r.borrow(), url, site, kind, method))
+    })
+}
+fn count_denied(id: usize, host: String, context: i32) {
+    BLOCKED.with(|m| m.borrow_mut().entry(id).or_default().record(host, context));
+    COUNT.with(|q| q.set(q.get().saturating_add(1)));
+}
+unsafe fn refresh_style(v: H, id: usize) {
+    let url = strval(v, 4);
+    let Some(origin) = cosmetic::origin(&url) else {
+        return;
+    };
+    let enabled = POLICY.with(|p| {
+        let c = p.get();
+        c[15] != 0 && c[20] != 0
+    });
+    let enabled = enabled && !paused(id, &privacy::site(&url).unwrap_or_default());
+    let sheet = RULES.with(|r| cosmetic::sheet(&url, enabled, &r.borrow().exceptions));
+    // If this tab has never received a stylesheet, there's nothing to remove.
+    // Otherwise retain the knowledge across document navigations for BFCache.
+    if sheet.is_none() && !HAD_STYLE.with(|h| h.borrow().contains(&id)) {
+        return;
+    }
+    let sequence = CSS_SEQUENCE.with(|s| {
+        let n = s.get().saturating_add(1);
+        s.set(n);
+        n
+    });
+    let payload = cosmetic::payload(&origin, sheet.as_deref().unwrap_or_default(), sequence);
+    let callback = cb(ExecuteScriptCompletedHandler, id, 0);
+    if call!(v,29,*const u16=>wide(&payload).as_ptr(),H=>callback.0) >= 0 && sheet.is_some() {
+        HAD_STYLE.with(|h| h.borrow_mut().insert(id));
+    }
+}
+fn new_find_document(id: usize) -> u64 {
+    let generation = FIND_EPOCH.with(|v| { let n=v.get().saturating_add(1); v.set(n); n });
+    FIND_DOCUMENTS.with(|m|m.borrow_mut().insert(id,generation));
+    generation
+}
+fn advance_find_document(id:usize) {
+    if find_document(id).is_some() {new_find_document(id);}
+}
+fn find_document(id: usize) -> Option<u64> {
+    FIND_DOCUMENTS.with(|m|m.borrow().get(&id).copied())
+}
+
+unsafe fn request_target(req: H) -> String {
+    // Sec-Fetch-Dest is browser-generated. Missing/unknown means leave the
+    // document alone, never infer frame-ness from domain or URL.
+    let headers = obj(req, 9);
+    if headers == 0 {
+        return String::new();
+    }
+    let mut value: H = 0;
+    call!(headers,3,*const u16=>wide("Sec-Fetch-Dest").as_ptr(),*mut H=>&mut value);
+    dropref(headers);
+    if value == 0 {
+        return String::new();
+    }
+    let dest = readw(value as _);
+    CoTaskMemFree(value);
+    dest
 }
 pub fn blocked(id: usize) -> u64 {
     BLOCKED.with(|m| m.borrow().get(&id).map_or(0, |stats| stats.total))
@@ -101,10 +189,12 @@ pub fn report(id: usize) -> Vec<privacy::BlockedHost> {
     })
 }
 fn origin(id: usize, url: &str) {
-    ORIGINS.with(|o| {
-        o.borrow_mut()
-            .insert(id, privacy::site(url).unwrap_or_default())
-    });
+    let site = privacy::site(url).unwrap_or_default();
+    PAUSES.with(|p| p.borrow_mut().navigate(id, &site));
+    ORIGINS.with(|o| o.borrow_mut().insert(id, site));
+}
+pub fn paused(id: usize, site: &str) -> bool {
+    PAUSES.with(|p| p.borrow().paused(id, site, Instant::now()))
 }
 pub fn count() -> u64 {
     COUNT.with(Cell::get)
@@ -119,6 +209,8 @@ struct Handler {
     kind: u128,
     origin: Option<String>,
     env: H,
+    suspend_pending: Option<Weak<Cell<bool>>>,
+    find_tag: u64,
 }
 unsafe extern "system" fn query(s: *mut Handler, i: *const [u8; 16], out: *mut H) -> i32 {
     if out.is_null() || i.is_null() {
@@ -186,7 +278,47 @@ unsafe extern "system" fn favicon(s: *mut Handler, hr: i32, stream: H) -> i32 {
     }
     0
 }
-unsafe extern "system" fn suspended(_: H, _: i32, _: i32) -> i32 {
+unsafe extern "system" fn styled(_: H, _: i32, _: *const u16) -> i32 {
+    // CSS may be refused by the document's policy. No error fallback or telemetry.
+    0
+}
+unsafe extern "system" fn translate_selection_result(
+    handler: *mut Handler,
+    hr: i32,
+    raw: *const u16,
+) -> i32 {
+    let mut result = None;
+    if hr >= 0 && !raw.is_null() {
+        let mut len = 0;
+        while len <= translate::MAX_BRIDGE_RESULT && *raw.add(len) != 0 {
+            len += 1;
+        }
+        if len <= translate::MAX_BRIDGE_RESULT {
+            result = String::from_utf16(std::slice::from_raw_parts(raw, len)).ok();
+        }
+    }
+    signal(Event::TranslateSelection((*handler).env as usize, result));
+    0
+}
+unsafe extern "system" fn suspended(s: *mut Handler, _: i32, _: i32) -> i32 {
+    if let Some(pending) = (*s).suspend_pending.as_ref().and_then(Weak::upgrade) {
+        pending.set(false);
+        signal(Event::RefreshGameMemory);
+    }
+    0
+}
+unsafe extern "system" fn find_result(h: *mut Handler, hr: i32, value: *const u16) -> i32 {
+    // The WebView owns this NUL-terminated pointer only for this call.
+    let mut result = None;
+    if hr >= 0 && !value.is_null() {
+        let max = page_find::MAX_REPLY;
+        let mut size = 0usize;
+        while size <= max && *value.add(size) != 0 {size += 1;}
+        if size <= max {
+            result = String::from_utf16(std::slice::from_raw_parts(value,size)).ok();
+        }
+    }
+    signal(Event::FindScript((*h).find_tag, result));
     0
 }
 struct Callback(H);
@@ -202,6 +334,8 @@ fn cb(kind: u128, tab: usize, env: H) -> Callback {
         created as *const ()
     } else if kind == GetFaviconCompletedHandler {
         favicon as *const ()
+    } else if kind == ExecuteScriptCompletedHandler {
+        styled as *const ()
     } else if kind == TrySuspendCompletedHandler {
         suspended as *const ()
     } else if kind == ClearBrowsingDataCompletedHandler || kind == CapturePreviewCompletedHandler {
@@ -223,6 +357,8 @@ fn cb(kind: u128, tab: usize, env: H) -> Callback {
         kind,
         origin: None,
         env,
+        suspend_pending: None,
+        find_tag: 0,
     });
     b.table = &b.vt;
     Callback(Box::into_raw(b) as H)
@@ -235,19 +371,34 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
         return 0;
     }
     if h.kind == ContextMenuRequestedEventHandler && a != 0 {
-        context::request(id, a);
+        context::request(id, v, a);
     } else if h.kind == HistoryChangedEventHandler {
         signal(Event::NavState(id, get(v, 38) != 0, get(v, 39) != 0));
     } else if h.kind == FocusChangedEventHandler {
         signal(Event::PaneFocus(id));
+    } else if h.kind == ContentLoadingEventHandler {
+        if a != 0 && get(a, 3) == 0 {
+            refresh_style(v, id);
+        }
     } else if h.kind == DocumentTitleChangedEventHandler
         || h.kind == SourceChangedEventHandler
         || h.kind == NavigationCompletedEventHandler
     {
+        if h.kind == SourceChangedEventHandler {
+            advance_find_document(id);
+        }
         let u = strval(v, 4);
         let title = strval(v, 48);
         if web(&u) {
             origin(id, &u);
+            // Same-document route changes can enter an auth/payment screen.
+            // Completion also covers a document restored from the back-forward cache.
+            if a != 0
+                && ((h.kind == SourceChangedEventHandler && get(a, 3) == 0)
+                    || (h.kind == NavigationCompletedEventHandler && get(a, 3) != 0))
+            {
+                refresh_style(v, id);
+            }
             signal(Event::Update(
                 id,
                 Link::new(
@@ -275,11 +426,9 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
             }
         }
     } else if h.kind == IsDocumentPlayingAudioChangedEventHandler {
-        let q = qi(v, _8);
-        if q != 0 {
-            signal(Event::Sound(id, get(q, 87) != 0));
-            dropref(q)
-        }
+        // This controller may disappear before the event is drained. Pass
+        // a hint to read the live controller, not a snapshot from this one.
+        signal(Event::Sound(id));
     } else if a != 0 {
         if h.kind == ProcessFailedEventHandler {
             match get(a, 3) {
@@ -288,6 +437,7 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
                 _ => {}
             }
         } else if h.kind == NavigationStartingEventHandler {
+            advance_find_document(id);
             let url = strval(a, 3);
             if !web(&url) && url != "about:blank" {
                 call!(a,8,i32=>1);
@@ -299,8 +449,15 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
         } else if h.kind == NewWindowRequestedEventHandler {
             call!(a,6,i32=>1);
             let u = strval(a, 3);
-            if (cfg[16] == 0 || get(a, 8) != 0) && web(&u) {
-                signal(Event::Open(u, cfg[2] == 0))
+            if web(&u) {
+                let blocked_host = (cfg[15] != 0)
+                    .then(|| denied(id, &u, "popup", "GET"))
+                    .flatten();
+                if let Some(host) = blocked_host {
+                    count_denied(id, host, -1);
+                } else if cfg[16] == 0 || get(a, 8) != 0 {
+                    signal(Event::Open(u, cfg[2] == 0, id));
+                }
             }
         } else if h.kind == PermissionRequestedEventHandler {
             let i = match get(a, 4) {
@@ -322,22 +479,21 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
             }
         } else if h.kind == WebResourceRequestedEventHandler {
             let k = get(a, 7);
-            if k > 1 && (cfg[15] != 0 || cfg[21] == 0) {
+            if k >= 1 && (cfg[15] != 0 || cfg[21] == 0) {
                 let hide_image = k == 3 && cfg[21] == 0;
                 let mut denied_host = None;
                 if !hide_image && cfg[15] != 0 {
                     let req = obj(a, 3);
                     if req != 0 {
-                        let url = strval(req, 3);
+                        let dest = if k == 1 {
+                            request_target(req)
+                        } else {
+                            String::new()
+                        };
+                        if let Some(kind) = network_shield::resource(k, &dest) {
+                            denied_host = denied(id, &strval(req, 3), kind, &strval(req, 5));
+                        }
                         dropref(req);
-                        denied_host = ORIGINS.with(|origins| {
-                            RULES.with(|rules| {
-                                rules.borrow().blocked_host(
-                                    &url,
-                                    origins.borrow().get(&id).map_or("", String::as_str),
-                                )
-                            })
-                        });
                     }
                 }
                 if hide_image || denied_host.is_some() {
@@ -350,9 +506,8 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
                             return 0;
                         }
                         if let Some(host) = denied_host {
-                            BLOCKED.with(|m| m.borrow_mut().entry(id).or_default().record(host, k));
+                            count_denied(id, host, k);
                         }
-                        COUNT.with(|q| q.set(q.get().saturating_add(1)));
                     }
                 }
             }
@@ -479,25 +634,150 @@ unsafe fn wait(hr: i32) -> H {
     }
 }
 struct Page {
+    find_controller: u64,
+    host: win::service_host::WebHost,
     c: H,
     v: H,
     audio: H,
     suspend: H,
+    suspend_pending: Rc<Cell<bool>>,
+    memory: H,
+    memory_policy: game_bridge::Policy,
+    memory_applied: Option<((bool, bool, bool, bool), Instant)>,
+    normal_at: Option<Instant>,
     shown: bool,
-    asleep: bool,
     zoom: i32,
 }
 impl Drop for Page {
     fn drop(&mut self) {
         unsafe {
+            if self.memory_policy.low && self.memory != 0 && !self.suspend_pending.get() {
+                // Best-effort only; a user-requested close is never blocked by a hint.
+                call!(self.memory,120,i32=>0);
+            }
             call!(self.c, 24);
-            for p in [self.audio, self.suspend, self.v, self.c] {
+            for p in [self.memory, self.audio, self.suspend, self.v, self.c] {
                 dropref(p)
             }
         }
     }
 }
+const MEMORY_RETRY: Duration = Duration::from_secs(1);
+const LEGACY_HANDOFF: Duration = Duration::from_millis(250);
+
+struct MemoryApi<'a> {
+    id: usize,
+    controller: H,
+    suspend: H,
+    audio: H,
+    memory: H,
+    pending: &'a Rc<Cell<bool>>,
+    normal_at: &'a mut Option<Instant>,
+}
+impl game_bridge::View for MemoryApi<'_> {
+    fn suspended(&mut self) -> Option<bool> {
+        let mut value = 0i32;
+        (self.suspend != 0 && unsafe { call!(self.suspend,70,*mut i32=>&mut value) } >= 0)
+            .then_some(value != 0)
+    }
+    fn resume(&mut self) -> bool {
+        self.suspend != 0 && unsafe { call!(self.suspend, 69) } >= 0
+    }
+    fn try_suspend(&mut self) {
+        if self.suspend == 0 || self.pending.replace(true) {
+            return;
+        }
+        let cb = cb(TrySuspendCompletedHandler, self.id, 0);
+        unsafe {
+            (*(cb.0 as *mut Handler)).suspend_pending = Some(Rc::downgrade(self.pending));
+            if call!(self.suspend,68,H=>cb.0) < 0 {
+                self.pending.set(false);
+            }
+        }
+    }
+    fn quiet(&mut self) -> bool {
+        // _8 treats muted but currently playing documents as playing. A
+        // missing interface or failed get cannot certify a quiet view.
+        let mut visible=1i32;
+        let mut playing=1i32;
+        self.audio != 0
+            && unsafe { call!(self.controller,3,*mut i32=>&mut visible) } >= 0
+            && visible == 0
+            && unsafe { call!(self.audio,87,*mut i32=>&mut playing) } >= 0
+            && playing == 0
+    }
+    fn hint(&mut self, low: bool) -> bool {
+        if self.memory == 0 || unsafe { call!(self.memory,120,i32=>i32::from(low)) } < 0 {
+            return false;
+        }
+        *self.normal_at = (!low).then(Instant::now);
+        true
+    }
+}
+
+impl Page {
+    fn supported(&self) -> bool {
+        self.memory != 0 && self.audio != 0 && self.suspend != 0
+    }
+    fn reconcile_memory(&mut self, id: usize, active: bool, eligible: bool, protected: bool) {
+        let pending = self.suspend_pending.get();
+        let key = (active, eligible, protected, pending);
+        let now = Instant::now();
+        if self
+            .memory_applied
+            .is_some_and(|(previous, t)| previous == key && now.duration_since(t) < MEMORY_RETRY)
+        {
+            return;
+        }
+        self.memory_applied = Some((key, now));
+        let eligible = eligible && self.supported();
+        let mut view = MemoryApi {
+            id,
+            controller: self.c,
+            suspend: self.suspend,
+            audio: self.audio,
+            memory: self.memory,
+            pending: &self.suspend_pending,
+            normal_at: &mut self.normal_at,
+        };
+        if active {
+            self.memory_policy
+                .game(pending, eligible, protected, &mut view);
+        } else {
+            self.memory_policy.normalize(pending, &mut view);
+        }
+    }
+    fn legacy_sleep(&mut self, id: usize, sleep: bool) {
+        if self.suspend == 0 || self.normal_at.is_some_and(|t| t.elapsed() < LEGACY_HANDOFF) {
+            return;
+        }
+        self.normal_at = None;
+        let mut view = MemoryApi {
+            id,
+            controller: self.c,
+            suspend: self.suspend,
+            audio: self.audio,
+            memory: self.memory,
+            pending: &self.suspend_pending,
+            normal_at: &mut self.normal_at,
+        };
+        self.memory_policy
+            .legacy(sleep, view.pending.get(), &mut view);
+    }
+}
+
+fn legacy_sleep_target(a: &App, t: &Tab, show: bool) -> bool {
+    !show
+        && a.prefs.v[12] > 0
+        && !t.playing
+        && !t.pinned
+        && !t.busy
+        && t.id != a.tab().id
+        && !a.downloads.iter().any(|e| e.tab == t.id && e.active())
+}
 pub struct Engine {
+    ext_allowed: bool,
+    ext_manager: Option<ext_web::Manager>,
     dll: H,
     env: H,
     pages: HashMap<usize, Page>,
@@ -506,6 +786,7 @@ pub struct Engine {
 }
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.ext_manager.take();
         self.pages.clear();
         unsafe {
             dropref(self.profile);
@@ -517,6 +798,8 @@ impl Engine {
     pub unsafe fn new(h: H) -> Self {
         CoInitializeEx(0, 2);
         Self {
+            ext_allowed: false,
+            ext_manager: None,
             dll: 0,
             env: 0,
             pages: HashMap::new(),
@@ -524,7 +807,7 @@ impl Engine {
             profile: 0,
         }
     }
-    unsafe fn init(&mut self, dir: &Path) -> bool {
+    unsafe fn init(&mut self, dir: &Path, private: bool) -> bool {
         if self.env != 0 {
             return true;
         }
@@ -547,21 +830,34 @@ impl Engine {
         }
         let create: unsafe extern "system" fn(H, *const u16, H, H) -> i32 = std::mem::transmute(f);
         let callback = cb(CreateCoreWebView2EnvironmentCompletedHandler, 0, 0);
-        self.env = wait(create(
-            0,
-            wide(&dir.join("Web").to_string_lossy()).as_ptr(),
-            0,
-            callback.0,
-        ));
+        // InPrivate controllers also use a separate data folder and never opt in.
+        // A still-running older browser may own the normal folder with incompatible
+        // environment options. Keep browsing available, but never claim extension support.
+        let folder = wide(
+            &dir.join(if private { "PrivateWeb" } else { "Web" })
+                .to_string_lossy(),
+        );
+        self.ext_allowed = false;
+        if !private {
+            let options = ext_options::enabled();
+            self.env = wait(create(0, folder.as_ptr(), options.0, callback.0));
+            self.ext_allowed = self.env != 0;
+        }
+        if self.env == 0 {
+            self.env = wait(create(0, folder.as_ptr(), 0, callback.0));
+        }
         self.env != 0
     }
     pub unsafe fn create(&mut self, id: usize, a: &App) -> bool {
         if self.pages.contains_key(&id) {
             return true;
         }
-        if !self.init(&a.dir) {
+        if !self.init(&a.dir, a.private) {
             return false;
         }
+        let Some(host) = win::service_host::WebHost::new(self.h) else {
+            return false;
+        };
         let callback = cb(CreateCoreWebView2ControllerCompletedHandler, id, 0);
         let c = if a.private {
             let e = qi(self.env, Environment10);
@@ -572,13 +868,13 @@ impl Engine {
             let val = if opts == 0 || call!(opts,6,i32=>1) < 0 {
                 0
             } else {
-                wait(call!(e,21,H=>self.h,H=>opts,H=>callback.0))
+                wait(call!(e,21,H=>host.window,H=>opts,H=>callback.0))
             };
             dropref(opts);
             dropref(e);
             val
         } else {
-            wait(call!(self.env,3,H=>self.h,H=>callback.0))
+            wait(call!(self.env,3,H=>host.window,H=>callback.0))
         };
         if c == 0 {
             return false;
@@ -593,6 +889,7 @@ impl Engine {
         listen(c, 19, AcceleratorKeyPressedEventHandler, id, self.env);
         for (idx, kind) in [
             (7, NavigationStartingEventHandler),
+            (9, ContentLoadingEventHandler),
             (11, SourceChangedEventHandler),
             (13, HistoryChangedEventHandler),
             (15, NavigationCompletedEventHandler),
@@ -604,7 +901,16 @@ impl Engine {
         ] {
             listen(v, idx, kind, id, self.env)
         }
-        call!(v,57,*const u16=>wide("*").as_ptr(),i32=>0);
+        // The source-kinds API also covers cross-origin iframe resources.
+        // Do not attribute profile-wide service/shared worker requests to an
+        // arbitrary tab (its site opt-out and per-tab counts would be wrong).
+        let frames = qi(v, _22);
+        let modern =
+            frames != 0 && call!(frames,123,*const u16=>wide("*").as_ptr(),i32=>0,i32=>1) >= 0;
+        dropref(frames);
+        if !modern {
+            call!(v,57,*const u16=>wide("*").as_ptr(),i32=>0);
+        }
         let menus = qi(v, _11);
         if menus != 0 {
             listen(menus, 100, ContextMenuRequestedEventHandler, id, 0);
@@ -628,7 +934,7 @@ impl Engine {
                 IsDocumentPlayingAudioChangedEventHandler,
                 id,
                 self.env,
-            )
+            );
         }
         if self.profile == 0 {
             let q = qi(v, _13);
@@ -640,26 +946,130 @@ impl Engine {
         self.pages.insert(
             id,
             Page {
+                find_controller: new_find_document(id),
+                host,
                 c,
                 v,
                 audio,
                 suspend: qi(v, _3),
+                suspend_pending: Default::default(),
+                memory: qi(v, _19),
+                memory_policy: Default::default(),
+                memory_applied: None,
+                normal_at: None,
                 shown: false,
-                asleep: false,
                 zoom: 0,
             },
         );
         self.apply(a);
+        // Refresh even before the first playback transition; the queue will
+        // read the page that is actually present when this hint is handled.
+        signal(Event::Sound(id));
         true
+    }
+    pub(crate) unsafe fn current_source(&self, id: usize) -> Option<String> {
+        let page=self.pages.get(&id)?;
+        let url = strval(page.v,4);
+        web(&url).then_some(url)
+    }
+    pub(crate) fn owns_find_controller(&self, ticket: &page_find::Ticket) -> bool {
+        self.pages.get(&ticket.tab).is_some_and(|p|p.find_controller==ticket.controller)
+    }
+    pub(crate) unsafe fn find_ticket(&self,t:&Tab) -> Option<page_find::Ticket> {
+        if !t.live || t.busy || t.crashed {return None}
+        let p=self.pages.get(&t.id)?;
+        let mut asleep = 1i32;
+        // Without a positive IsSuspended query, never execute against this
+        // controller: ExecuteScript should not wake a sleeping tab.
+        if p.suspend_pending.get() || p.suspend==0
+            || call!(p.suspend,70,*mut i32=>&mut asleep)<0 || asleep!=0 {
+            return None;
+        }
+        let generation=find_document(t.id)?;
+        let url=self.current_source(t.id)?;
+        if url!=t.link.url || tab_migration::checked_url(&url).is_none() {return None}
+        Some(page_find::Ticket{tab:t.id,controller:p.find_controller,generation,url})
+    }
+    pub(crate) unsafe fn find_valid(&self,ticket:&page_find::Ticket,a:&App)->bool {
+        !a.private && a.tabs.iter().find(|t|t.id==ticket.tab)
+            .and_then(|t| self.find_ticket(t)).as_ref()==Some(ticket)
+    }
+    pub(crate) unsafe fn find_script(
+        &self,ticket:&page_find::Ticket,tag:u64,args:&serde_json::Value,a:&App
+    )->bool {
+        if !self.find_valid(ticket,a) {return false}
+        let Some(p)=self.pages.get(&ticket.tab) else {return false};
+        // The only interpolated input is JSON data; scanning never receives
+        // typed words and reveal only receives an anchor from this document.
+        let script=format!("({})({})",include_str!("page_find_probe.js"),args);
+        let cb=cb(ExecuteScriptCompletedHandler,ticket.tab,0);
+        let handler=&mut *(cb.0 as *mut Handler);
+        handler.vt[3]=find_result as *const () as H;
+        handler.find_tag=tag;
+        call!(p.v,29,*const u16=>wide(&script).as_ptr(),H=>cb.0)>=0
+    }
+    pub unsafe fn playing(&self, id: usize) -> bool {
+        self.pages.get(&id).is_some_and(|p| {
+            // ICoreWebView2_8::get_IsDocumentPlayingAudio includes active
+            // playback from muted documents; this is not an output peak meter.
+            p.audio != 0 && get(p.audio, 87) != 0
+        })
+    }
+    pub(crate) unsafe fn probe_translation_selection(
+        &self, ticket: &page_find::Ticket, sequence: usize, a: &App,
+    ) -> bool {
+        if !self.find_valid(ticket, a) {
+            return false;
+        }
+        let Some(page) = self.pages.get(&ticket.tab) else { return false };
+        let callback = cb(ExecuteScriptCompletedHandler, ticket.tab, sequence as H);
+        (*(callback.0 as *mut Handler)).vt[3] = translate_selection_result as *const () as H;
+        call!(page.v,29,*const u16=>wide(include_str!("translate_selection.js")).as_ptr(),H=>callback.0) >= 0
+    }
+    pub(crate) unsafe fn owns_context_sender(&self, id: usize, sender: H) -> bool {
+        let Some(p) = self.pages.get(&id) else { return false };
+        if sender == 0 || p.v == 0 {
+            return false;
+        }
+        if p.v == sender {
+            return true;
+        }
+        // A COM interface tear-off can change pointers; IUnknown identity
+        // is definitive. Both refs are local to this owning STA.
+        const IUNKNOWN: u128 = 0x0000000000000000c000000000000046;
+        let current = qi(p.v, IUNKNOWN);
+        let reported = qi(sender, IUNKNOWN);
+        let same = current != 0 && current == reported;
+        dropref(reported);
+        dropref(current);
+        same
+    }
+    pub unsafe fn duplicate_source_matches(&self, id: usize, url: &str) -> bool {
+        self.pages.get(&id).is_some_and(|p| strval(p.v,4)==url)
+    }
+    /// Recheck the native live page before an explicit duplicate close.
+    pub unsafe fn matches_quiet_tab(&self, id:usize, url:&str)->bool {
+        self.pages.get(&id).is_some_and(|p|{
+            if p.audio==0 {return false;}
+            let mut playing=0;
+            call!(p.audio,87,*mut i32=>&mut playing)>=0 && playing==0 && strval(p.v,4)==url
+        })
     }
     pub unsafe fn apply(&self, a: &App) {
         let cfg = a.prefs.v;
-        POLICY.with(|q| q.set(cfg));
-        RULES.with(|r| {
+        let old = POLICY.with(|q| q.replace(cfg));
+        let changed_exceptions = RULES.with(|r| {
             let mut rules = r.borrow_mut();
+            let changed = rules.exceptions != a.prefs.exceptions;
             rules.exceptions.clone_from(&a.prefs.exceptions);
             rules.blocked.clone_from(&a.prefs.blocked_domains);
+            changed
         });
+        if old[15] != cfg[15] || old[20] != cfg[20] || changed_exceptions {
+            for (&id, p) in &self.pages {
+                refresh_style(p.v, id);
+            }
+        }
         if self.profile != 0 && !self.tracking(cfg[30]) {
             signal(Event::Note(
                 "Обновите WebView2 для настройки защиты от слежки",
@@ -688,6 +1098,39 @@ impl Engine {
             }
         }
     }
+    // The command is scoped to the tab that invoked the shield, even when the
+    // shield itself lives in a separate service tab. Do not act on a stale host.
+    pub unsafe fn toggle_pause(&self, id: usize, expected: &str) -> Option<bool> {
+        let p = self.pages.get(&id)?;
+        if privacy::site(&strval(p.v, 4)).as_deref() != Some(expected)
+            || !ORIGINS.with(|o| o.borrow().get(&id).is_some_and(|site| site == expected))
+        {
+            return None;
+        }
+        let paused = PAUSES.with(|v| v.borrow_mut().toggle(id, expected, Instant::now()));
+        refresh_style(p.v, id);
+        Some(paused)
+    }
+    pub unsafe fn refresh_lists(&self) {
+        for (&id, p) in &self.pages {
+            refresh_style(p.v, id);
+        }
+    }
+    pub unsafe fn expire_pauses(&self) -> bool {
+        let ids = PAUSES.with(|p| p.borrow_mut().expire(Instant::now()));
+        for id in &ids {
+            if let Some(p) = self.pages.get(id) {
+                refresh_style(p.v, *id);
+            }
+        }
+        !ids.is_empty()
+    }
+    pub unsafe fn clear_pause(&self, id: usize) {
+        PAUSES.with(|p| p.borrow_mut().close(id));
+        if let Some(p) = self.pages.get(&id) {
+            refresh_style(p.v, id);
+        }
+    }
     pub unsafe fn tracking(&self, level: usize) -> bool {
         if self.profile == 0 {
             return true;
@@ -712,9 +1155,12 @@ impl Engine {
         call!(p.v,5,*const u16=>wide(url).as_ptr()) >= 0
     }
     pub fn remove(&mut self, id: usize) {
+        FIND_DOCUMENTS.with(|m| { m.borrow_mut().remove(&id); });
+        PAUSES.with(|p| p.borrow_mut().close(id));
+        HAD_STYLE.with(|h| h.borrow_mut().remove(&id));
         BLOCKED.with(|m| m.borrow_mut().remove(&id));
         self.pages.remove(&id);
-        if self.pages.is_empty() {
+        if self.pages.is_empty() && self.ext_manager.is_none() {
             unsafe {
                 dropref(self.profile);
                 dropref(self.env);
@@ -724,38 +1170,84 @@ impl Engine {
         }
         ORIGINS.with(|o| o.borrow_mut().remove(&id));
     }
+    pub unsafe fn contains_focus(&self, hwnd: H) -> bool {
+        hwnd != 0 && self.pages.values().any(|p| p.host.contains(hwnd))
+    }
+    pub(crate) fn refresh_background_memory(&mut self, a: &App) -> (usize, usize, usize) {
+        if !a.game_mode_active()
+            && !self
+                .pages
+                .values()
+                .any(|p| p.memory_policy.low || p.normal_at.is_some())
+        {
+            return (0, 0, 0);
+        }
+        let plan = a.game_memory_plan();
+        let mut status = (0, 0, 0);
+        for t in &a.tabs {
+            let Some(p) = self.pages.get_mut(&t.id) else {
+                continue;
+            };
+            if !t.live {
+                continue;
+            }
+            if plan.active() || p.memory_policy.low {
+                // Model changes can precede native layout when split closes.
+                // A still visible controller is protected in both layers.
+                let protected = plan.protected(t.id) || p.shown;
+                p.reconcile_memory(t.id, plan.active(), plan.low(t.id) && !p.shown, protected);
+            }
+            if !plan.active() && p.normal_at.is_some() {
+                let sleep = legacy_sleep_target(a, t, p.shown);
+                p.legacy_sleep(t.id, sleep);
+            }
+            status.0 += usize::from(p.memory_policy.low);
+            status.1 += usize::from(p.supported());
+            status.2 += 1;
+        }
+        status
+    }
+    pub(crate) fn protect_background_memory(&mut self, id: usize) {
+        if let Some(p) = self.pages.get_mut(&id) {
+            if p.memory_policy.low {
+                // A Save As prompt is about to run an inner message loop.
+                // Give restoration one immediate attempt before it opens.
+                p.memory_applied = None;
+                p.reconcile_memory(id, true, false, true);
+            }
+        }
+    }
+    pub(crate) fn normal_target_pending(&self, id: usize) -> bool {
+        self.pages
+            .get(&id)
+            .is_some_and(|p| p.memory_policy.low || p.normal_at.is_some())
+    }
     pub unsafe fn layout(&mut self, a: &App, r: Rect, focus: bool) {
         for t in &a.tabs {
             let Some(p) = self.pages.get_mut(&t.id) else {
                 continue;
             };
-            let show = a.page.is_none() && a.pane(t.id).is_some() && t.live;
+            let overlay = a.service_overlay();
+            let show = (a.page.is_none() || overlay) && a.pane(t.id).is_some() && t.live;
+            if show {
+                let (local, moved) = p.host.layout(win::pane_bounds(a, t.id, r), !overlay);
+                call!(p.c,6,Rect=>local);
+                if moved {
+                    call!(p.c, 23);
+                }
+            }
             if show != p.shown {
                 call!(p.c,4,i32=>show as i32);
+                p.host.show(show);
                 p.shown = show
             }
-            let sleep = !show
-                && a.prefs.v[12] > 0
-                && !t.playing
-                && !t.pinned
-                && !t.busy
-                && t.id != a.tab().id
-                && !a.downloads.iter().any(|e| e.tab == t.id && e.active());
-            if p.suspend != 0 && sleep != p.asleep {
-                if sleep {
-                    let cb = cb(TrySuspendCompletedHandler, t.id, 0);
-                    call!(p.suspend,68,H=>cb.0);
-                } else {
-                    call!(p.suspend, 69);
-                }
-                p.asleep = sleep;
+            if !a.game_mode_active() {
+                p.legacy_sleep(t.id, legacy_sleep_target(a, t, show));
             }
             if p.audio != 0 {
                 call!(p.audio,84,i32=>(t.muted||(t.id!=a.tab().id&&a.prefs.v[28]==1))as i32);
             }
             if show {
-                let bounds = win::pane_bounds(a, t.id, r);
-                call!(p.c,6,Rect=>bounds);
                 if p.zoom != t.zoom {
                     call!(p.c,8,f64=>t.zoom as f64/100.);
                     p.zoom = t.zoom

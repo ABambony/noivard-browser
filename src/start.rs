@@ -13,6 +13,101 @@ fn pill(s: &mut Scene, a: &App, p: &Ink, r: R, act: Act, ic: icons::Icon, label:
     s.glyph(x + 20, y + h / 2 - dy, 17, ic, mix(p.sub, p.accent, k));
     s.text([x + 35, y - dy, w - 43, h], label, 13, 500, p.fg, false);
 }
+// The wide layout uses the same pinned links and actions as the icon grid.
+// Paint may move a few DIPs; the caller keeps hit testing at the final slot.
+fn board_card(s: &mut Scene, a: &App, p: &Ink, link: Option<&Link>, b: R, heat: f32, reveal: f32) {
+    let [x, y, w, h] = b;
+    let lift = if a.motion.enabled() { 2. * heat } else { 0. };
+    let y = y + ((1. - reveal) * 7. - lift).round() as i32;
+    let domain = link
+        .and_then(|l| host(&l.url))
+        .unwrap_or("")
+        .trim_start_matches("www.");
+    // Actual site icons keep their identity. Synthetic initials belong to the
+    // browser surface, not a random site colour.
+    let color = p.accent;
+    let face = if link.is_some() {
+        mix(p.panel, color, 0.07)
+    } else {
+        p.well
+    };
+    let radius = (h / 3).min(15);
+    s.rect([x, y + 2, w, h], radius, mix(p.well, p.line, 0.15));
+    s.rect([x, y, w, h], radius, mix(p.line, color, 0.25 + 0.65 * heat));
+    s.rect(
+        [x + 1, y + 1, w - 2, h - 2],
+        radius - 1,
+        mix(face, color, heat * 0.08),
+    );
+
+    let labels = a.prefs.v[42] != 0;
+    let side_by_side = labels && w >= 132 && h >= 38;
+    let stacked = labels && !side_by_side && h >= 40;
+    let side = if stacked {
+        (h - 25).clamp(15, 32)
+    } else {
+        (h - 14).clamp(14, 38)
+    }
+    .min(w - 8);
+    let cx = if side_by_side {
+        x + 10 + side / 2
+    } else {
+        x + w / 2
+    };
+    let cy = if stacked { y + (h - 17) / 2 } else { y + h / 2 };
+    if link.is_some() {
+        s.rect(
+            [cx - side / 2, cy - side / 2, side, side],
+            (side / 3).min(11),
+            mix(face, color, 0.16),
+        );
+    }
+    let icon = (side - 8).clamp(12, 26);
+    if let Some(l) = link {
+        if let Some(pic) = s.site_image(a, &l.url, [cx - icon / 2, cy - icon / 2, icon, icon]) {
+            s.list.push(pic);
+        } else {
+            let initial = l
+                .label
+                .chars()
+                .next()
+                .or_else(|| domain.chars().next())
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            s.text(
+                [cx - side / 2, cy - side / 2, side, side],
+                &initial,
+                icon,
+                600,
+                color,
+                true,
+            );
+        }
+    } else {
+        s.glyph(cx, cy, icon, icons::PLUS, color);
+    }
+    let name = link.map_or("Добавить", |l| {
+        if l.label.is_empty() {
+            domain
+        } else {
+            &l.label
+        }
+    });
+    if side_by_side {
+        let left = cx + side / 2 + 9;
+        let width = x + w - left - 8;
+        if !domain.is_empty() && h >= 48 && !name.eq_ignore_ascii_case(domain) {
+            s.text([left, cy - 18, width, 21], name, 14, 600, p.fg, false);
+            s.text([left, cy + 3, width, 16], domain, 11, 400, p.sub, false);
+        } else {
+            s.text([left, y, width, h], name, 13, 600, p.fg, false);
+        }
+    } else if stacked {
+        s.text([x + 4, y + h - 20, w - 8, 17], name, 12, 500, p.fg, true);
+    }
+}
+
 pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) {
     let p = ink(a);
     let v = &a.prefs.v;
@@ -64,9 +159,22 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
     } else {
         0
     };
-    let cols = [(w / 97).clamp(6, 9), 6, 8, 9][v[47]].min(((w - 28) / 76).max(6));
+    let board = v[40] == 2;
+    let auto = if board {
+        // A calm two-row board for the initial five sites + Add. At maximum
+        // density keep at most three rows so the footer stays reachable.
+        ((w - 32) / 156).clamp(2, 3).max((n + 2) / 3)
+    } else {
+        (w / 97).clamp(6, 9)
+    };
+    let cols = [auto, 6, 8, 9][v[47]].min(((w - 28) / 76).max(6));
     let rows = (n + cols - 1) / cols;
-    let cell = ((w - 32) / cols).min([92, 104, 114][v[41]]);
+    let cell_width = if board {
+        [154, 184, 210]
+    } else {
+        [92, 104, 114]
+    };
+    let cell = ((w - 32) / cols).min(cell_width[v[41]]);
     let sh = if small { 50 } else { 60 };
     let margin = if small { 14 } else { 26 };
     let avail = height - if small { 122 } else { 152 };
@@ -75,11 +183,15 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
     } else {
         (avail - sh - margin - rows * 64).clamp(54, if small { 82 } else { 116 })
     };
+    let row_height = if board {
+        [60, 74, 86][v[41]]
+    } else {
+        [82, 96, 108][v[41]] - if v[42] == 0 { 20 } else { 0 }
+    };
     let step = if rows == 0 {
         0
     } else {
-        ((avail - sh - margin - logo_h) / rows)
-            .min([82, 96, 108][v[41]] - if v[42] == 0 { 20 } else { 0 })
+        ((avail - sh - margin - logo_h) / rows).min(row_height)
     };
     let total = logo_h + sh + margin + step * rows;
     let y = t + (height - total) / 2 + logo_h + if small { 5 } else { -5 };
@@ -99,6 +211,7 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
     }
     let sw = (w - 70).min(660);
     let x = (w - sw) / 2;
+    s.start_search = Some([x, y, sw, sh]);
     let f = a.motion.search_focus();
     let mid = y + sh / 2;
     let rim = 2 + (f * 3.).round() as i32;
@@ -155,7 +268,11 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
         } else {
             Act::Add
         };
-        let hit = [cx - cell / 2 + 2, top - 2, cell - 4, step];
+        let hit = if board {
+            [cx - cell / 2 + 4, top + 2, cell - 8, (step - 8).max(1)]
+        } else {
+            [cx - cell / 2 + 2, top - 2, cell - 4, step]
+        };
         s.hits.push((hit, act));
         let [cx, top] = a.motion.position(i, slot);
         let target = a
@@ -163,13 +280,18 @@ pub(super) fn home(s: &mut Scene, a: &App, w: i32, h: i32, t: i32, offset: i32) 
             .is_some_and(|(_, x, y)| inside(hit, x - offset, y));
         let heat = if target { 1. } else { a.motion.heat(act) };
         let k = a.motion.reveal(i as usize + 1);
+        if board {
+            let b = [cx - cell / 2 + 4, top + 2, hit[2], hit[3]];
+            board_card(s, a, &p, link, b, heat, k);
+            continue;
+        }
         let label = v[42] != 0;
         let max_side = (step - if label { 25 } else { 9 })
             .min(cell - 16)
             .min([44, 56, 66][v[41]]);
         let size = (max_side as f32 * (0.76 + 0.24 * k)).round() as i32;
         let cy = top + max_side / 2 + 3 + ((1. - k) * 16. - heat * 4.).round() as i32;
-        let tw = if v[40] == 2 { cell - 11 } else { size };
+        let tw = size;
         let r = if v[40] == 1 {
             size / 2
         } else {

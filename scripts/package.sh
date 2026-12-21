@@ -17,6 +17,7 @@ fi
 echo "ef128016dd1e51c59178c827ed5b8aa3322c57afa8675d930f8109505542ad74  $sdk" | sha256sum -c
 unzip -jq "$sdk" build/native/x64/WebView2Loader.dll LICENSE.txt NOTICE.txt -d "$stage"
 cp "${CARGO_TARGET_DIR:-target}/$target/release/noivard.exe" "$stage/NOIVARD.exe"
+sha256sum "$stage/NOIVARD.exe" | cut -d' ' -f1 > dist/noivard-executable.sha256
 python3 scripts/notices.py > "$stage/ThirdParty.txt"
 bash installer/build.sh "$stage"
 makensis -V3 "-DVERSION=$version" "-DPAYLOAD=$stage" installer/setup.nsi

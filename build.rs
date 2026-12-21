@@ -1,5 +1,16 @@
 use std::{env, fs, path::PathBuf, process::Command};
+#[path = "src/cosmetic_filter.rs"]
+#[allow(dead_code)]
+mod cosmetic_filter;
+#[path = "src/filter_rules.rs"]
+mod filter_rules;
+#[path = "src/filter_build.rs"]
+mod filter_build;
 fn main() {
+    println!("cargo:rerun-if-changed=src/cosmetic_filter.rs");
+    println!("cargo:rerun-if-changed=src/filter_build.rs");
+    println!("cargo:rerun-if-changed=src/filter_rules.rs");
+    filter_build::compile(&PathBuf::from(env::var_os("OUT_DIR").unwrap()));
     for f in [
         "app.rc",
         "assets/app.ico",

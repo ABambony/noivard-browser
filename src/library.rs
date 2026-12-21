@@ -1,5 +1,5 @@
 // User-saved articles and tab sets are independent of automatic session restore.
-use super::{clean, web, App, Link, Tab};
+use super::{tab_migration, ZOOMS, clean, web, App, Link, Tab};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -371,6 +371,27 @@ fn lock(path: &Path) -> Result<fs::File> {
         }
     }
     Err("Библиотека занята другим окном")
+}
+
+impl App {
+    /// Store selected links in the regular window's library. The temporary
+    /// tabs here are data for save_set, never attached to the App or WebView.
+    pub(crate) fn save_imported_tabs(&mut self, plan: tab_migration::Plan) -> Result<usize> {
+        if self.private || self.dir.as_os_str().is_empty() {
+            return Err("Импорт вкладок доступен в обычном окне");
+        }
+        if plan.links.is_empty() || plan.links.len() > tab_migration::MAX_TABS ||
+            plan.links.iter().any(|l| tab_migration::checked_url(&l.url).is_none()) {
+            return Err("В списке нет допустимых вкладок");
+        }
+        let tabs: Vec<Tab> = plan.links.into_iter().enumerate().map(|(i, link)| {
+            let mut tab = Tab::new(i + 1, ZOOMS[self.prefs.v[19]]);
+            tab.link = link;
+            tab
+        }).collect();
+        self.library.save_set(&plan.suggested_name, &tabs, 0, None)?;
+        Ok(tabs.len())
+    }
 }
 
 // Leave existing tabs open. The caller wakes the visible page or pair.

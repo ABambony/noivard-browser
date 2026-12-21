@@ -154,8 +154,16 @@ fn caption(a: &App, act: Act) -> Option<String> {
         match act {
             Act::Open(ADD, i) => {
                 let link = a.prefs.pins.get(i)?;
-                return Some(format!("{}\r\n{}", link.label, host(&link.url)?));
+                let site = host(&link.url)?;
+                return Some(if i < 9 {
+                    format!("{}\r\n{site}  ·  Alt+{}", link.label, i + 1)
+                } else {
+                    format!("{}\r\n{site}", link.label)
+                });
             }
+            Act::FinderFilter => "Только вкладки с воспроизведением · Ctrl+M",
+            Act::FinderMute(id) => if a.tabs.iter().find(|t|t.id == id)?.muted { "Снять заглушение · Shift+Enter" } else { "Заглушить вкладку · Shift+Enter" },
+            Act::FinderOpen(id) => return a.tabs.iter().find(|t| t.id == id).map(|t| t.link.label.clone()),
             Act::CopyPath(_) => "Копировать путь",
             Act::ClearFilter => "Очистить поиск  ·  Esc",
             Act::FocusFilter => "Поиск  ·  Ctrl+F",
@@ -190,6 +198,8 @@ fn caption(a: &App, act: Act) -> Option<String> {
             Act::ClearAddress => "Очистить строку",
             Act::Panel(SHIELD) => "Сведения о сайте и защита",
             Act::Do(23) => "Сбросить масштаб  ·  Ctrl+0",
+            Act::Do(43) if a.game_mode_active() => "Выключить режим для игр в этом окне",
+            Act::Do(43) => "Включить режим для игр только в этом окне",
             Act::New => "Новая вкладка  ·  Ctrl+T",
             Act::Min => "Свернуть окно",
             Act::Max if a.max => "Восстановить размер окна",
@@ -200,13 +210,19 @@ fn caption(a: &App, act: Act) -> Option<String> {
             Act::Reload if a.tab().busy => "Остановить загрузку страницы",
             Act::Reload => "Обновить страницу  ·  F5",
             Act::Home => "Домой  ·  Alt+Home",
-            Act::Star => "Добавить или убрать закладку  ·  Ctrl+D",
+            Act::Star if a.prefs.is_star(&a.tab().link.url) => {
+                "Убрать из корня закладок  ·  Ctrl+D"
+            }
+            Act::Star => "Добавить в корень закладок  ·  Ctrl+D",
             Act::Panel(BOOK) => "Закладки  ·  Ctrl+B",
             Act::Panel(TABS) => "Поиск по вкладкам  ·  Ctrl+Shift+A",
             Act::Panel(READING) => "Список чтения\r\nЧитать позже  ·  Ctrl+Shift+L",
             Act::Panel(SETS) => "Наборы вкладок\r\nСохранить набор  ·  Ctrl+Shift+D",
             Act::Do(6) => "Загрузки  ·  Ctrl+J",
             Act::Do(21) => "Меню NOIVARD  ·  Alt+F",
+            Act::PauseShield => "Только для этой вкладки: до смены сайта или на 10 минут",
+            Act::ToggleShield => "Добавить или убрать исключение для сайта",
+            Act::UpdateShield => "Проверить EasyList и EasyPrivacy без обновления браузера",
             Act::Do(26) => "Защита сайта\r\nКопировать ссылку без меток  ·  Ctrl+Shift+C",
             Act::Dismiss => "Закрыть панель  ·  Esc",
             Act::Set(VERTICAL) if a.prefs.v[VERTICAL] != 0 => "Горизонтальные вкладки  ·  F9",

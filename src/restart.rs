@@ -3,7 +3,7 @@
 use super::*;
 use std::{
     os::windows::fs::OpenOptionsExt,
-    process::{self, Command},
+    process,
     thread,
 };
 pub const PREPARE: u32 = 0x8067;
@@ -181,7 +181,10 @@ pub fn startup(prefs: Prefs, private: bool, dir: PathBuf) -> App {
         .skip(1)
         .filter_map(|s| s.into_string().ok())
         .collect();
-    let leader = primary(&dir);
+    let recovery_copy = args.iter().any(|s| s == "--previous-session");
+    // An explicit restore opens a disposable copy even if the original
+    // closes before this process obtains its window.
+    let leader = if recovery_copy { None } else { primary(&dir) };
     let group = args
         .iter()
         .find_map(|s| s.strip_prefix("--after-update=")?.parse::<u32>().ok())
@@ -191,23 +194,52 @@ pub fn startup(prefs: Prefs, private: bool, dir: PathBuf) -> App {
         Some((g.parse::<u32>().ok()?, p.parse::<u32>().ok()?))
     });
     let resume = group.map(|g| (g, g)).or(window);
-    let restored = resume.and_then(|(g, p)| App::resume(prefs.clone(), dir.clone(), g, p).ok());
+    let restored = if recovery_copy {
+        None
+    } else {
+        resume.and_then(|(g, p)| App::resume(prefs.clone(), dir.clone(), g, p).ok())
+    };
     let mut a = restored.unwrap_or_else(|| {
         let mut startup = prefs.clone();
-        if leader.is_none() || args.iter().any(|s| s == "--new-window") {
+        let mut warning = None;
+        if recovery_copy {
+            if let Some(t) = recovery::previous(&dir) {
+                let recent = std::mem::take(&mut startup.recent);
+                startup.take_tabs(t);
+                startup.recent = recent;
+            } else {
+                startup.take_tabs(Prefs::default());
+                startup.v[1] = 0;
+                warning = Some("Сохранённой сессии больше нет");
+            }
+        } else if leader.is_none() || args.iter().any(|s| s == "--new-window") {
+            startup.take_tabs(Prefs::default());
             startup.v[1] = 0;
         }
+        let mut baseline = prefs;
+        if leader.is_some() && !args.iter().any(|s| s == "--new-window") {
+            if recovery::ordinary_start(&dir, &mut startup).is_err() {
+                warning = Some("Не удалось обновить резервную копию вкладок");
+            }
+            // Keep the disk's authoritative settings on both current App
+            // state and its merge base; only tabs may be overlaid on startup.
+            baseline.v = startup.v;
+        }
         let mut a = App::new(startup, false, dir.clone());
-        a.prefs = prefs.clone();
-        a.baseline = prefs;
+        a.prefs = baseline.clone();
+        a.baseline = baseline;
+        if let Some(msg) = warning {
+            a.note(msg);
+        }
         a
     });
+    a.recovery_copy = recovery_copy;
     a.secondary = leader.is_none();
     a.primary = leader;
     if let Some(group) = group {
         if let Ok(exe) = std::env::current_exe() {
             for pid in session::siblings(&dir, group) {
-                if Command::new(&exe)
+                if guide_native::child_command(&exe)
                     .arg(format!("--restore-window={group}:{pid}"))
                     .spawn()
                     .is_err()

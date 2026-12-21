@@ -1,0 +1,22 @@
+NOIVARD4
+S	1
+H	https://start.example/
+A	2
+O	1	0
+O	5	1
+O	6	2
+O	14	1
+O	15	1
+O	49	1
+X	media.example
+R	pixel.example
+B	Из старого профиля	https://bookmarks.example/original
+V	Из старой истории	https://history.example/already-visited
+T	Первая вкладка	https://opened.example/a
+U	noivard://settings/privacy
+T	Последняя вкладка	https://opened.example/c
+C	3	115	0	Закрытая вкладка	https://closed.example/old
+F	0	3
+Z	0	125
+Z	1	100
+Z	2	90

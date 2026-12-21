@@ -1,6 +1,6 @@
 [package]
 name="noivard"
-version = "0.8.7"
+version = "0.8.8"
 edition="2021"
 [profile.release]
 opt-level=3
@@ -9,6 +9,12 @@ lto="thin"
 panic="abort"
 [dependencies]
 serde_json = "1.0"
+adblock = { version = "=0.13.11", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 
 [features]
 preview = []
+
+# Build offline network tables from bundled filter-list sources, using the same
+# serializer version as the runtime. No network access in build.rs.
+[build-dependencies]
+adblock = { version = "=0.13.11", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }

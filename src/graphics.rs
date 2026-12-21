@@ -311,7 +311,7 @@ extern "system" {
     ) -> i32;
 }
 
-// Use fractional glyph placement without subpixel color fringes on our back buffer.
+// Hint at the physical grid; grayscale works on opaque and layered surfaces.
 // The EDIT controls still use native fonts for caret and selection metrics.
 pub unsafe fn label(dc: H, area: [i32; 4], text: &str, color: u32, center: bool) -> bool {
     if text.is_empty() || area[2] <= 0 || area[3] <= 0 {
@@ -328,7 +328,9 @@ pub unsafe fn label(dc: H, area: [i32; 4], text: &str, color: u32, center: bool)
     if GdipCreateFontFromDC(dc, &mut font) == 0 {
         if GdipCreateSolidFill(0xff000000 | color, &mut brush) == 0 {
             if GdipCreateStringFormat(0x1000, 0, &mut fmt) == 0 {
-                GdipSetTextRenderingHint(g, 4);
+                // TextRenderingHintAntiAliasGridFit: use hinted stems at the output DPI.
+                const GRAYSCALE_GRID_FIT: i32 = 3;
+                GdipSetTextRenderingHint(g, GRAYSCALE_GRID_FIT);
                 GdipSetStringFormatTrimming(fmt, 3);
                 GdipSetStringFormatAlign(fmt, center as i32);
                 GdipSetStringFormatLineAlign(fmt, 1);
@@ -350,39 +352,6 @@ pub unsafe fn label(dc: H, area: [i32; 4], text: &str, color: u32, center: bool)
     }
     GdipDeleteGraphics(g);
     ok
-}
-
-// A continuous silhouette with concave shoulders meeting the navigation row.
-pub unsafe fn tab_face(dc: H, [x, y, w, h]: [i32; 4], color: u32) {
-    if !CACHE.with(|c| c.borrow().token != 0) || w <= 0 || h <= 0 {
-        return;
-    }
-    let (mut g, mut path, mut brush) = (0, 0, 0);
-    if GdipCreateFromHDC(dc, &mut g) != 0 {
-        return;
-    }
-    GdipSetSmoothingMode(g, 4);
-    GdipSetPixelOffsetMode(g, 4);
-    if GdipCreateSolidFill(0xff000000 | color, &mut brush) == 0 {
-        if GdipCreatePath(0, &mut path) == 0 {
-            let (l, t, r, b) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
-            let a = (h as f32 * 0.34).min(w as f32 * 0.4);
-            let k = a * 0.44;
-            let j = a * 0.76;
-            GdipAddPathBezier(path, l - j, b, l - j * 0.4, b, l, b - j * 0.4, l, b - j);
-            GdipAddPathLine(path, l, b - j, l, t + a);
-            GdipAddPathBezier(path, l, t + a, l, t + k, l + k, t, l + a, t);
-            GdipAddPathLine(path, l + a, t, r - a, t);
-            GdipAddPathBezier(path, r - a, t, r - k, t, r, t + k, r, t + a);
-            GdipAddPathLine(path, r, t + a, r, b - j);
-            GdipAddPathBezier(path, r, b - j, r, b - j * 0.4, r + j * 0.4, b, r + j, b);
-            GdipClosePathFigure(path);
-            GdipFillPath(g, brush, path);
-            GdipDeletePath(path);
-        }
-        GdipDeleteBrush(brush);
-    }
-    GdipDeleteGraphics(g);
 }
 
 // Local wallpapers are never fetched from a network path or a URL.

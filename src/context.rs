@@ -8,6 +8,8 @@ pub(crate) struct Request {
     deferral: H,
     pub entries: Vec<Entry>,
     pub location: [i32; 2],
+    pub(crate) document: Option<u64>,
+    pub(crate) sender: H,
 }
 impl Drop for Request {
     fn drop(&mut self) {
@@ -15,6 +17,7 @@ impl Drop for Request {
             call!(self.deferral, 3);
             dropref(self.deferral);
             dropref(self.args);
+            dropref(self.sender);
         }
     }
 }
@@ -24,6 +27,32 @@ impl Request {
             call!(self.args,6,i32=>id);
         }
     }
+    // Only the browser's real native context-menu target, not DOM injection.
+    // The untouched menu can be opened repeatedly with no plaintext read.
+    pub unsafe fn translation_origin(&self) -> Option<String> {
+        let target = obj(self.args, 4);
+        if target == 0 {
+            return None;
+        }
+        let origin = if translation_allowed(target) {
+            let url = strval(target, 6); // ICoreWebView2ContextMenuTarget::PageUri
+            web(&url).then_some(url)
+        } else {
+            None
+        };
+        dropref(target);
+        origin
+    }
+
+}
+// Check each HRESULT; a failed IsEditable getter must not look like false.
+unsafe fn translation_allowed(target: H) -> bool {
+    let (mut kind, mut editable, mut main, mut selected) = (-1i32, 1i32, 0i32, 0i32);
+    call!(target,3,*mut i32=>&mut kind) >= 0
+        && call!(target,4,*mut i32=>&mut editable) >= 0
+        && call!(target,5,*mut i32=>&mut main) >= 0
+        && call!(target,14,*mut i32=>&mut selected) >= 0
+        && crate::translate::allow_context(kind, editable != 0, main != 0, selected != 0)
 }
 // Keep the shell language consistent on an English Windows installation.
 // Dynamic labels and commands we don't recognise retain the engine's text.
@@ -105,7 +134,8 @@ unsafe fn items(collection: H, depth: usize, budget: &mut usize) -> Vec<Entry> {
     }
     out
 }
-pub(super) unsafe fn request(id: usize, args: H) {
+pub(super) unsafe fn request(id: usize, sender: H, args: H) {
+    let document = find_document(id);
     let entries = items(obj(args, 3), 0, &mut 512);
     if !entries.iter().any(|e| e.enabled) {
         return;
@@ -119,11 +149,14 @@ pub(super) unsafe fn request(id: usize, args: H) {
         return;
     }
     addref(args);
+    addref(sender);
     let request = Request {
         args,
         deferral,
         entries,
         location,
+        document,
+        sender,
     };
     if call!(args,8,i32=>1) >= 0 {
         signal(Event::PageMenu(id, request));

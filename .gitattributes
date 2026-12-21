@@ -1,0 +1,3 @@
+# Preserve the exact upstream list bytes, including its own whitespace.
+assets/filters/easylist.txt -text -whitespace
+assets/filters/easyprivacy.txt -text -whitespace

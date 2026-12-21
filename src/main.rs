@@ -1,16 +1,42 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
+mod bookmark_import;
+mod bookmark_tree;
+mod bookmark_manager;
 mod cache;
 mod clean_link;
 mod downloads;
+mod game_mode;
+mod extensions;
 mod icons;
 mod library;
 mod motion;
+mod page_find;
+mod migration_ui;
+mod history_migration;
+mod tab_migration;
+mod guide;
+mod prefs_migration;
 mod privacy;
+mod cosmetic_filter;
+#[cfg(any(windows, test))]
+mod cosmetic;
+mod network_shield;
+mod shield_runtime;
 mod profile;
+mod service;
 mod session;
+mod recovery;
+mod shield_updates;
+use service::service_page;
+mod studio_theme;
+mod game_bridge;
+mod tab_duplicates;
 mod suggestions;
+mod typography;
+mod translate;
 mod workspace;
+mod tab_lineage;
 #[cfg(test)]
 use privacy::block;
 mod ui;
@@ -54,8 +80,9 @@ const READING: usize = 13;
 const SETS: usize = 14;
 const SHIELD: usize = 15;
 const RULES: usize = 16;
+const EXTENSIONS: usize = 17;
 const VERTICAL: usize = 31;
-const PAGES: [&str; 17] = [
+const PAGES: [&str; 18] = [
     "Основные",
     "Оформление",
     "Производительность",
@@ -73,17 +100,18 @@ const PAGES: [&str; 17] = [
     "Наборы вкладок",
     "Защита сайта",
     "Свой фильтр",
+    "Расширения",
 ];
 const ENGINES: [&str; 5] = ["Google", "DuckDuckGo", "Bing", "Яндекс", "Brave Search"];
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
 const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
 const MAX_PINS: usize = 18;
-const OPTS: [(&str, usize, &[&str], usize); 49] = [
+const OPTS: [(&str, usize, &[&str], usize); 51] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
-        "При запуске",
+        "Если нет сохранённых вкладок",
         GENERAL,
-        &["Новая вкладка", "Прошлые вкладки", "Домашний сайт"],
+        &["Новая вкладка", "Стартовая", "Домашний сайт"],
         1,
     ),
     (
@@ -156,7 +184,7 @@ const OPTS: [(&str, usize, &[&str], usize); 49] = [
     ("Звезда в адресной строке", LOOK, &[], 1),
     ("Кнопка домашней страницы", LOOK, &[], 1),
     ("Анимация интерфейса", LOOK, &[], 1),
-    ("Форма ярлыков", LOOK, &["Квадрат", "Круг", "Плитка"], 0),
+    ("Форма ярлыков", LOOK, &["Квадрат", "Круг", "Табло"], 2),
     ("Размер ярлыков", LOOK, &["Мелкие", "Обычные", "Крупные"], 1),
     ("Подписи ярлыков", LOOK, &[], 1),
     ("Логотип на стартовой", LOOK, &[], 1),
@@ -175,6 +203,8 @@ const OPTS: [(&str, usize, &[&str], usize); 49] = [
         &["Авто", "128 МБ", "512 МБ", "1 ГБ", "2 ГБ"],
         2,
     ),
+    ("Открывать служебные страницы поверх сайта", GENERAL, &[], 0),
+    ("Сервис перевода", SITES, &translate::PROVIDERS, 0),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {
@@ -328,6 +358,8 @@ struct Prefs {
     wallpaper: String,
     pins: Vec<Link>,
     stars: Vec<Link>,
+    bookmark_tree: Vec<bookmark_tree::Entry>,
+    bookmark_tree_unavailable: bool,
     history: Vec<Link>,
     home: String,
     folder: String,
@@ -356,6 +388,8 @@ impl Default for Prefs {
             .map(|(n, s)| Link::new(n, &format!("https://{s}/")))
             .collect(),
             stars: vec![],
+            bookmark_tree: vec![],
+            bookmark_tree_unavailable: false,
             history: vec![],
             home: "https://www.google.com/".into(),
             folder: String::new(),
@@ -368,6 +402,11 @@ impl Default for Prefs {
         }
     }
 }
+// The toolbar toggles only a direct entry at the root. A link in one or more
+// folders can still be saved at the root without moving or deleting any copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootBookmark { Flat(usize), Imported(usize) }
+
 impl Prefs {
     fn pin(&mut self, link: Link, edit: Option<usize>) -> Result<(), &'static str> {
         if !web(&link.url) {
@@ -402,14 +441,34 @@ impl Prefs {
         self.history.insert(0, l);
         self.history.truncate(500)
     }
-    fn star(&mut self, l: Link) {
-        if !web(&l.url) {
-            return;
-        }
-        if let Some(i) = self.stars.iter().position(|e| e.url == l.url) {
-            self.stars.remove(i);
-        } else {
-            self.stars.insert(0, l)
+    fn root_bookmarks(&self) -> impl Iterator<Item = (RootBookmark, &Link)> {
+        let manual = self.stars.iter().enumerate().map(|(i, l)| (RootBookmark::Flat(i), l));
+        let imported = self.bookmark_tree.iter().enumerate()
+            .filter_map(|(i, e)| e.link().map(|l| (RootBookmark::Imported(i), l)));
+        manual.chain(imported)
+    }
+    fn find_root_bookmark(&self, url: &str) -> Option<RootBookmark> {
+        let key = bookmark_import::key(url);
+        self.root_bookmarks().find_map(|(slot, l)| {
+            (l.url == url || key.is_some() && bookmark_import::key(&l.url) == key).then_some(slot)
+        })
+    }
+    fn is_star(&self, url: &str) -> bool {
+        self.find_root_bookmark(url).is_some()
+    }
+    fn star(&mut self, l: Link) -> Option<(RootBookmark, Link)> {
+        if !web(&l.url) { return None; }
+        match self.find_root_bookmark(&l.url) {
+            Some(slot @ RootBookmark::Flat(i)) => Some((slot, self.stars.remove(i))),
+            Some(slot @ RootBookmark::Imported(i)) => {
+                let bookmark_tree::Entry::Bookmark(old) = self.bookmark_tree.remove(i)
+                else { unreachable!("root lookup returned a folder") };
+                Some((slot, old))
+            }
+            None => {
+                self.stars.insert(0, l);
+                None
+            }
         }
     }
     fn encode(&self) -> String {
@@ -446,12 +505,14 @@ impl Prefs {
         for link in &self.session {
             if web(&link.url) {
                 s += &format!("T\t{}\t{}\n", clean(&link.label), link.url)
+            } else if service_page(&link.url).is_some() {
+                s += &format!("U\t{}\n", link.url);
             } else if link.url.is_empty() {
                 s += "N\n"
             }
         }
         for (index, t) in &self.recent {
-            if web(&t.link.url) {
+            if web(&t.link.url) || service_page(&t.link.url).is_some() {
                 s += &format!(
                     "C\t{index}\t{}\t{}\t{}\t{}\n",
                     t.zoom,
@@ -479,6 +540,9 @@ impl Prefs {
         if !s.starts_with("VALE3\n") && !s.starts_with("NOIVARD4\n") {
             return p;
         }
+        // Profiles from before shortcut shapes used the square grid. An
+        // explicit choice below still wins, including an existing wide grid.
+        p.v[40] = 0;
         p.pins.clear();
         for line in s.lines() {
             let mut a = line.split('\t');
@@ -504,6 +568,13 @@ impl Prefs {
                     p.tab_zoom.push(ZOOMS[p.v[19]]);
                     p.tab_flags.push((false, false));
                 }
+                "U" => {
+                    if let Some(l) = service_page(k).and_then(service::service_link) {
+                        p.session.push(l);
+                        p.tab_zoom.push(ZOOMS[p.v[19]]);
+                        p.tab_flags.push((false, false));
+                    }
+                }
                 "C" if p.recent.len() < 24 => {
                     if let (Ok(index), Ok(zoom), Some(flags), Some(label), Some(url)) = (
                         k.parse(),
@@ -512,11 +583,14 @@ impl Prefs {
                         a.next(),
                         a.next(),
                     ) {
-                        if web(url) {
+                        if let Some(link) = service_page(url)
+                            .and_then(service::service_link)
+                            .or_else(|| web(url).then(|| Link::new(label, url)))
+                        {
                             p.recent.push((
                                 index,
                                 library::SavedTab {
-                                    link: Link::new(label, url),
+                                    link,
                                     zoom: zoom.clamp(30, 400),
                                     pinned: flags & 1 != 0,
                                     muted: flags & 2 != 0,
@@ -580,16 +654,25 @@ impl Prefs {
                 p.v[1] = 1;
             }
         }
-        if p.v[14] == 0 || p.v[1] != 1 {
+        if p.v[14] == 0 {
             p.recent.clear();
         }
         p.layout = p.layout.filter(|([l, r], _)| {
-            l != r && *l < p.session.len() && *r < p.session.len() && [*l, *r].contains(&p.selected)
+            l != r
+                && [*l, *r]
+                    .iter()
+                    .all(|&i| p.session.get(i).is_some_and(|t| web(&t.url)))
+                && ([*l, *r].contains(&p.selected)
+                    || p.session
+                        .get(p.selected)
+                        .is_some_and(|t| service_page(&t.url).is_some()))
         });
         p
     }
 }
 struct Tab {
+    opener: Option<usize>,
+    invoker: Option<usize>,
     id: usize,
     link: Link,
     live: bool,
@@ -602,12 +685,15 @@ struct Tab {
     playing: bool,
     zoom: i32,
     last: Instant,
+    game_load_at: Instant,
 }
 impl Tab {
     fn new(id: usize, zoom: i32) -> Self {
         Self {
             id,
             link: Link::new("Новая вкладка", ""),
+            invoker: None,
+            opener: None,
             live: false,
             crashed: false,
             busy: false,
@@ -618,6 +704,7 @@ impl Tab {
             playing: false,
             zoom,
             last: Instant::now(),
+            game_load_at: Instant::now(),
         }
     }
     fn crashed(&mut self) {
@@ -650,6 +737,7 @@ fn valid_icon(png: &[u8]) -> bool {
             .all(|v| (1..=512).contains(&u32::from_be_bytes(v.try_into().unwrap())))
 }
 struct App {
+    extensions: extensions::State,
     library: library::Library,
     split: Option<[usize; 2]>,
     ratio: i32,
@@ -658,21 +746,32 @@ struct App {
     rail_anchor: usize,
     report: Vec<privacy::BlockedHost>,
     tab_blocked: u64,
+    shield_paused: bool,
+    shield_busy: bool,
+    shield_summary: String,
+    shield_versions: String,
     #[cfg(windows)]
     favicons: std::collections::HashMap<String, std::rc::Rc<win::graphics::Picture>>,
     suggestions: suggestions::Suggestions,
     downloads: Vec<downloads::Entry>,
+    quick_downloads_open: bool,
+    game_mode_enabled: bool,
+    // Accepted `Low` hints, supporting live views, and all live views.
+    pub(crate) game_memory_status: (usize, usize, usize),
     #[cfg(windows)]
     primary: Option<fs::File>,
     #[cfg(windows)]
     secondary: bool,
+    recovery_copy: bool,
     cache_info: String,
+    recovery_clear_pending: bool,
     baseline: Prefs,
     prefs: Prefs,
     tabs: Vec<Tab>,
     at: usize,
     next: usize,
     page: Option<usize>,
+    overlay_host: Option<usize>,
     from: Option<usize>,
     edit_pin: Option<usize>,
     scroll: usize,
@@ -681,8 +780,14 @@ struct App {
     link_sort: [usize; 2],
     transfer_filter: usize,
     bookmark_edit: Option<Link>,
+    bookmark_edit_stale: bool,
+    bookmark_dir: bookmark_tree::Dir,
+    organizer: Option<bookmark_manager::Organizer>,
+    bookmark_target: Option<bookmark_tree::Location>,
+    bookmark_undo: Option<(bookmark_tree::Location, Link)>,
     removed: Option<(usize, usize, Link)>,
     filter: String,
+    setting_pick: Option<usize>,
     notice: String,
     until: Instant,
     private: bool,
@@ -696,6 +801,8 @@ struct App {
     blocked: u64,
     hover: i32,
     finder_focus: bool,
+    audible_only: bool,
+    finder_pick: Option<usize>,
     address_focus: bool,
     customize: bool,
     pin_drag: Option<(usize, i32, i32)>,
@@ -718,6 +825,7 @@ impl App {
     }
     fn new(prefs: Prefs, private: bool, dir: PathBuf) -> Self {
         let mut a = Self {
+            extensions: Default::default(),
             library: library::Library::open(&dir, private),
             split: None,
             ratio: 50,
@@ -726,20 +834,30 @@ impl App {
             rail_anchor: 0,
             report: vec![],
             tab_blocked: 0,
+            shield_paused: false,
+            shield_busy: false,
+            shield_summary: "Встроенные списки".into(),
+            shield_versions: String::new(),
             #[cfg(windows)]
             primary: None,
             #[cfg(windows)]
             secondary: false,
+            recovery_copy: false,
             cache_info: "Подсчёт…".into(),
+            recovery_clear_pending: false,
             baseline: prefs.clone(),
             #[cfg(windows)]
             favicons: Default::default(),
             suggestions: Default::default(),
             downloads: vec![],
+            quick_downloads_open: false,
+            game_mode_enabled: false,
+            game_memory_status: (0, 0, 0),
             tabs: vec![],
             at: 0,
             next: 0,
             page: None,
+            overlay_host: None,
             from: None,
             edit_pin: None,
             scroll: 0,
@@ -748,8 +866,14 @@ impl App {
             link_sort: [0; 2],
             transfer_filter: 0,
             bookmark_edit: None,
+            bookmark_edit_stale: false,
+            bookmark_dir: Vec::new(),
+            organizer: None,
+            bookmark_target: None,
+            bookmark_undo: None,
             removed: None,
             filter: String::new(),
+            setting_pick: None,
             notice: String::new(),
             until: Instant::now(),
             private,
@@ -763,6 +887,8 @@ impl App {
             blocked: 0,
             hover: -1,
             finder_focus: false,
+            audible_only: false,
+            finder_pick: None,
             address_focus: false,
             customize: false,
             pin_drag: None,
@@ -770,7 +896,7 @@ impl App {
             dir,
             prefs,
         };
-        if !private && a.prefs.v[1] == 1 {
+        if !private {
             if a.prefs.v[14] != 0 {
                 a.closed = a.prefs.recent.clone();
             }
@@ -786,7 +912,14 @@ impl App {
             }
             a.at = a.prefs.selected.min(a.tabs.len().saturating_sub(1));
             if let Some((pair, ratio)) = a.prefs.layout {
-                if pair.contains(&a.at) && pair.iter().all(|&i| i < a.tabs.len()) {
+                if (pair.contains(&a.at)
+                    || a.tabs
+                        .get(a.at)
+                        .is_some_and(|t| service_page(&t.link.url).is_some()))
+                    && pair
+                        .iter()
+                        .all(|&i| a.tabs.get(i).is_some_and(|t| web(&t.link.url)))
+                {
                     a.split = Some(pair.map(|i| a.tabs[i].id));
                     a.ratio = ratio;
                 }
@@ -800,6 +933,7 @@ impl App {
             };
             a.add(link, true)
         }
+        a.reset_surface();
         a
     }
     fn add(&mut self, l: Link, select: bool) {
@@ -811,22 +945,25 @@ impl App {
             self.select(self.tabs.len() - 1)
         }
     }
-    fn remember_closed(&mut self, index: usize, tab: Tab) {
-        if !web(&tab.link.url) {
+    fn push_closed(recent: &mut Vec<(usize, library::SavedTab)>, index: usize, tab: &Tab) {
+        if !web(&tab.link.url) && service_page(&tab.link.url).is_none() {
             return;
         }
-        if self.closed.len() >= 24 {
-            self.closed.remove(0);
+        if recent.len() >= 24 {
+            recent.remove(0);
         }
-        self.closed.push((
+        recent.push((
             index,
             library::SavedTab {
-                link: tab.link,
+                link: tab.link.clone(),
                 zoom: tab.zoom,
                 pinned: tab.pinned,
                 muted: tab.muted,
             },
         ));
+    }
+    fn remember_closed(&mut self, index: usize, tab: Tab) {
+        Self::push_closed(&mut self.closed, index, &tab);
     }
     fn reopen(&mut self) -> bool {
         let Some((index, saved)) = self.closed.pop() else {
@@ -861,27 +998,9 @@ impl App {
         self.select(at);
         true
     }
+    #[cfg(test)]
     fn duplicates(&self, keep: usize) -> Vec<usize> {
-        let mut seen = std::collections::HashSet::new();
-        let protected = |i: usize, t: &Tab| {
-            i == keep
-                || t.pinned
-                || t.playing
-                || self.split.is_some_and(|s| s.contains(&t.id))
-                || self.downloads.iter().any(|d| d.tab == t.id && d.active())
-        };
-        for (i, t) in self.tabs.iter().enumerate() {
-            if protected(i, t) {
-                seen.insert(&t.link.url);
-            }
-        }
-        self.tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| {
-                (!protected(i, t) && web(&t.link.url) && !seen.insert(&t.link.url)).then_some(i)
-            })
-            .collect()
+        self.duplicate_review(self.tabs[keep].id).rows.into_iter().map(|row| row.position).collect()
     }
     fn bulk_close_targets(&self, keep: usize, right_only: bool) -> Vec<usize> {
         self.tabs
@@ -914,12 +1033,11 @@ impl App {
             t.last = Instant::now()
         }
         self.at = i;
-        self.page = None;
-        self.filter.clear();
-        self.scroll = 0;
+        self.reset_surface();
     }
     fn note(&mut self, s: &str) {
         self.removed = None;
+        self.bookmark_undo = None;
         self.notice = s.into();
         self.until = Instant::now() + Duration::from_secs(3)
     }
@@ -932,61 +1050,118 @@ impl App {
         }
     }
     fn checkpoint(&mut self) -> std::io::Result<()> {
+        self.checkpoint_window(false)
+    }
+    fn meaningful_window(&self) -> bool {
+        !self.private
+            && (self
+                .tabs
+                .iter()
+                .filter(|tab| tab.link.url.is_empty())
+                .take(2)
+                .count()
+                > 1
+                || self.tabs.iter().any(|tab| {
+                    web(&tab.link.url)
+                        || service_page(&tab.link.url).is_some()
+                        || (tab.link.url.is_empty()
+                            && (tab.pinned || tab.muted || tab.zoom != ZOOMS[self.prefs.v[19]]))
+                }))
+    }
+    fn mark_explicit_tab_close(&mut self) {
+        if !self.private && !self.meaningful_window() {
+            self.recovery_clear_pending = true;
+        }
+    }
+    fn checkpoint_on_exit(&mut self, last_tab_closed: bool) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if self.secondary && !self.recovery_copy && !last_tab_closed && self.meaningful_window() {
+            // If the original window has already closed, its OS sharing lock
+            // is gone and this meaningful window can become the last session.
+            // Never replace another live window's session, and never promote
+            // a fresh auxiliary window just for opening or autosaving it.
+            if let Some(lock) = win::restart::primary(&self.dir) {
+                self.primary = Some(lock);
+                self.secondary = false;
+            }
+        }
+        self.checkpoint_window(last_tab_closed)
+    }
+    fn checkpoint_window(&mut self, last_tab_closed: bool) -> std::io::Result<()> {
         if self.private {
             return Ok(());
         }
         #[cfg(windows)]
-        if self.secondary {
-            self.primary = win::restart::primary(&self.dir);
-            self.secondary = self.primary.is_none();
-            if self.secondary {
-                return self.persist();
-            }
+        let outside_primary = self.secondary || self.recovery_copy;
+        #[cfg(not(windows))]
+        let outside_primary = self.recovery_copy;
+        if outside_primary {
+            // A secondary window may save shared settings, but cannot
+            // replace the ordinary tab session while it has no lock.
+            return self.persist();
         }
         let mut snapshot = Prefs::default();
         snapshot.v = self.prefs.v;
-        self.capture_tabs(&mut snapshot, false);
+        self.capture_tabs(&mut snapshot, last_tab_closed);
+        let explicit_close =
+            last_tab_closed || (self.recovery_clear_pending && !self.meaningful_window());
         self.prefs.take_tabs(snapshot);
-        self.persist()
+        self.persist_with_tabs(Some(explicit_close))?;
+        self.recovery_clear_pending = false;
+        Ok(())
     }
-    fn capture_tabs(&self, p: &mut Prefs, force: bool) {
+    fn capture_tabs(&self, p: &mut Prefs, last_tab_closed: bool) {
         p.session.clear();
         p.tab_flags.clear();
         p.tab_zoom.clear();
         p.layout = None;
         p.selected = 0;
         p.recent.clear();
-        if force || p.v[1] == 1 {
-            if p.v[1] == 1 && p.v[14] != 0 {
-                p.recent = self.closed.clone();
+        if self.private {
+            return;
+        }
+        if p.v[14] != 0 {
+            p.recent = self.closed.clone();
+        }
+        if last_tab_closed {
+            // Ctrl+W on the only tab is not the same as closing the window.
+            // Don't reopen that site on launch; keep it in Ctrl+Shift+T.
+            if p.v[14] != 0 {
+                Self::push_closed(&mut p.recent, self.at, self.tab());
             }
-            let preserve_empty = force || self.tabs.iter().any(|t| web(&t.link.url));
-            let mut sides = [None; 2];
-            for (i, t) in self.tabs.iter().enumerate() {
-                if web(&t.link.url)
-                    || (preserve_empty
-                        && t.link.url.is_empty()
-                        && (force || i == self.at || t.pinned))
+            return;
+        }
+        let mut sides = [None; 2];
+        for (i, t) in self.tabs.iter().enumerate() {
+            if web(&t.link.url) || t.link.url.is_empty() || service_page(&t.link.url).is_some() {
+                if let Some(side) = self
+                    .split
+                    .and_then(|pair| pair.iter().position(|&id| id == t.id))
                 {
-                    if let Some(side) = self
-                        .split
-                        .and_then(|pair| pair.iter().position(|&id| id == t.id))
-                    {
-                        sides[side] = Some(p.session.len());
-                    }
-                    p.tab_zoom.push(t.zoom);
-                    if i == self.at {
-                        p.selected = p.session.len()
-                    }
-                    p.session.push(t.link.clone());
-                    p.tab_flags.push((t.pinned, t.muted));
+                    sides[side] = Some(p.session.len());
                 }
-            }
-            if let [Some(l), Some(r)] = sides {
-                if self.split.is_some_and(|pair| pair.contains(&self.tab().id)) {
-                    p.layout = Some(([l, r], self.ratio));
+                p.tab_zoom.push(t.zoom);
+                if i == self.at {
+                    p.selected = p.session.len()
                 }
+                p.session.push(t.link.clone());
+                p.tab_flags.push((t.pinned, t.muted));
             }
+        }
+        if let [Some(l), Some(r)] = sides {
+            if self.split.is_some_and(|pair| pair.contains(&self.tab().id))
+                || service_page(&self.tab().link.url).is_some()
+            {
+                p.layout = Some(([l, r], self.ratio));
+            }
+        }
+    }
+    fn startup_link(&mut self, url: &str, fresh: bool) {
+        let link = Link::new("Сайт", url);
+        if fresh && self.tabs.len() == 1 && self.home() && !self.tab().pinned {
+            self.tabs[self.at].link = link;
+        } else {
+            self.add(link, true);
         }
     }
     fn tab(&self) -> &Tab {
@@ -999,11 +1174,7 @@ impl App {
         (if self.full && self.page.is_none() && !self.home() {
             0
         } else {
-            if self.prefs.v[7] == 1 {
-                68
-            } else {
-                92
-            }
+            ui::chrome::metrics(self).bottom
         }) + if self.prefs.v[10] > 0 && !self.full {
             30
         } else {
@@ -1012,9 +1183,9 @@ impl App {
     }
     fn matching_tabs(&self) -> impl Iterator<Item = (usize, &Tab)> {
         self.tabs.iter().enumerate().filter(|(_, t)| {
-            self.filter.is_empty()
+            (!self.audible_only || (t.live && t.playing)) && (self.filter.is_empty()
                 || t.link.label.to_lowercase().contains(&self.filter)
-                || t.link.url.to_lowercase().contains(&self.filter)
+                || t.link.url.to_lowercase().contains(&self.filter))
         })
     }
     fn page_title(&self, page: usize) -> &'static str {
@@ -1026,14 +1197,160 @@ impl App {
             _ => PAGES[page],
         }
     }
+    fn bookmark_location(&self, wanted: usize) -> Option<bookmark_tree::Location> {
+        let mut index = self.prefs.stars.len();
+        let mut found = None;
+        bookmark_tree::visit(
+            &self.prefs.bookmark_tree,
+            &mut Vec::new(),
+            &mut |dir, position, e, _| {
+                if e.link().is_some() {
+                    if index == wanted {
+                        found = Some(bookmark_tree::Location {
+                            dir: dir.clone(),
+                            position,
+                        });
+                    }
+                    index += 1;
+                }
+            },
+        );
+        found
+    }
+    fn root_bookmark_route(&self, slot: RootBookmark) -> usize {
+        match slot {
+            RootBookmark::Flat(i) => i,
+            RootBookmark::Imported(position) => self.prefs.stars.len() +
+                bookmark_tree::links(&self.prefs.bookmark_tree[..position]).count(),
+        }
+    }
+    fn toggle_root_bookmark(&mut self, link: Link) {
+        if !web(&link.url) { return; }
+        match self.prefs.star(link) {
+            Some((slot, old)) => {
+                self.note("Закладка удалена из корня");
+                match slot {
+                    RootBookmark::Flat(i) => self.removed = Some((BOOK, i, old)),
+                    RootBookmark::Imported(position) => {
+                        self.bookmark_undo = Some((bookmark_tree::Location {
+                            dir: Vec::new(), position,
+                        }, old));
+                    }
+                }
+            }
+            None => self.note("Добавлено в корень закладок"),
+        }
+    }
+    fn link_at(&self, page: usize, i: usize) -> Option<&Link> {
+        match page {
+            BOOK => {
+                if let Some(l) = self.prefs.stars.get(i) {
+                    return Some(l);
+                }
+                let loc = self.bookmark_location(i)?;
+                bookmark_tree::children(&self.prefs.bookmark_tree, &loc.dir)?
+                    .get(loc.position)?
+                    .link()
+            }
+            ADD => self.prefs.pins.get(i),
+            _ => self.prefs.history.get(i),
+        }
+    }
+    fn bookmark_enter(&mut self, wanted: usize) -> bool {
+        let mut idx = 0;
+        let mut found = None;
+        bookmark_tree::visit(
+            &self.prefs.bookmark_tree,
+            &mut Vec::new(),
+            &mut |dir, _, row, ordinal| {
+                if let (Some((n, _)), Some(ordinal)) = (row.folder(), ordinal) {
+                    if idx == wanted {
+                        let mut d = dir.clone();
+                        d.push((n.to_owned(), ordinal));
+                        found = Some(d);
+                    }
+                    idx += 1;
+                }
+            },
+        );
+        if let Some(dir) = found {
+            self.bookmark_dir = dir;
+            self.scroll = 0;
+            self.filter.clear();
+            return true;
+        }
+        false
+    }
+    fn bookmark_rows(&self) -> Vec<(usize, &bookmark_tree::Entry, Option<&Link>, String)> {
+        let q = self.filter.trim();
+        let mut fi = 0;
+        let mut li = self.prefs.stars.len();
+        let mut out = Vec::new();
+        bookmark_tree::visit(
+            &self.prefs.bookmark_tree,
+            &mut Vec::new(),
+            &mut |dir, _, row, n| {
+                let index = if n.is_some() {
+                    let i = fi;
+                    fi += 1;
+                    i
+                } else {
+                    let i = li;
+                    li += 1;
+                    i
+                };
+                let path = || {
+                    dir.iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                };
+                let l = row.link();
+                let hit = if q.is_empty() {
+                    *dir == self.bookmark_dir
+                } else if let Some(l) = l {
+                    l.label.to_lowercase().contains(q)
+                        || l.url.to_lowercase().contains(q)
+                        || path().to_lowercase().contains(q)
+                } else {
+                    row.folder()
+                        .is_some_and(|(name, _)| name.to_lowercase().contains(q))
+                };
+                if hit {
+                    out.push((
+                        index,
+                        row,
+                        l,
+                        if q.is_empty() { String::new() } else { path() },
+                    ));
+                }
+            },
+        );
+        out
+    }
+    fn delete_folder_bookmark(&mut self, i: usize) {
+        let Some(loc) = self.bookmark_location(i) else {
+            return;
+        };
+        let Some(rows) = bookmark_tree::children_mut(&mut self.prefs.bookmark_tree, &loc.dir)
+        else {
+            return;
+        };
+        if let bookmark_tree::Entry::Bookmark(link) = rows.remove(loc.position) {
+            self.note("Закладка удалена");
+            self.bookmark_undo = Some((loc, link));
+        }
+    }
     fn listed_links(&self, page: usize) -> Vec<(usize, &Link)> {
         let list = if page == BOOK {
             &self.prefs.stars
         } else {
             &self.prefs.history
         };
+        let flat = !self.filter.trim().is_empty() || self.bookmark_dir.is_empty() || page != BOOK;
         let mut rows: Vec<_> = list
             .iter()
+            .filter(|_| flat)
             .enumerate()
             .filter(|(_, l)| {
                 self.filter.is_empty()
@@ -1041,6 +1358,13 @@ impl App {
                     || l.url.to_lowercase().contains(&self.filter)
             })
             .collect();
+        if page == BOOK {
+            rows.extend(
+                self.bookmark_rows()
+                    .into_iter()
+                    .filter_map(|(i, _, l, _)| l.map(|l| (i, l))),
+            );
+        }
         match self.link_sort[page - BOOK] {
             1 => rows.sort_by_cached_key(|(_, l)| l.label.to_lowercase()),
             2 => rows.sort_by_cached_key(|(_, l)| {
@@ -1054,8 +1378,60 @@ impl App {
         rows
     }
     fn store_bookmark(&mut self, link: Link) -> Result<(), &'static str> {
+        if self.bookmark_edit_stale {
+            return Err("Папки изменились в другом окне. Откройте закладку снова.")
+        }
         if !web(&link.url) {
             return Err("Проверьте адрес");
+        }
+        if let Some(dir) = self
+            .bookmark_target
+            .as_ref()
+            .map(|l| l.dir.clone())
+            .or_else(|| {
+                (!self.bookmark_dir.is_empty() && self.bookmark_edit.is_none())
+                    .then(|| self.bookmark_dir.clone())
+            })
+        {
+            let k = bookmark_import::key(&link.url).ok_or("Проверьте адрес")?;
+            if dir.is_empty()
+                && self
+                    .prefs
+                    .stars
+                    .iter()
+                    .any(|l| bookmark_import::key(&l.url).as_ref() == Some(&k))
+            {
+                return Err("Этот адрес уже есть в корне");
+            }
+            let full = bookmark_tree::count(&self.prefs.bookmark_tree)
+                .saturating_add(self.prefs.stars.len())
+                >= bookmark_tree::MAX_NODES;
+            let rows = bookmark_tree::children_mut(&mut self.prefs.bookmark_tree, &dir)
+                .ok_or("Папка не найдена")?;
+            let index = if let Some(old) = &self.bookmark_edit {
+                Some(
+                    rows.iter()
+                        .position(|e| e.link() == Some(old))
+                        .ok_or("Закладка была изменена или удалена")?,
+                )
+            } else {
+                None
+            };
+            if rows.iter().enumerate().any(|(i, e)| {
+                Some(i) != index
+                    && e.link().and_then(|l| bookmark_import::key(&l.url)).as_ref() == Some(&k)
+            }) {
+                return Err("Этот адрес уже есть в папке");
+            }
+            let entry = bookmark_tree::Entry::Bookmark(link);
+            if let Some(i) = index {
+                rows[i] = entry;
+            } else if !full {
+                rows.push(entry);
+            } else {
+                return Err("Достигнут лимит закладок");
+            }
+            return Ok(());
         }
         let index = match self.bookmark_edit.as_ref() {
             Some(old) => Some(
@@ -1067,12 +1443,20 @@ impl App {
             ),
             None => None,
         };
-        if self
-            .prefs
-            .stars
-            .iter()
-            .enumerate()
-            .any(|(i, v)| Some(i) != index && v.url == link.url)
+        if let Some(k) = bookmark_import::key(&link.url) {
+            if self
+                .prefs
+                .bookmark_tree
+                .iter()
+                .filter_map(bookmark_tree::Entry::link)
+                .any(|l| bookmark_import::key(&l.url).as_ref() == Some(&k))
+            {
+                return Err("Этот адрес уже есть в корне");
+            }
+        }
+        let canonical=bookmark_import::key(&link.url);
+        if self.prefs.stars.iter().enumerate().any(|(i,v)|Some(i)!=index &&
+                (v.url==link.url || canonical.is_some() && bookmark_import::key(&v.url)==canonical))
         {
             return Err("Этот адрес уже есть в закладках");
         }
@@ -1084,13 +1468,31 @@ impl App {
         Ok(())
     }
     fn restore_link(&mut self) {
+        if let Some((loc, link)) = self.bookmark_undo.take() {
+            let can_restore = !loc.dir.is_empty() || !self.prefs.is_star(&link.url);
+            if let Some(rows) = bookmark_tree::children_mut(&mut self.prefs.bookmark_tree, &loc.dir)
+            {
+                let k = bookmark_import::key(&link.url);
+                if can_restore && !rows.iter().filter_map(bookmark_tree::Entry::link)
+                    .any(|l| bookmark_import::key(&l.url) == k)
+                {
+                    rows.insert(
+                        loc.position.min(rows.len()),
+                        bookmark_tree::Entry::Bookmark(link),
+                    );
+                }
+            }
+            self.notice.clear();
+            return;
+        }
         if let Some((p, i, link)) = self.removed.take() {
+            let can_restore = p != BOOK || !self.prefs.is_star(&link.url);
             let list = if p == BOOK {
                 &mut self.prefs.stars
             } else {
                 &mut self.prefs.history
             };
-            if !list.iter().any(|e| e.url == link.url) {
+            if can_restore && !list.iter().any(|e| e.url == link.url) {
                 list.insert(i.min(list.len()), link);
                 if p == HIST {
                     list.truncate(500);
@@ -1099,9 +1501,25 @@ impl App {
             self.notice.clear();
         }
     }
+    fn refresh_downloads(&mut self) {
+        if !self.private && !self.dir.as_os_str().is_empty() {
+            self.downloads.retain(|e| e.state != downloads::State::Done);
+            self.downloads.extend(downloads::load(&self.dir, false));
+            self.downloads.sort_by_key(|e| std::cmp::Reverse(e.id));
+        }
+    }
     fn open_panel(&mut self, i: usize) {
+        if i >= PAGES.len() {
+            return;
+        }
+        self.organizer = None;
+        self.present(i);
+        self.bookmark_edit_stale = false;
         self.bookmark_edit = None;
+        self.bookmark_target = None;
         self.transfer_filter = 0;
+        self.audible_only = false;
+        self.finder_pick = None;
         self.customize = false;
         self.pin_drag = None;
         if matches!(i, READING | SETS) {
@@ -1110,67 +1528,30 @@ impl App {
             }
         }
         // Read disk only when opening the list so other windows see removals too.
-        if i == DOWNLOADS && !self.private && !self.dir.as_os_str().is_empty() {
-            self.downloads.retain(|e| e.state != downloads::State::Done);
-            self.downloads
-                .extend(downloads::load(&self.dir, self.private));
-            self.downloads.sort_by_key(|e| std::cmp::Reverse(e.id));
+        if i == DOWNLOADS {
+            self.refresh_downloads();
         }
         self.suggestions = Default::default();
         self.edit_pin = None;
         self.from = None;
+        self.setting_pick = None;
         self.page = Some(i);
         self.full = false;
         self.scroll = 0;
         self.filter.clear()
     }
 }
-fn export(list: &[Link]) -> String {
-    let esc = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('"', "&quot;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
-    let mut out=String::from("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n");
-    for l in list {
-        if web(&l.url) {
-            out += &format!("<DT><A HREF=\"{}\">{}</A>\n", esc(&l.url), esc(&l.label))
-        }
-    }
-    out += "</DL><p>";
-    out
-}
-fn import(list: &mut Vec<Link>, s: &str) -> usize {
-    let decode = |s: &str| {
-        s.replace("&quot;", "\"")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&")
-    };
-    let before = list.len();
-    for line in s.lines() {
-        let low = line.to_ascii_lowercase();
-        let Some(pos) = low.find("href=\"") else {
-            continue;
-        };
-        let Some((url, t)) = line[pos + 6..].split_once('"') else {
-            continue;
-        };
-        let url = decode(url);
-        if web(&url) && !list.iter().any(|l| l.url == url) {
-            let title = t
-                .split_once('>')
-                .and_then(|(_, s)| s.split('<').next())
-                .unwrap_or(&url);
-            list.push(Link::new(&decode(title), &url))
-        }
-        if list.len() >= 10000 {
-            break;
-        }
-    }
-    list.len() - before
-}
-
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod navigation_acceptance;
+
+#[cfg(test)]
+mod omnibox_acceptance;
+
+#[cfg(test)]
+mod game_integration_acceptance;
+
+#[cfg(test)]
+mod guide_integration_acceptance;

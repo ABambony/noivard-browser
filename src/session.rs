@@ -17,12 +17,43 @@ pub fn atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)
+        replace_synced(&temp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }
     result
+}
+// Publish the flushed temporary file in the same directory without a delete-then-rename gap.
+#[cfg(windows)]
+fn replace_synced(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    let wide = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 1 | 8) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+#[cfg(not(windows))]
+fn replace_synced(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)?;
+    let parent = to
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::File::open(parent)?.sync_all()
 }
 impl Prefs {
     pub fn take_tabs(&mut self, p: Self) {
@@ -45,7 +76,7 @@ impl App {
         self.checkpoint()?;
         let mut p = Prefs::default();
         p.v = self.prefs.v;
-        self.capture_tabs(&mut p, true);
+        self.capture_tabs(&mut p, false);
         let mut data = format!("NOIVARD4\nS\t1\nA\t{}\n", p.selected);
         p.encode_tabs(&mut data);
         data += "END\n";
@@ -73,7 +104,6 @@ impl App {
         }
         let mut startup = prefs.clone();
         startup.take_tabs(tabs);
-        startup.v[1] = 1;
         let mut a = Self::new(startup, false, dir);
         a.prefs = prefs.clone();
         a.baseline = prefs;

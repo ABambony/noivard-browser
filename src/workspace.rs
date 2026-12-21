@@ -5,7 +5,10 @@ impl App {
     // Match immutable tab IDs. Reordering or pinning must never pair different pages.
     pub fn pair(&self) -> Option<[usize; 2]> {
         let ids = self.split?;
-        if self.full || self.page.is_some() || !ids.contains(&self.tab().id) {
+        if self.full
+            || (self.page.is_some() && !self.service_overlay())
+            || !ids.contains(&self.tab().id)
+        {
             return None;
         }
         ids.iter()
@@ -24,7 +27,7 @@ impl App {
         }
     }
     pub fn rail(&self, w: i32) -> i32 {
-        if self.full || self.page.is_some() || self.prefs.v[VERTICAL] == 0 {
+        if self.full || self.prefs.v[VERTICAL] == 0 {
             0
         } else if self.rail_collapsed || w < 900 || (self.pair().is_some() && w < 1060) {
             54

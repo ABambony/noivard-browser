@@ -1,0 +1,160 @@
+# Dot-source only from the disposable Windows test. No production automation hooks.
+function Wait-ServiceState([scriptblock]$probe,[string]$description) {
+    $timeout=[Diagnostics.Stopwatch]::StartNew()
+    while ($timeout.Elapsed.TotalSeconds -lt 15) {
+        $result=& $probe
+        if ($result) {return $result}
+        Start-Sleep -Milliseconds 80
+    }
+    throw "Timed out waiting for $description"
+}
+function Wait-ServiceFlyout([IntPtr]$owner) {
+    Wait-ServiceState { $fly=[ServiceSmoke]::Flyout($owner); if($fly -ne [IntPtr]::Zero){$fly} } 'anchored downloads flyout'
+}
+function Wait-StablyClosedFlyout([IntPtr]$owner) {
+    $null=Wait-ServiceState { [ServiceSmoke]::Flyout($owner) -eq [IntPtr]::Zero } 'closed downloads flyout'
+    # A queued arrow command can reopen the popup with a new HWND after destroy.
+    for($i=0;$i -lt 8;$i++) {
+        Start-Sleep -Milliseconds 50
+        if([ServiceSmoke]::Flyout($owner) -ne [IntPtr]::Zero){throw 'Downloads reopened after dismissal'}
+    }
+}
+function Invoke-ServiceSmoke([string]$executable,[string]$prefsFile,[string]$wwwDir,[string]$url) {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:OS -ne 'Windows_NT') {throw 'Requires disposable interactive Windows runner'}
+    $saved=[IO.File]::ReadAllBytes($prefsFile)
+    $prefs=[IO.File]::ReadAllText($prefsFile)
+    if (!$prefs.Contains("O`t49`t0`n")) {throw 'Overlay preference must ship off by default'}
+    # Only the confirmation on multi-tab window close is disabled in the fixture.
+    $page=$null
+    $shell=New-Object -ComObject WScript.Shell
+    function CurrentOwner {
+        $page.Refresh()
+        if ($page.HasExited) {throw "Browser exited with $($page.ExitCode)"}
+        $window=$page.MainWindowHandle
+        if ($window -eq [IntPtr]::Zero) {throw 'Owner not found'}
+        return $window
+    }
+    function SendToBrowser([IntPtr]$owner,[string]$keys) {
+        if (![ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner)) {throw 'Refusing keys: browser is not foreground'}
+        $shell.SendKeys($keys)
+    }
+    function WaitOwnerTitle([IntPtr]$owner,[string]$pattern) {
+        Wait-ServiceState { $s=[ServiceSmoke]::Title($owner); if($s -like $pattern){$s} } "owner title: $pattern"
+    }
+    function StopClean {
+        if (!$page.CloseMainWindow() -or !$page.WaitForExit(12000) -or $page.ExitCode -ne 0) {throw 'Graceful close failed'}
+    }
+    $cardClass='NOIVARDServiceWindow'
+    try {
+        [IO.File]::WriteAllText($prefsFile,$prefs.Replace("O`t27`t1`n","O`t27`t0`n"))
+        # Each document has its own nonpersisted nonce; typed text also lives only in this DOM.
+        # A recreated or navigated WebView cannot pass by showing the old saved title.
+        @'
+<!doctype html><meta charset="utf-8"><style>html,body,input{box-sizing:border-box;width:100%;height:100%;margin:0}input{background:#dfaa74;color:#141414}</style>
+<input id="q" aria-label="probe"><script>
+const input=document.querySelector('#q'), id=crypto.randomUUID();
+function show(){document.title='Surface-'+id+'-'+input.value}
+input.addEventListener('input',show); show()
+</script>
+'@ | Set-Content -LiteralPath (Join-Path $wwwDir 'service-probe.html') -Encoding utf8
+        $page=Start-Process $executable -ArgumentList '--new-window',$url -PassThru
+        Wait-Title $page 'Surface-*'
+        $owner=CurrentOwner
+        $null=$shell.AppActivate($page.Id)
+        $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner) } 'foreground browser'
+        [ServiceSmoke]::ClickLivePage($owner)
+        SendToBrowser $owner 'alpha'
+        $null=WaitOwnerTitle $owner 'Surface-*-alpha — NOIVARD'
+        SendToBrowser $owner '^,'
+        $null=WaitOwnerTitle $owner 'Основные — NOIVARD'
+        if ([ServiceSmoke]::Child($owner,$cardClass,$null) -ne [IntPtr]::Zero) {throw 'Default unexpectedly opened overlay'}
+        # Prove this is a real extra tab and survives session storage, not a title change on the old tab.
+        StopClean
+        $rows=[IO.File]::ReadAllLines($prefsFile)
+        $tabs=@($rows | Where-Object {$_ -cmatch '^(?:[TU]\t|N$)'})
+        if ($rows -cnotcontains "A`t1" -or $tabs.Count -ne 2 -or !$tabs[0].EndsWith("`t$url") -or $tabs[1] -cne "U`tnoivard://settings") {
+            throw "Settings did not persist alongside the originating tab: $($tabs -join '; ')"
+        }
+        $page=Start-Process $executable -PassThru
+        Wait-Title $page 'Основные — NOIVARD'
+        $owner=CurrentOwner
+        $null=$shell.AppActivate($page.Id)
+        $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner) } 'foreground browser'
+        [ServiceSmoke]::SetOptIn($owner)
+        # Wait for the renderer to update filter results before pressing the first (and only) match.
+        Start-Sleep -Milliseconds 450
+        [ServiceSmoke]::SelectFirstSettingsResult($owner)
+        $null=Wait-ServiceState { [IO.File]::ReadAllText($prefsFile).Contains("O`t49`t1`n") } 'persisted opt-in'
+        SendToBrowser $owner '^w'
+        $prior=WaitOwnerTitle $owner 'Surface-*- — NOIVARD'
+        # Restart after closing Settings: opt-in is rewritten by the app and then reloaded from disk.
+        StopClean
+        $page=Start-Process $executable -PassThru
+        Wait-Title $page 'Surface-*- — NOIVARD' $prior
+        $owner=CurrentOwner
+        $null=$shell.AppActivate($page.Id)
+        $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner) } 'foreground browser'
+        [ServiceSmoke]::ClickLivePage($owner)
+        SendToBrowser $owner 'live'
+        $before=WaitOwnerTitle $owner 'Surface-*-live — NOIVARD'
+        SendToBrowser $owner '^,'
+        $card=Wait-ServiceState {
+            $h=[ServiceSmoke]::Child($owner,$cardClass,'Служебное окно NOIVARD')
+            if ($h -ne [IntPtr]::Zero) {$h}
+        } 'visible Settings overlay'
+        [ServiceSmoke]::AssertCardAndWeb($owner,$card)
+        SendToBrowser $owner '{ESC}'
+        $null=Wait-ServiceState { [ServiceSmoke]::Child($owner,$cardClass,$null) -eq [IntPtr]::Zero } 'dismissed overlay'
+        $null=WaitOwnerTitle $owner $before
+        # Do not click or refocus the web page: Escape must return focus to the same DOM.
+        SendToBrowser $owner 'again'
+        $after=$before.Replace('live —','liveagain —')
+        $null=WaitOwnerTitle $owner $after
+        [ServiceSmoke]::ClickDownloadsArrow($owner)
+        $fly=Wait-ServiceFlyout $owner
+        [ServiceSmoke]::AssertRoundedFlyout($owner,$fly)
+        $edgeProbe=[ServiceSmoke]::SampleDownloadEdge($owner,$fly)
+        if ([ServiceSmoke]::Title($owner) -cne $after) {throw 'Download button replaced active page'}
+        # Click the same physical point again with the popup active. A posted down/up
+        # skips WM_MOUSEACTIVATE/WM_ACTIVATE ordering and cannot catch immediate reopen.
+        [ServiceSmoke]::ClickDownloadsArrow($owner)
+        Wait-StablyClosedFlyout $owner
+        [ServiceSmoke]::VerifyDownloadEdgeAfterClose($owner,$edgeProbe)
+        # Same DOM nonce and continuous typed text prove keyboard focus returned, not just the title.
+        SendToBrowser $owner 'arrow'
+        $after=$after.Replace('liveagain —','liveagainarrow —')
+        $null=WaitOwnerTitle $owner $after
+        [ServiceSmoke]::ClickDownloadsArrow($owner)
+        $fly=Wait-ServiceFlyout $owner
+        SendToBrowser $owner '{ESC}'
+        Wait-StablyClosedFlyout $owner
+        SendToBrowser $owner 'escape'
+        $after=$after.Replace('liveagainarrow —','liveagainarrowescape —')
+        $null=WaitOwnerTitle $owner $after
+        SendToBrowser $owner '^j'
+        $fly=Wait-ServiceFlyout $owner
+        SendToBrowser $owner '^j'
+        Wait-StablyClosedFlyout $owner
+        [ServiceSmoke]::ClickDownloadsArrow($owner)
+        $fly=Wait-ServiceFlyout $owner
+        # Real outside click on the same local WebView must dismiss without navigation.
+        [ServiceSmoke]::ClickLivePage($owner)
+        Wait-StablyClosedFlyout $owner
+        $null=WaitOwnerTitle $owner $after
+        [ServiceSmoke]::ClickDownloadsArrow($owner)
+        $fly=Wait-ServiceFlyout $owner
+        [ServiceSmoke]::AllDownloads($fly)
+        $null=WaitOwnerTitle $owner 'Загрузки*'
+        if ([ServiceSmoke]::Child($owner,$cardClass,$null) -ne [IntPtr]::Zero) {throw 'All downloads opened as an overlay'}
+        StopClean
+        $rows=[IO.File]::ReadAllLines($prefsFile)
+        $tabs=@($rows | Where-Object {$_ -cmatch '^(?:[TU]\t|N$)'})
+        if ($rows -cnotcontains "A`t1" -or $tabs.Count -ne 2 -or !$tabs[0].EndsWith("`t$url") -or $tabs[1] -cne "U`tnoivard://downloads") {
+            throw 'Overlay or flyout polluted the tab list, or All downloads did not create a real tab'
+        }
+        Write-Host 'Verified service tabs, persisted opt-in, live WebView focus and explicit full Downloads tab'
+    } finally {
+        if ($null -ne $page -and !$page.HasExited) {$page.Kill();$null=$page.WaitForExit(10000)}
+        [IO.File]::WriteAllBytes($prefsFile,$saved)
+    }
+}

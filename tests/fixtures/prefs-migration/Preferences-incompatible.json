@@ -1,0 +1,10 @@
+{
+  "bookmark_bar": {"show_on_all_tabs": 1},
+  "browser": {"show_home_button": "true", "theme": {"color_scheme2": 0}},
+  "download": {"prompt_for_download": "false", "default_directory": "C:\\Fixture\\keep-ignored"},
+  "homepage_is_newtabpage": false,
+  "homepage": "https://user:private-token@example.com/",
+  "bookmark_bar.show_on_all_tabs": true,
+  "extensions": {"ui": {"developer_mode": true}},
+  "profile": {"password_manager_enabled": true}
+}

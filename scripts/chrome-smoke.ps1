@@ -6,6 +6,7 @@ if ((Test-Path $dir) -or (Test-Path $profileDir)) { throw 'Requires clean instal
 $task=Start-Process (Resolve-Path dist/NOIVARD-Setup.exe) -ArgumentList '/S' -Wait -PassThru
 if ($task.ExitCode -ne 0) { throw 'Setup failed' }
 Add-Type -AssemblyName System.Drawing
+Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs')
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -14,10 +15,17 @@ public class ChromeWindow {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+ [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h,out Rect r);
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,string text);
+ [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
+ [DllImport("user32.dll")] static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Rect rect,uint count);
+ public static int EditTop(IntPtr h,int id) {
+   Rect r; if(!GetWindowRect(GetDlgItem(h,id),out r)) throw new Exception("Missing edit rectangle");
+   MapWindowPoints(IntPtr.Zero,h,ref r,2); return (int)Math.Round(r.y*96.0/GetDpiForWindow(h));
+ }
  public static void Filter(IntPtr h,string text) {
    var field=GetDlgItem(h,102);
    if(field==IntPtr.Zero)throw new Exception("Missing search field");
@@ -28,6 +36,12 @@ public class ChromeWindow {
   double s=GetDpiForWindow(h)/96.0;
   IntPtr p=(IntPtr)(((int)(y*s)<<16)|(int)(x*s));
   PostMessage(h,0x201,(IntPtr)1,p);PostMessage(h,0x202,IntPtr.Zero,p);
+ }
+ public static void CloseSecondTab(IntPtr h,int width) {
+  int tabWidth=Math.Min(245,(width-286)/2);
+  double s=GetDpiForWindow(h)/96.0;
+  IntPtr pt=(IntPtr)(((int)(22*s)<<16)|(int)((48+tabWidth*1.5)*s));
+  PostMessage(h,0x207,(IntPtr)16,pt);PostMessage(h,0x208,IntPtr.Zero,pt);
  }
  public static void Key(IntPtr h,int key){PostMessage(h,0x100,(IntPtr)key,IntPtr.Zero);}
 }
@@ -64,6 +78,27 @@ function Open-Browser {
  }
  throw 'Browser window not found'
 }
+# Send Escape to the owner, not directly to the menu: the real modal loop
+# must route the key, dismiss without invoking the highlighted item, and leave
+# the browser usable. Test window state, not animation timings or pixel colors.
+function Assert-MenuCancel($process,$owner,$popup,$name) {
+ $process.Refresh()
+ $title=$process.MainWindowTitle
+ Save-Chrome $owner $name
+ [ChromeWindow]::Key($owner,35) # End: highlight Exit
+ [ChromeWindow]::Key($owner,27) # Escape: cancel, never activate Exit
+ for($i=0;$i -lt 60 -and [ChromeWindow]::IsWindow($popup);$i++){
+  Start-Sleep -Milliseconds 50
+ }
+ if([ChromeWindow]::IsWindow($popup)){throw "Escape did not dismiss menu ($name)"}
+ $process.Refresh()
+ if($process.HasExited -or $process.MainWindowHandle -ne $owner -or $process.MainWindowTitle -ne $title){
+  throw "Menu cancellation changed the active window or title ($name)"
+ }
+ if(([ChromeWindow]::Style($owner,-16).ToInt64() -band 0x00c00000) -ne 0){throw "System caption returned after Escape ($name)"}
+}
+$studioCandidate=Test-Path -LiteralPath (Join-Path $dir 'filters/easylist.txt')
+if($env:EXPECTED_SOURCE -and !$studioCandidate){ throw 'Candidate installer lacks filter data' }
 $p=Open-Browser
 try {
  Start-Sleep -Milliseconds 800
@@ -72,11 +107,15 @@ try {
  [ChromeWindow+Rect]$r=New-Object ChromeWindow+Rect
  [void][ChromeWindow]::GetClientRect($window,[ref]$r)
  $width=[int]($r.w*96/[ChromeWindow]::GetDpiForWindow($window))
- [ChromeWindow]::Click($window,($width-27),67)
+ [ChromeWindow]::Click($window,($width-27),([ChromeWindow]::EditTop($window,101)+9))
  $popup=Wait-Popup
  if(([ChromeWindow]::Style($window,-16).ToInt64() -band 0x00c00000) -ne 0){throw 'System caption covers tabs'}
  if(([ChromeWindow]::Style($popup,-20).ToInt64() -band 0x08000000) -eq 0){throw 'Popup can steal activation'}
  Save-Chrome $popup '10-browser-menu'
+ Assert-MenuCancel $p $window $popup '10-owner-during-menu'
+ # Reopen through the same control. Dismissal must leave it clickable.
+ [ChromeWindow]::Click($window,($width-27),([ChromeWindow]::EditTop($window,101)+9))
+ $popup=Wait-Popup
  # End reaches Exit even on short screens, then three up goes to Settings.
  [ChromeWindow]::Key($popup,35)
  1..3 | ForEach-Object {[ChromeWindow]::Key($popup,38)}
@@ -85,11 +124,18 @@ try {
  $p.Refresh()
  if($p.MainWindowTitle -notlike 'Основные*'){throw "Menu navigation failed $($p.MainWindowTitle)"}
  Save-Chrome $window '11-settings'
- $side=if($width -lt 830){184}else{216}
- $bw=[Math]::Min(820,$width-$side-58)
- $bx=$side+[int](($width-$side-$bw)/2)
- # First settings selector, after heading, description and search.
- [ChromeWindow]::Click($window,($bx+$bw-80),283)
+ # Use the actual visible search field and first exact result, independent of sidebar width.
+ if($studioCandidate){
+  [ChromeWindow]::Filter($window,'Поисковая система')
+  Start-Sleep -Milliseconds 350
+  [ServiceSmoke]::SelectFirstSettingsResult($window)
+ }else{
+  # Keep manual verification of an older published installer working.
+  $side=if($width -lt 830){184}else{216}
+  $bw=[Math]::Min(820,$width-$side-58)
+  $bx=$side+[int](($width-$side-$bw)/2)
+  [ChromeWindow]::Click($window,($bx+$bw-80),([ChromeWindow]::EditTop($window,102)+80))
+ }
  $popup=Wait-Popup
  Save-Chrome $popup '12-selector'
  [ChromeWindow]::Key($popup,40)
@@ -98,18 +144,39 @@ try {
  [ChromeWindow]::Filter($window,'Кнопка загрузок')
  Start-Sleep -Milliseconds 350
  Save-Chrome $window '12-toolbar-setting'
- [ChromeWindow]::Click($window,($bx+$bw-30),283)
+ if($studioCandidate){[ServiceSmoke]::SelectFirstSettingsResult($window)}
+ else{[ChromeWindow]::Click($window,($bx+$bw-30),([ChromeWindow]::EditTop($window,102)+80))}
  Start-Sleep -Milliseconds 250
- if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close failed'}
  $prefs=Join-Path $profileDir profile.txt
+ # Settings is now a real tab. Close it before WM_CLOSE; keep the default
+ # multiple-tab confirmation enabled for this otherwise unmodified user.
+ if ([IO.File]::ReadAllText($prefs).Contains("O`t49`t0`n")) {
+  [ChromeWindow]::CloseSecondTab($window,$width)
+  for($i=0;$i -lt 75;$i++){
+   $p.Refresh()
+   if ($p.MainWindowTitle -eq 'Новая вкладка — NOIVARD') {break}
+   Start-Sleep -Milliseconds 80
+  }
+  if ($p.MainWindowTitle -ne 'Новая вкладка — NOIVARD') {throw 'Closing Settings did not leave original tab'}
+ }
+ if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close failed'}
  if(![IO.File]::ReadAllText($prefs).Contains("O`t0`t1`n")){throw 'Selector did not apply search engine'}
  if(![IO.File]::ReadAllText($prefs).Contains("O`t36`t0`n")){throw 'Toolbar switch did not hide Downloads'}
  $text=[IO.File]::ReadAllText($prefs)
  foreach($i in 32..38){$text=$text.Replace("O`t$i`t1`n","O`t$i`t0`n")}
+ # Exercise the same key path with the application's motion preference off.
+ if(!$text.Contains("O`t39`t1`n")){throw 'Expected default animation preference'}
+ $text=$text.Replace("O`t39`t1`n","O`t39`t0`n")
  [IO.File]::WriteAllText($prefs,$text)
  $p=Open-Browser
  Start-Sleep -Milliseconds 400
- Save-Chrome $p.MainWindowHandle '13-hidden-buttons'
+ $window=$p.MainWindowHandle
+ Save-Chrome $window '13-hidden-buttons'
+ if(![ChromeWindow]::GetClientRect($window,[ref]$r)){throw 'No rectangle after restart'}
+ $width=[int]($r.w*96/[ChromeWindow]::GetDpiForWindow($window))
+ [ChromeWindow]::Click($window,($width-27),([ChromeWindow]::EditTop($window,101)+9))
+ $popup=Wait-Popup
+ Assert-MenuCancel $p $window $popup '13-motion-off-owner-during-menu'
  if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close after visibility check failed'}
 } finally {if(!$p.HasExited){$p.Kill()}}
 # Exercise the same silent handoff as Pending::launch. Use a disposable

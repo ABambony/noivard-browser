@@ -6,6 +6,7 @@ use crate::motion::{ease, mix};
 thread_local! {
     pub static ANIMATE:Cell<bool>=const{Cell::new(true)};
     pub static LIGHT: Cell<bool> = const {Cell::new(false)};
+    static PALETTE:Cell<crate::studio_theme::Palette> = Cell::new(crate::studio_theme::for_mode(false,2,false));
 }
 #[link(name = "user32")]
 extern "system" {
@@ -23,11 +24,15 @@ extern "system" {
         flags: u32,
     ) -> i32;
 }
+pub(super) fn sync_theme(a: &App) {
+    LIGHT.with(|v| v.set(a.prefs.v[5] == 1));
+    PALETTE.with(|v| v.set(crate::studio_theme::for_app(a)));
+}
 const PAD: i32 = 14;
 const EDGE: i32 = PAD + 8;
 #[derive(Clone)]
 pub(crate) struct Entry {
-    pub url: Option<String>,
+    suggestion: Option<suggestions::Suggestion>,
     pub label: String,
     pub key: String,
     pub enabled: bool,
@@ -40,7 +45,7 @@ impl Entry {
     pub fn new(text: &str, i: i32) -> Self {
         let (label, key) = text.split_once('\t').unwrap_or((text, ""));
         Self {
-            url: None,
+            suggestion: None,
             label: label.into(),
             key: key.into(),
             enabled: !label.is_empty(),
@@ -54,6 +59,16 @@ impl Entry {
         use icons::*;
         if self.checked {
             return DONE;
+        }
+        match self.name.as_str() {
+            "browser:game-mode" => return SPEED,
+            "browser:translate" => return DOCUMENT,
+            "file:folder" => return FOLDER,
+            "file:remove" => return CLOSE,
+            "file:pause" => return PAUSE,
+            "file:resume" => return PLAY,
+            "file:cancel" => return CLOSE,
+            _ => {}
         }
         let t = if self.name.is_empty() {
             self.label.to_lowercase()
@@ -102,9 +117,12 @@ impl Entry {
     }
 }
 struct Popup {
-    suggest: bool,
+    suggest: Option<SuggestField>,
+    pointer: Option<usize>,
+    pressed: Option<(usize, suggestions::Suggestion, bool)>,
     items: Vec<Entry>,
     selector: bool,
+    file: bool,
     hot: usize,
     first: usize,
     answer: i32,
@@ -113,13 +131,13 @@ struct Popup {
     height: i32,
     rh: i32,
     light: bool,
+    theme: crate::studio_theme::Palette,
     animate: bool,
     opened: Instant,
     changed: Instant,
     old: Option<usize>,
     at: Point,
     frame: Surface,
-    large: Surface,
     grab: Option<i32>,
     dirty: bool,
 }
@@ -189,6 +207,10 @@ impl Popup {
             .find(|&(i, t, r)| y >= t && y < t + r && self.items[i].enabled)
             .map(|v| v.0)
     }
+    fn suggestion_hit(&self, x: i32, y: i32) -> Option<usize> {
+        let right = self.width - EDGE - if self.max_first() > 0 { 6 } else { 0 };
+        (x >= EDGE && x < right).then(|| self.hit(x, y)).flatten()
+    }
     fn scroll(&mut self, i: usize) {
         self.first = i.min(self.max_first());
         self.dirty = true;
@@ -213,11 +235,9 @@ impl Popup {
         )
     }
     fn paint(&self) -> Vec<Item> {
-        let (bg, fg, dim, hover, border, accent) = if self.light {
-            (0xffffff, 0x1e2532, 0x5e6779, 0xeef1fb, 0xdadee8, 0x334fc3)
-        } else {
-            (0x242630, 0xf4f5fc, 0xb8bece, 0x393d4d, 0x434652, 0xb1c2ff)
-        };
+        let t = self.theme;
+        let (bg, fg, dim, hover, border, accent) =
+            (t.panel, t.text, t.soft, t.hover, t.line, t.accent);
         let w = self.width;
         let h = self.height;
         let mut out = vec![
@@ -247,15 +267,18 @@ impl Popup {
             } else {
                 0.
             };
+            if let Some(suggestion) = &item.suggestion {
+                ui::suggestion_row(
+                    &mut out, [EDGE, y, w - 2 * EDGE - shift, rh],
+                    suggestion, t, hot, self.pointer == Some(i),
+                );
+                continue;
+            }
             let warn = item.label.starts_with("Удалить")
                 || item.label.starts_with("Закрыть")
                 || item.label == "Выход";
             let tint = if warn && hot > 0. {
-                if self.light {
-                    0xb43744
-                } else {
-                    0xff9eaa
-                }
+                self.theme.danger
             } else {
                 accent
             };
@@ -281,60 +304,6 @@ impl Popup {
                 fg
             };
             let mid = y + rh / 2;
-            if let Some(url) = &item.url {
-                let x = EDGE + 45;
-                let sw = if w > 460 { 110 } else { 0 };
-                let label_width = w - x - EDGE - sw - 8;
-                let icon = match item.key.as_str() {
-                    "Вкладка" => icons::STACK,
-                    "Закладка" => icons::BOOKMARK,
-                    "История" => icons::HISTORY,
-                    _ => icons::GLOBE,
-                };
-                if let Some(name) = ui::site_icon(url) {
-                    out.push(Item::Image([EDGE + 14, mid - 9, 18, 18], name));
-                } else {
-                    out.push(Item::Glyph([EDGE + 13, mid - 10, 20, 20], icon, dim));
-                }
-                out.push(Item::Text(
-                    [x, y + 4, label_width, 22],
-                    item.label.clone(),
-                    14,
-                    500,
-                    fg,
-                    false,
-                ));
-                out.push(Item::Text(
-                    [x, y + 25, label_width, 19],
-                    clean(url),
-                    12,
-                    400,
-                    dim,
-                    false,
-                ));
-                if sw > 0 {
-                    let link = if item.key == "Вкладка" {
-                        "Перейти"
-                    } else {
-                        item.key.as_str()
-                    };
-                    let right = w - EDGE - sw;
-                    out.push(Item::Box(
-                        [right + 12, mid - 12, 86, 24],
-                        12,
-                        mix(bg, accent, 0.11 + 0.1 * hot),
-                    ));
-                    out.push(Item::Text(
-                        [right + 12, mid - 12, 86, 24],
-                        link.into(),
-                        12,
-                        500,
-                        accent,
-                        true,
-                    ));
-                }
-                continue;
-            }
             if !self.selector || item.checked {
                 out.push(Item::Glyph(
                     [EDGE + 11, mid - 9, 18, 18],
@@ -363,7 +332,13 @@ impl Popup {
                 [x, y, right - x - keyw - 4, rh],
                 item.label.clone(),
                 14,
-                if item.checked { 600 } else { 400 },
+                if item.checked {
+                    600
+                } else if self.file {
+                    500
+                } else {
+                    400
+                },
                 col,
                 false,
             ));
@@ -391,7 +366,36 @@ impl Popup {
         out
     }
     unsafe fn rasterize(&mut self) {
-        self.frame.render(&self.paint(), &mut self.large);
+        let items = self.paint();
+        if self.file {
+            // Transfer commands use the same grayscale, grid-fitted font as the
+            // visible list. Draw into the opaque panel at its exact target DPI.
+            let (texts, shapes): (Vec<_>, Vec<_>) =
+                items.into_iter().partition(|i| matches!(i, Item::Text(..)));
+            self.frame.render_opaque(&shapes);
+            for item in texts {
+                if let Item::Text([x, y, w, h], v, size, weight, col, center) = item {
+                    download_type::label(
+                        self.frame.dc,
+                        Rect {
+                            l: px(x),
+                            t: px(y),
+                            r: px(x + w),
+                            b: px(y + h),
+                        },
+                        &v,
+                        download_type::font(size, weight),
+                        col,
+                        center,
+                    );
+                }
+            }
+            for c in self.frame.pixels() {
+                *c |= 0xff000000;
+            }
+        } else {
+            self.frame.render_opaque(&items);
+        }
         let (w, h) = (self.frame.width, self.frame.height);
         let pad = px(PAD);
         let r = px(15) as f32;
@@ -440,7 +444,9 @@ impl Popup {
         }
         let at = Point {
             x: self.at.x,
-            y: self.at.y - ((1. - t) * 9.).round() as i32,
+            // Menus may glide in. Suggestions stay on the exact hit target,
+            // especially when the popup has been placed above the edit.
+            y: self.at.y - if self.suggest.is_none() { ((1. - t) * 9.).round() as i32 } else { 0 },
         };
         let size = Point {
             x: self.frame.width,
@@ -472,21 +478,48 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
     }
     let p = &mut *ptr;
     let (x, y) = (dp(l as i16 as i32), dp((l >> 16) as i16 as i32));
-    if p.suggest {
+    if let Some(field) = p.suggest {
         match m {
             0x100 | 0x102 => return 0,
             0x21 => return 3, // MA_NOACTIVATE. The edit keeps its caret.
+            0x200 | 0x2a3 => {
+                let next = if m == 0x200 { p.suggestion_hit(x, y) } else { None };
+                if m == 0x200 {
+                    let mut track = Track { size: size_of::<Track>() as u32, flags: 2, window: h, time: 0 };
+                    TrackMouseEvent(&mut track);
+                }
+                if m == 0x2a3 { p.pressed = None; }
+                if p.pointer != next {
+                    p.pointer = next;
+                    p.dirty = true;
+                    p.present(h);
+                }
+                return 0;
+            }
             0x201 | 0x207 => {
-                if let Some(i) = p.hit(x, y) {
-                    if m == 0x201 {
-                        signal(Event::Key(Act::Suggest(i)));
-                    } else if let Some(url) = &p.items[i].url {
-                        signal(Event::Open(url.clone(), false));
+                p.pressed = p.suggestion_hit(x, y).and_then(|i| {
+                    p.items[i].suggestion.clone().map(|choice| (i, choice, m == 0x207))
+                });
+                return 0;
+            }
+            0x202 | 0x208 => {
+                if let Some((i, choice, background)) = p.pressed.take() {
+                    if background == (m == 0x208) && p.suggestion_hit(x, y) == Some(i)
+                        && p.items[i].suggestion.as_ref() == Some(&choice)
+                    {
+                        signal(Event::PickSuggestion(field, i, choice, background));
                     }
                 }
                 return 0;
             }
-            0x202 | 0x204 | 0x205 | 8 | 0x215 => return 0,
+            0x20a => {
+                let delta = (w >> 16) as i16;
+                if delta != 0 {
+                    signal(Event::SuggestionWheel(field, if delta < 0 { 1 } else { -1 }));
+                }
+                return 0;
+            }
+            0x204 | 0x205 | 8 | 0x215 => { p.pressed = None; return 0; },
             _ => {}
         }
     }
@@ -633,7 +666,49 @@ pub(super) unsafe fn tree(owner: H, items: &[Entry], at: Point) -> i32 {
     }
     -1
 }
+pub(super) unsafe fn file_actions(
+    owner: H,
+    choices: &[(downloads::Command, &str)],
+    button: Rect,
+) -> i32 {
+    use downloads::Command::*;
+    let items = choices
+        .iter()
+        .enumerate()
+        .map(|(i, (cmd, label))| {
+            let mut e = Entry::new(label, i as i32);
+            e.name = match cmd {
+                Reveal => "file:folder",
+                Pause => "file:pause",
+                Resume => "file:resume",
+                Cancel => "file:cancel",
+                Forget | Clear => "file:remove",
+            }
+            .into();
+            e
+        })
+        .collect();
+    run_mode(
+        owner,
+        items,
+        None,
+        Point {
+            x: button.r,
+            y: button.b,
+        },
+        Some(button),
+    )
+}
 unsafe fn run(owner: H, items: Vec<Entry>, selected: Option<usize>, at: Point) -> i32 {
+    run_mode(owner, items, selected, at, None)
+}
+unsafe fn run_mode(
+    owner: H,
+    items: Vec<Entry>,
+    selected: Option<usize>,
+    at: Point,
+    file_anchor: Option<Rect>,
+) -> i32 {
     if !items.iter().any(|v| v.enabled) {
         return -1;
     }
@@ -658,13 +733,24 @@ unsafe fn run(owner: H, items: Vec<Entry>, selected: Option<usize>, at: Point) -
         .map(|v| v.label.chars().count() * 8 + v.key.chars().count() * 7)
         .max()
         .unwrap_or(0);
-    let width = ((longest as i32 + 84).clamp(if selected.is_some() { 232 } else { 300 }, 460)
-        + PAD * 2)
-        .min(dp(work.r - work.l));
+    let natural_width = if file_anchor.is_some() {
+        // Content, icon, gutters and hover inset; never a fixed 300-DIP menu.
+        (items
+            .iter()
+            .map(|v| download_type::width(&v.label))
+            .max()
+            .unwrap_or(0)
+            + 70)
+            .clamp(176, 268)
+    } else {
+        (longest as i32 + 84).clamp(if selected.is_some() { 232 } else { 300 }, 460)
+    };
+    let width = (natural_width + PAD * 2).min(dp(work.r - work.l));
     let available = dp(work.b - work.t);
     let separators = items.iter().filter(|s| s.label.is_empty()).count() as i32;
     let rows = items.len() as i32 - separators;
-    let rh = ((available - EDGE * 2 - separators * 11) / rows.max(1)).clamp(31, 36);
+    let rh = ((available - EDGE * 2 - separators * 11) / rows.max(1))
+        .clamp(31, if file_anchor.is_some() { 34 } else { 36 });
     let height = (rows * rh + separators * 11 + EDGE * 2).min(available);
     if height < rh + 2 * EDGE || width < 120 {
         return -1;
@@ -672,18 +758,32 @@ unsafe fn run(owner: H, items: Vec<Entry>, selected: Option<usize>, at: Point) -
     let Some(frame) = Surface::new(px(width), px(height)) else {
         return -1;
     };
-    let Some(large) = Surface::new(px(width) * 2, px(height) * 2) else {
-        return -1;
+    let (left, top) = if let Some(btn) = file_anchor {
+        // Align the painted edge, not the transparent margin, to the ellipsis.
+        let below = btn.b + px(4) - px(PAD);
+        (
+            btn.r - px(width) + px(PAD),
+            if below + px(height) <= work.b {
+                below
+            } else {
+                btn.t - px(4) - px(height) + px(PAD)
+            },
+        )
+    } else {
+        (at.x - px(PAD), at.y - px(PAD))
     };
-    let x = (at.x - px(PAD)).clamp(work.l, (work.r - px(width)).max(work.l));
-    let y = (at.y - px(PAD)).clamp(work.t, (work.b - px(height)).max(work.t));
+    let x = left.clamp(work.l, (work.r - px(width)).max(work.l));
+    let y = top.clamp(work.t, (work.b - px(height)).max(work.t));
     let hot = selected
         .filter(|i| *i < items.len())
         .unwrap_or_else(|| items.iter().position(|v| v.enabled).unwrap());
     let mut p = Popup {
-        suggest: false,
+        suggest: None,
+        pointer: None,
+        pressed: None,
         items,
         selector: selected.is_some(),
+        file: file_anchor.is_some(),
         hot,
         first: 0,
         answer: -1,
@@ -692,13 +792,13 @@ unsafe fn run(owner: H, items: Vec<Entry>, selected: Option<usize>, at: Point) -
         height,
         rh,
         light: LIGHT.with(Cell::get),
+        theme: PALETTE.with(Cell::get),
         animate: ANIMATE.with(Cell::get),
         opened: Instant::now(),
         changed: Instant::now(),
         old: None,
         at: Point { x, y },
         frame,
-        large,
         grab: None,
         dirty: true,
     };
@@ -774,46 +874,71 @@ impl Drop for Dropdown {
     }
 }
 impl Dropdown {
-    pub unsafe fn sync(slot: &mut Option<Self>, owner: H, a: &App, bar: R) {
-        if a.suggestions.list.is_empty()
-            || !a.address_focus
-            || bar[2] < 1
-            || a.full
-            || a.page.is_some()
-        {
+    pub(super) fn visible_choice(&self, index: usize) -> Option<&suggestions::Suggestion> {
+        self.state.visible().iter().any(|(i, _, _)| *i == index)
+            .then(|| self.state.items.get(index)?.suggestion.as_ref()).flatten()
+    }
+    pub unsafe fn sync(slot: &mut Option<Self>, owner: H, a: &App, bar: Option<R>) {
+        let Some([x, y, w, h]) = bar else {
+            *slot = None;
+            return;
+        };
+        let field = a.suggestions.field;
+        let work = monitor(owner).work;
+        let width = (w + PAD * 2).min(dp(work.r - work.l));
+        if width < 165 {
             *slot = None;
             return;
         }
-        let mut at = Point {
-            x: px(bar[0] - PAD),
-            y: px(bar[1] + bar[3] + 5 - PAD),
+        let mut below = Point { x: px(x - PAD), y: px(y + h + 5 - PAD) };
+        let mut above = Point { x: px(x - PAD), y: px(y - 5 + PAD) };
+        ClientToScreen(owner, &mut below);
+        ClientToScreen(owner, &mut above);
+        let count = a.suggestions.list.len();
+        let (rows, up) = suggestions::fit_rows(
+            dp(work.b - below.y.max(work.t)),
+            dp(above.y.min(work.b) - work.t),
+            count, EDGE * 2, ui::SUGGEST_ROW,
+        );
+        if rows == 0 {
+            *slot = None;
+            return;
+        }
+        let height = EDGE * 2 + ui::SUGGEST_ROW * rows as i32;
+        let at = Point {
+            x: below.x.clamp(work.l, (work.r - px(width)).max(work.l)),
+            y: (if up { above.y - px(height) } else { below.y })
+                .clamp(work.t, (work.b - px(height)).max(work.t)),
         };
-        ClientToScreen(owner, &mut at);
-        let width = bar[2] + PAD * 2;
-        let height = EDGE * 2 + 48 * a.suggestions.list.len() as i32;
-        let entries: Vec<_> = a
-            .suggestions
-            .list
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let mut row = Entry::new(&s.link.label, i as i32);
-                row.key = s.source.into();
-                row.url = Some(s.link.url.clone());
-                row
-            })
-            .collect();
+        let entries: Vec<_> = a.suggestions.list.iter().enumerate().map(|(i, suggestion)| {
+            // The generic menu title is not presentation data for these rows.
+            let mut row = Entry::new("Подсказка", i as i32);
+            row.suggestion = Some(suggestion.clone());
+            row
+        }).collect();
         let hot = a.suggestions.selected.unwrap_or(usize::MAX);
         if let Some(dd) = slot.as_mut() {
             let p = &mut dd.state;
-            if p.width == width
+            if p.suggest == Some(field)
+                && p.width == width
                 && p.height == height
                 && p.frame.width == px(width)
                 && p.frame.height == px(height)
             {
+                let same_rows = p.items.iter().map(|r| &r.suggestion)
+                    .eq(entries.iter().map(|r| &r.suggestion));
+                if !same_rows || hot != p.hot || at.x != p.at.x || at.y != p.at.y {
+                    p.pointer = None;
+                    p.pressed = None;
+                }
                 p.items = entries;
                 p.at = at;
                 p.select(hot);
+                if hot < p.items.len() {
+                    p.keep_visible();
+                } else {
+                    p.first = 0;
+                }
                 p.dirty = true;
                 p.present(dd.h);
                 return;
@@ -824,9 +949,6 @@ impl Dropdown {
             .map_or_else(Instant::now, |dd| dd.state.opened);
         *slot = None;
         let Some(frame) = Surface::new(px(width), px(height)) else {
-            return;
-        };
-        let Some(large) = Surface::new(px(width) * 2, px(height) * 2) else {
             return;
         };
         let name = wide("NOIVARDSuggestions");
@@ -845,7 +967,10 @@ impl Dropdown {
         };
         RegisterClassW(&wc);
         let mut state = Box::new(Popup {
-            suggest: true,
+            file: false,
+            suggest: Some(field),
+            pointer: None,
+            pressed: None,
             items: entries,
             selector: false,
             hot,
@@ -854,15 +979,15 @@ impl Dropdown {
             done: false,
             width,
             height,
-            rh: 48,
+            rh: ui::SUGGEST_ROW,
             light: LIGHT.with(Cell::get),
+            theme: PALETTE.with(Cell::get),
             animate: ANIMATE.with(Cell::get),
             opened: opening,
             changed: Instant::now(),
             old: None,
             at,
             frame,
-            large,
             grab: None,
             dirty: true,
         });
@@ -884,6 +1009,9 @@ impl Dropdown {
             return;
         }
         SetWindowLongPtrW(h, -21, &mut *state as *mut Popup as H);
+        if hot < state.items.len() {
+            state.keep_visible();
+        }
         state.present(h);
         ShowWindow(h, 4);
         *slot = Some(Self { h, state });

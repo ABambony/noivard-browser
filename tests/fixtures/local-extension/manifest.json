@@ -1,0 +1,1 @@
+{"manifest_version":3,"name":"NOIVARD QA: local extension","version":"1.0","description":"A visible QA marker on the loopback fixture only.","content_scripts":[{"matches":["http://127.0.0.1/*"],"js":["marker.js"],"run_at":"document_end"}]}

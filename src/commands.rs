@@ -4,7 +4,10 @@ impl Frame {
     pub(super) unsafe fn library_action(&mut self, a: &mut App, act: Act) {
         let result = match act {
             Act::SaveArticle => {
-                let l = a.tab().link.clone();
+                let Some(l) = a.page_source().map(|t| t.link.clone()) else {
+                    a.note("Откройте список с нужного сайта");
+                    return;
+                };
                 a.library.add(l).map(|_| {
                     if a.page == Some(READING) {
                         a.filter.clear();
@@ -23,7 +26,7 @@ impl Frame {
                         a.select(i);
                         self.wake(a)
                     } else {
-                        signal(Event::Open(url, true))
+                        signal(Event::Open(url, true, a.tab().id))
                     }
                 }
                 return;
@@ -34,8 +37,9 @@ impl Frame {
                 } else {
                     String::new()
                 };
+                let source = a.source_index().unwrap_or(a.at);
                 a.library
-                    .save_set(&name, &a.tabs, a.at, a.split.map(|ids| (ids, a.ratio)))
+                    .save_set(&name, &a.tabs, source, a.split.map(|ids| (ids, a.ratio)))
                     .map(|_| {
                         if a.page == Some(SETS) {
                             set(self.ed[1], "");
@@ -64,24 +68,53 @@ impl Frame {
     }
     pub(super) unsafe fn protection(&mut self, a: &mut App, act: Act) {
         match act {
-            Act::ToggleShield => {
-                let id = a.tab().id;
-                if let Some(site) = privacy::site(&a.tab().link.url) {
+            Act::PauseShield | Act::ToggleShield => {
+                let Some((id, site)) = a
+                    .page_source()
+                    .and_then(|t| privacy::site(&t.link.url).map(|site| (t.id, site)))
+                else {
+                    a.note("Откройте щит со вкладки сайта");
+                    return;
+                };
+                if act == Act::PauseShield {
                     if a.prefs.v[15] == 0 || a.prefs.exceptions.contains(&site) {
-                        a.prefs.v[15] = 1;
-                        a.prefs.exceptions.remove(&site);
-                    } else {
-                        a.prefs.exceptions.insert(site);
+                        a.note("Сначала включите защиту сайта");
+                        return;
                     }
-                    self.web.apply(a);
-                    if confirm(self.h, "Перезагрузить страницу для применения фильтра?")
-                    {
-                        a.page = None;
-                        self.web.action(id, 31);
+                    match self.web.toggle_pause(id, &site) {
+                        Some(true) => a.note("Пауза на 10 минут или до ухода с сайта"),
+                        Some(false) => a.note("Защита возобновлена"),
+                        None => a.note("Сайт уже изменился. Откройте щит заново"),
                     }
                 } else {
-                    a.prefs.v[15] = 1 - a.prefs.v[15];
-                    self.web.apply(a)
+                    if !a.prefs.exceptions.remove(&site) {
+                        if a.prefs.exceptions.len() >= privacy::MAX_RULES {
+                            a.note("Достигнут предел исключений");
+                            return;
+                        }
+                        a.prefs.exceptions.insert(site);
+                        a.note(if a.private {
+                            "Сайт разрешён в этом приватном окне"
+                        } else {
+                            "Сайт добавлен в постоянные исключения"
+                        });
+                    } else {
+                        a.note("Сайт удалён из исключений");
+                    }
+                    self.web.clear_pause(id);
+                    self.web.apply(a);
+                }
+            }
+            Act::UpdateShield => {
+                if a.private {
+                    a.note("Обновите списки в обычном окне");
+                } else if !shield_updates::request(&a.dir) {
+                    let state = shield_updates::status();
+                    a.note(if state.busy {
+                        "Обновление уже идёт"
+                    } else {
+                        &state.summary
+                    });
                 }
             }
             Act::AddRule => {
@@ -120,7 +153,13 @@ impl Frame {
                 }
             }
             Act::CopyClean | Act::CopyAddress => {
-                let original = &a.tab().link.url;
+                let original = if act == Act::CopyClean && a.page == Some(SHIELD) {
+                    a.page_source()
+                        .map(|t| &t.link.url)
+                        .unwrap_or(&a.tab().link.url)
+                } else {
+                    &a.tab().link.url
+                };
                 let Some(mut url) = clean_link::clean_url(original) else {
                     a.note("Сначала откройте страницу");
                     return;
@@ -147,7 +186,7 @@ impl Frame {
         }
     }
     pub(super) unsafe fn split_pages(&mut self, a: &mut App, target: Option<usize>) {
-        a.page = None;
+        a.reset_surface();
         if a.pair().is_some() && target.is_none() {
             a.split = None;
             return;
@@ -184,7 +223,7 @@ impl Frame {
             other
         } else {
             let link = a.tab().link.clone();
-            a.add(link, true);
+            a.open_child(primary, link, true);
             self.wake(a);
             if !a.tab().live {
                 return;

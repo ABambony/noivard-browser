@@ -1,0 +1,16 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Проверка звука</title>
+<h1>Проверка звука</h1><button type="button">Воспроизвести тихий тон</button>
+<p>Страница целиком локальная. Закрытие вкладки остановит тон.</p>
+<script>
+let audio;
+document.querySelector('button').onclick = async function () {
+  if (!audio) {
+    audio = new AudioContext(); const oscillator = audio.createOscillator();
+    const level = audio.createGain(); level.gain.value = 0.025;
+    oscillator.frequency.value = 330; oscillator.connect(level); level.connect(audio.destination);
+    oscillator.start(); await audio.resume();
+  } else if (audio.state === 'running') { await audio.suspend(); }
+  else { await audio.resume(); }
+  this.textContent = audio.state === 'running' ? 'Приостановить' : 'Воспроизвести тихий тон';
+};
+</script></html>

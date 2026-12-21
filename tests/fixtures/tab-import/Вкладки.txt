@@ -1,0 +1,13 @@
+# Synthetic tab export with Russian title, ordinary queries and denied entries.
+Исходная вкладка	HTTPS://one.test:443
+https://one.test/
+https://two.test/watch?v=movie#part
+http://[::1]:8080/page
+javascript:alert(1)
+about:private
+noivard://settings
+https://u:p@secret.test/
+https://secret.test/?Se%73sion_ID=synthetic
+https://secret.test/#access_token=synthetic
+https://secret.test/route;JSESSIONID=synthetic
+https://secret.test/?x-goog-Credential=synthetic

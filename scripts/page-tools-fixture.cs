@@ -1,0 +1,92 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class PageToolsFixture {
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int L,T,R,B; }
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int X,Y; }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p,IntPtr after,string cls,string title);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr w,int id);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,uint command);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent,IntPtr child);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] static extern IntPtr Send(IntPtr h,uint m,IntPtr w,IntPtr l,uint flags,uint ms,out UIntPtr n);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] static extern IntPtr WriteText(IntPtr h,uint m,IntPtr w,string l,uint flags,uint ms,out UIntPtr n);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] static extern IntPtr ReadText(IntPtr h,uint m,IntPtr w,StringBuilder l,uint flags,uint ms,out UIntPtr n);
+
+    public static IntPtr Window(int pid,string cls) {
+        IntPtr h=IntPtr.Zero;
+        while((h=FindWindowEx(IntPtr.Zero,h,cls,null))!=IntPtr.Zero){
+            uint p;GetWindowThreadProcessId(h,out p);
+            if(p==(uint)pid && IsWindowVisible(h))return h;
+        }
+        return IntPtr.Zero;
+    }
+    public static IntPtr Owned(IntPtr owner,string cls) {
+        IntPtr h=IntPtr.Zero;
+        while((h=FindWindowEx(IntPtr.Zero,h,cls,null))!=IntPtr.Zero)
+            if(GetWindow(h,4)==owner && IsWindowVisible(h))return h;
+        return IntPtr.Zero;
+    }
+    public static string Status(IntPtr find){return ServiceSmoke.Title(GetDlgItem(find,705));}
+    public static string[] Rows(IntPtr find) {
+        IntPtr list=GetDlgItem(find,702);UIntPtr n;
+        if(list==IntPtr.Zero||Send(list,0x18b,IntPtr.Zero,IntPtr.Zero,2,1000,out n)==IntPtr.Zero||n.ToUInt64()>200)
+            throw new Exception("No readable Page Find LISTBOX");
+        var rows=new List<string>();
+        for(int i=0;i<(int)n.ToUInt64();i++){
+            UIntPtr len, got;
+            if(Send(list,0x18a,(IntPtr)i,IntPtr.Zero,2,1000,out len)==IntPtr.Zero||len.ToUInt64()>12000)
+                throw new Exception("Unbounded Page Find row");
+            var text=new StringBuilder(1+(int)len.ToUInt64());
+            if(ReadText(list,0x189,(IntPtr)i,text,2,1000,out got)==IntPtr.Zero)throw new Exception("Missing Page Find row");
+            rows.Add(text.ToString());
+        }
+        return rows.ToArray();
+    }
+    public static void Submit(IntPtr find,string terms) {
+        if(ServiceSmoke.GetForegroundWindow()!=find)throw new Exception("Refusing to fill an unfocused Page Find window");
+        var edit=GetDlgItem(find,701);UIntPtr ignored;
+        if(edit==IntPtr.Zero||WriteText(edit,0xC,IntPtr.Zero,terms,2,1000,out ignored)==IntPtr.Zero||ServiceSmoke.Title(edit)!=terms)
+            throw new Exception("No native search input");
+        Click(find,703);
+    }
+    public static void Select(IntPtr find,int row) {
+        var list=GetDlgItem(find,702);UIntPtr moved;
+        if(ServiceSmoke.GetForegroundWindow()!=find || list==IntPtr.Zero ||
+           Send(list,0x186,(IntPtr)row,IntPtr.Zero,2,1000,out moved)==IntPtr.Zero || moved.ToUInt64()!=(uint)row)
+            throw new Exception("No verified Page Find selection");
+        // Native list box controls do not notify LBN_SELCHANGE for LB_SETCURSEL.
+        if(!PostMessage(find,0x111,(IntPtr)((1 << 16)|702),list))throw new Exception("Missing native selection handler");
+    }
+    public static void Click(IntPtr w,int id) {
+        var ctrl=GetDlgItem(w,id);
+        if(ctrl==IntPtr.Zero || ServiceSmoke.GetForegroundWindow()!=w || !IsWindowVisible(ctrl) || !IsWindowEnabled(ctrl) ||
+           !PostMessage(ctrl,0xf5,IntPtr.Zero,IntPtr.Zero))throw new Exception("Expected visible native Page Find control: "+id);
+    }
+    public static void ClickPage(IntPtr owner,double x,double y,bool right) {
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var web=ServiceSmoke.Child(owner,"STATIC","NOIVARD Web");
+            Rect r;
+            if(!ServiceSmoke.BelongsTo(ServiceSmoke.GetForegroundWindow(),owner) || web==IntPtr.Zero || !GetWindowRect(web,out r))
+                throw new Exception("No foreground fixture page");
+            var pt=new Point{X=r.L+(int)((r.R-r.L)*x),Y=r.T+(int)((r.B-r.T)*y)};
+            var hit=WindowFromPoint(pt);
+            if((hit!=web && !IsChild(web,hit)) || !SetCursorPos(pt.X,pt.Y))
+                throw new Exception("Synthetic page control is obscured");
+            uint dn=right?8u:2u,up=right?16u:4u;
+            mouse_event(dn,0,0,0,UIntPtr.Zero);System.Threading.Thread.Sleep(35);mouse_event(up,0,0,0,UIntPtr.Zero);
+        } finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
+}

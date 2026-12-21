@@ -76,36 +76,6 @@ pub(super) fn search(s: &mut Scene, a: &App, p: &Ink, b: R) {
         );
     }
 }
-pub(super) fn setting_icon(s: &mut Scene, p: &Ink, x: i32, y: i32, i: usize, heat: f32) {
-    use icons::*;
-    let path = match i {
-        0 => SEARCH,
-        1 | 4 | 38 => HOME,
-        2 | 20 | 21 => GLOBE,
-        3 | 27 => CLOSE,
-        5 | 6 | 43 | 45 | 46 => PALETTE,
-        7 | 31 => RAIL,
-        8 | 14 => HISTORY,
-        9 | 10 | 35 | 37 => BOOKMARK,
-        11 | 12 | 39 => SPEED,
-        13 | 28 => AUDIO,
-        15 | 30 | 34 => SHIELD,
-        16..=18 | 22..=25 => LOCK,
-        19 => PLUS,
-        26 | 36 => DOWNLOAD,
-        29 => RELOAD,
-        32 => SPLIT,
-        33 => READING,
-        44 => STACK,
-        _ => SLIDERS,
-    };
-    s.rect(
-        [x - 18, y - 18, 36, 36],
-        12,
-        mix(p.panel, p.accent, 0.11 + 0.1 * heat),
-    );
-    s.glyph(x, y, 18, path, p.accent)
-}
 pub(super) fn button(
     s: &mut Scene,
     a: &App,
@@ -155,7 +125,60 @@ pub(super) fn library(s: &mut Scene, a: &App, [x, y, w, h]: R, page: usize, p: &
         return transfers(s, a, p, [x, y, w, h]);
     }
     let book = page == BOOK;
-    let rows = a.listed_links(page);
+    if book && a.organizer.is_some() {
+        return organizer(s,a,p,[x,y,w,h]);
+    }
+    // One ordered stream preserves neighboring links and folders. Sorting
+    // links is a view preference only; it never changes HTML export order.
+    enum Row<'a> {
+        Link(usize, &'a Link, String),
+        Folder(usize, &'a str, String),
+    }
+    let rows: Vec<_> = if book {
+        let q = a.filter.trim();
+        let mut visible: Vec<_> = a
+            .prefs
+            .stars
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                (a.bookmark_dir.is_empty() && q.is_empty())
+                    || (!q.is_empty()
+                        && (l.label.to_lowercase().contains(q) || l.url.to_lowercase().contains(q)))
+            })
+            .map(|(i, l)| Row::Link(i, l, String::new()))
+            .collect();
+        visible.extend(a.bookmark_rows().into_iter().filter_map(|(i, e, l, p)| {
+            if let Some(l) = l {
+                Some(Row::Link(i, l, p))
+            } else {
+                e.folder().map(|(name, _)| Row::Folder(i, name, p))
+            }
+        }));
+        match a.link_sort[0] {
+            1 => visible.sort_by_cached_key(|r| match r {
+                Row::Link(_, l, _) => l.label.to_lowercase(),
+                Row::Folder(_, n, _) => n.to_lowercase(),
+            }),
+            2 => visible.sort_by_cached_key(|r| match r {
+                Row::Link(_, l, _) => (
+                    true,
+                    host(&l.url)
+                        .unwrap_or("")
+                        .trim_start_matches("www.")
+                        .to_lowercase(),
+                ),
+                Row::Folder(_, n, _) => (false, n.to_lowercase()),
+            }),
+            _ => {}
+        }
+        visible
+    } else {
+        a.listed_links(page)
+            .into_iter()
+            .map(|(i, l)| Row::Link(i, l, String::new()))
+            .collect()
+    };
     let total = if book {
         a.prefs.stars.len()
     } else {
@@ -192,13 +215,67 @@ pub(super) fn library(s: &mut Scene, a: &App, [x, y, w, h]: R, page: usize, p: &
         [x + w - 140, y + 54, 140, 40],
         Act::SortLinks(page),
         icons::SORT,
-        ["Сначала новые", "По названию", "По сайту"][a.link_sort[page - BOOK]],
+        [
+            if book {
+                "Порядок папки"
+            } else {
+                "Сначала новые"
+            },
+            "По названию",
+            "По сайту",
+        ][a.link_sort[page - BOOK]],
         false,
     );
-    let range = [x, y + 110, w, h - 128];
+    let warning = book && a.prefs.bookmark_tree_unavailable;
+    if warning {
+        s.text(
+            [x, y + 103, w, 29],
+            "Не удалось прочитать папки. Файл не изменён.",
+            13,
+            500,
+            p.sub,
+            false,
+        );
+    }
+    let organize = book && !a.private && !warning;
+    if organize {
+        button(s,a,p,[x,y+103,170.min(w),32],Act::Organize(bookmark_manager::Cmd::Open),icons::FOLDER,"Управление папками",false);
+    }
+    let bread_y = if organize { 38 } else { 0 };
+    let breadcrumb = book && !a.bookmark_dir.is_empty();
+    if breadcrumb {
+        button(
+            s,
+            a,
+            p,
+            [x, y + 105 + bread_y, 94, 32],
+            Act::BookmarkParent,
+            icons::BACK,
+            "Назад",
+            false,
+        );
+        let title = a
+            .bookmark_dir
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        s.text(
+            [x + 107, y + 106 + bread_y, w - 107, 30],
+            &title,
+            13,
+            500,
+            p.sub,
+            false,
+        );
+    }
+    let extra = bread_y + if breadcrumb || warning { 39 } else { 0 };
+    let range = [x, y + 110 + extra, w, h - 128 - extra];
     if rows.is_empty() {
         let (title, desc) = if !a.filter.is_empty() {
             ("Нет совпадений", "Попробуйте другое название или адрес")
+        } else if book && breadcrumb {
+            ("Папка пуста", "Сюда можно добавить закладку")
         } else if book {
             (
                 "Пока нет закладок",
@@ -226,11 +303,51 @@ pub(super) fn library(s: &mut Scene, a: &App, [x, y, w, h]: R, page: usize, p: &
             title,
             desc,
         );
+        if book && !breadcrumb && !a.private && a.filter.is_empty() && range[3] >= 235 {
+            button(
+                s,
+                a,
+                p,
+                [
+                    x + w / 2 - 94,
+                    range[1] + (range[3] / 2).min(138) + 72,
+                    188,
+                    36,
+                ],
+                Act::Do(16),
+                icons::DOWNLOAD,
+                "Импорт из файла",
+                false,
+            );
+        }
         return;
     }
+    let first_result_hit = s.hits.len();
     let view = s.begin_list(a, range, rows.len(), 74);
-    for (j, &(i, l)) in rows.iter().skip(view.start).take(view.count).enumerate() {
+    for (j, row) in rows.iter().skip(view.start).take(view.count).enumerate() {
         let y = view.y + j as i32 * 74 + a.motion.row_offset(j);
+        let (i, l, path) = match row {
+            Row::Link(i, l, path) => (*i, *l, path),
+            Row::Folder(i, label, path) => {
+                let r = [x, y, w, 66];
+                let act = Act::BookmarkFolder(*i);
+                s.hits.push((r, act));
+                card(s, p, r, a.motion.heat(act));
+                s.rect([x + 14, y + 14, 38, 38], 13, p.well);
+                s.glyph(x + 33, y + 33, 20, icons::FOLDER, p.accent);
+                s.text([x + 64, y + 8, w - 109, 25], label, 15, 600, p.fg, false);
+                s.text(
+                    [x + 64, y + 34, w - 109, 21],
+                    if path.is_empty() { "Папка" } else { path },
+                    13,
+                    400,
+                    p.sub,
+                    false,
+                );
+                s.glyph(x + w - 25, y + 33, 14, icons::CHEVRON, p.sub);
+                continue;
+            }
+        };
         let act = Act::Open(page, i);
         let k = a.motion.heat(act);
         let r = [x, y, w, 66];
@@ -260,10 +377,15 @@ pub(super) fn library(s: &mut Scene, a: &App, [x, y, w, h]: R, page: usize, p: &
         let dest = x + 64 + (k * 3.) as i32;
         let width = x + w - dest - 130;
         s.text([dest, y + 9, width, 25], &l.label, 15, 600, p.fg, false);
-        s.text([dest, y + 34, width, 21], &l.url, 13, 400, p.sub, false);
+        let detail = if path.is_empty() {
+            l.url.clone()
+        } else {
+            format!("{} · {}", path, l.url)
+        };
+        s.text([dest, y + 34, width, 21], &detail, 13, 400, p.sub, false);
         let (cmd, glyph, col) = if book {
             (Act::Bookmark(Some(i)), icons::PEN, p.sub)
-        } else if a.prefs.stars.iter().any(|b| b.url == l.url) {
+        } else if a.prefs.is_star(&l.url) {
             (Act::SaveVisit(i), icons::BOOKMARK, p.accent)
         } else {
             (Act::SaveVisit(i), icons::STAR, p.sub)
@@ -286,6 +408,17 @@ pub(super) fn library(s: &mut Scene, a: &App, [x, y, w, h]: R, page: usize, p: &
                 col,
             );
         }
+    }
+    if book && !a.filter.trim().is_empty() {
+        // Use the displayed row order (including folders and the current
+        // scroll position). Exclude header and per-row action buttons.
+        let top = range[1];
+        let bottom = top + range[3];
+        s.bookmark_search_target = s.hits[first_result_hit..].iter().find_map(|(r, act)| {
+            ((r[1] + r[3]).min(bottom) > r[1].max(top)
+                && matches!(act, Act::BookmarkFolder(_) | Act::Open(BOOK, _)))
+            .then_some(*act)
+        });
     }
     s.end_list(a, view)
 }
@@ -459,3 +592,5 @@ fn transfers(s: &mut Scene, a: &App, p: &Ink, [x, y, w, h]: R) {
     }
     s.end_list(a, view);
 }
+
+include!("bookmark_organizer_panel.rs");
