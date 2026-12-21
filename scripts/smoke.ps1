@@ -64,7 +64,9 @@ try {
             if (!$page.HasExited) { $page.Kill() }
         }
     }
-    Test-Page 'Ready-42'
+    # The initial close can now persist the blank startup tab. This independent
+    # page check must create a fresh window, not restore and append to that tab.
+    Test-Page 'Ready-42' -fresh
     # The first URL is saved by default. Verify an ordinary restart before
     # isolating later scenarios, which each expect exactly one fresh page.
     $sessionText=[IO.File]::ReadAllText($profileFile)
@@ -197,7 +199,10 @@ public class BrowserWindow {
     # tab just because a different tab was selected when the window closed.
     $sessionControls = [IO.File]::ReadAllText($profileFile)
     # Exercise an existing profile whose old startup preference was "new tab".
-    $resumeFixture = $sessionText.Replace("O`t1`t1`n","O`t1`t0`n").Replace("O`t39`t1`n","O`t39`t0`n")
+    # The multi-tab fixture disables the confirm-on-close modal in this
+    # disposable profile only, so WM_CLOSE can exercise real checkpointing.
+    $resumeFixture = $sessionText.Replace("O`t1`t1`n","O`t1`t0`n").Replace("O`t39`t1`n","O`t39`t0`n").Replace("O`t27`t1`n","O`t27`t0`n")
+    if(!$resumeFixture.Contains("O`t27`t0`n")){throw 'Could not prepare noninteractive session close'}
     [IO.File]::WriteAllText($profileFile,$resumeFixture)
     $secondUrl = 'http://127.0.0.1:17836/session-two.html'
     Set-Content "$www/session-two.html" -Encoding utf8 -Value '<!doctype html><script>document.title="SessionTwo-"+Date.now()</script>'
