@@ -149,7 +149,7 @@ try{
     }
     $child=Start-SmokeStandardWorker -Account $account -ScriptPath (Join-Path $stage 'selection-translation-standard-worker.ps1')
     $runtimeLimit=[Diagnostics.Stopwatch]::StartNew()
-    while(!$child.HasExited -and $runtimeLimit.Elapsed.TotalMinutes -lt 7){
+    while(!$child.WaitForExit(0) -and $runtimeLimit.Elapsed.TotalMinutes -lt 7){
         if(!$armed){
             $request=Read-TranslationWorkerEvidence 'arm-request.json'
             if($request){
@@ -177,12 +177,14 @@ try{
         }
         Start-Sleep -Milliseconds 80
     }
-    if(!$child.HasExited){throw 'Ordinary-user translation smoke exceeded its bounded runtime'}
+    if(!$child.WaitForExit(0)){throw 'Ordinary-user translation smoke exceeded its bounded runtime'}
+    $workerExit=$child.ReadExitCode()
+    if($null -eq $workerExit){throw 'No verified ordinary-user translation exit code'}
     $complete=Read-TranslationWorkerEvidence 'worker-result.json'
-    if($child.ExitCode -ne 0 -or !$armed -or !$positive -or !$complete -or
+    if($workerExit -ne 0 -or !$armed -or !$positive -or !$complete -or
        $complete.nonce -cne $nonce -or $complete.status -cne 'passed' -or $complete.checkpoint -cne 'native'){
         $where=if($complete -and $complete.nonce -ceq $nonce -and $complete.checkpoint -cin 'setup','native'){$complete.checkpoint}else{'unknown'}
-        throw "Ordinary-user translation did not pass its complete native assertions (exit $($child.ExitCode); phase $where)"
+        throw "Ordinary-user translation did not pass its complete native assertions (exit $workerExit; phase $where)"
     }
     foreach($path in $setup.FullName,$stagedSetup){
         if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:EXPECTED_DIGEST){
@@ -195,7 +197,7 @@ try{
     try{
         if($child){
             try{
-                if(!$child.HasExited){$child.Kill($true);if(!$child.WaitForExit(8000)){throw 'Translation worker still active; leaving the fence in place'}}
+                if(!$child.WaitForExit(0)){$child.Kill();if(!$child.WaitForExit(8000)){throw 'Translation worker still active; leaving the fence in place'}}
             }finally{$child.Dispose()}
         }
     }finally{

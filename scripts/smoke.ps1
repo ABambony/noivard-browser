@@ -171,73 +171,8 @@ public class BrowserWindow {
     }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
     [DllImport("user32.dll")] static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Rect rect,uint count);
-    [DllImport("user32.dll",SetLastError=true)] static extern bool SetWindowPos(IntPtr h,IntPtr z,int x,int y,int w,int height,uint flags);
-    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] public static extern IntPtr GetClipboardOwner();
-    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point p);
-    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
-    struct Point { public int x,y; }
-    public static int ResizeForShieldFooter(IntPtr h) {
-        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
-        try {
-            Rect outer,client;int dpi=(int)GetDpiForWindow(h);
-            if(h==IntPtr.Zero || GetForegroundWindow()!=h || dpi<96 || !GetWindowRect(h,out outer) ||
-               !GetClientRect(h,out client) || client.h<1)
-                throw new Exception("Shield footer host is unavailable");
-            int original=outer.h-outer.y;
-            // Force scroll overflow in every one-row layout. At End the
-            // last real action lands relative to viewport bottom, independent
-            // of wrapping, report rows, palette and header height.
-            int wanted=(400*dpi+48)/96;
-            if(!SetWindowPos(h,IntPtr.Zero,0,0,outer.w-outer.x,original-client.h+wanted,0x16))
-                throw new Exception("Could not prepare a scrollable Shield fixture");
-            return original;
-        } finally { if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old); }
-    }
-    public static void RestoreShieldHost(IntPtr h,int original) {
-        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
-        try {
-            Rect outer;
-            if(original<1 || !GetWindowRect(h,out outer) ||
-               !SetWindowPos(h,IntPtr.Zero,0,0,outer.w-outer.x,original,0x16))
-                throw new Exception("Could not restore the disposable Shield window");
-        } finally { if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old); }
-    }
-    public static int[] ShieldFooterPoint(int width,int height) {
-        if(width<530 || height<380 || height>420)
-            throw new Exception("Unexpected scrollable Shield fixture bounds");
-        // ui.rs: full-tab side + centered panel. shield_panel.rs footer slots
-        // use (panel-12)/3. Scroll END aligns footer bottom 14 DIPs above
-        // the clipped list bottom at clientHeight-12. Click its third slot.
-        int side=width<720?145:width<830?166:198;
-        int panel=Math.Min(820,width-side-58), left=side+(width-side-panel)/2;
-        int b=(panel-12)/3;
-        return new[]{left+2*(b+6)+b/2,height-12-14-17};
-    }
-    public static void ScrollShieldToEnd(IntPtr h) {
-        if(GetForegroundWindow()!=h || !PostMessage(h,0x100,(IntPtr)35,IntPtr.Zero) ||
-           !PostMessage(h,0x101,(IntPtr)35,IntPtr.Zero))
-            throw new Exception("Could not scroll the foreground Shield fixture");
-    }
-    public static void ClickShieldFooter(IntPtr h) {
-        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
-        try {
-            Rect client;int dpi=(int)GetDpiForWindow(h);
-            if(h==IntPtr.Zero || GetForegroundWindow()!=h || dpi<96 || !GetClientRect(h,out client))
-                throw new Exception("Shield footer owner is unavailable");
-            var pt=ShieldFooterPoint(client.w*96/dpi,client.h*96/dpi);
-            var p=new Point{x=(pt[0]*dpi+48)/96,y=(pt[1]*dpi+48)/96};
-            var screen=p;
-            if(!ClientToScreen(h,ref screen) || WindowFromPoint(screen)!=h)
-                throw new Exception("Shield footer fixture action is obscured");
-            var click=(IntPtr)((p.y<<16)|p.x);
-            if(!PostMessage(h,0x201,(IntPtr)1,click)||!PostMessage(h,0x202,IntPtr.Zero,click))
-                throw new Exception("Could not click the rendered Shield footer");
-        } finally { if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old); }
-    }
-
     public static void Click(IntPtr h, string button) {
         Rect r;
         if (!GetClientRect(h, out r)) throw new Exception("Missing window");
@@ -397,36 +332,40 @@ public class BrowserWindow {
         Wait-Title $page 'Blocked — NOIVARD'
         [BrowserWindow]::Click($page.MainWindowHandle, 'shield')
         Wait-Title $page 'Защита сайта — NOIVARD'
-        Set-SmokeCheckpoint 'shield-copy-layout'
+        Set-SmokeCheckpoint 'shield-copy-input'
         $owner=$page.MainWindowHandle
         $initial=[BrowserWindow]::GetClipboardSequenceNumber()
-        $previousHeight=0
-        try {
-            if($studioCandidate -and $servicePages){
-                # The current Shield footer is below maintenance and activity.
-                # Its old y=262 belongs to unrelated content. Test the real
-                # «Без меток» button, not its separate keyboard shortcut.
-                $null=Wait-ServiceState {
-                    [ServiceSmoke]::GetForegroundWindow() -eq $owner -and
-                    [ServiceSmoke]::Title($owner) -ceq 'Защита сайта — NOIVARD'
-                } 'the clean-copy Shield tab to own input'
-                $previousHeight=[BrowserWindow]::ResizeForShieldFooter($owner)
-                [BrowserWindow]::ScrollShieldToEnd($owner)
-                Start-Sleep -Milliseconds 250
-                [BrowserWindow]::ClickShieldFooter($owner)
-            }else{
-                [BrowserWindow]::Click($owner, 'legacy-copy')
-            }
-            Set-SmokeCheckpoint 'shield-copy-owner'
+        if($studioCandidate -and $servicePages){
+            # Exercise the public browser shortcut, not the custom-drawn
+            # footer's hit target. The Shield must already be the foreground
+            # window of this fixture; never redirect or synthesize focus here.
+            $keySender=New-Object -ComObject WScript.Shell
             $null=Wait-ServiceState {
-                $sequence=[BrowserWindow]::GetClipboardSequenceNumber()
-                $sequence -ne 0 -and $sequence -ne $initial -and [BrowserWindow]::GetClipboardOwner() -eq $owner
-            } 'a new clipboard write by the fixture browser'
-            Set-SmokeCheckpoint 'shield-copy-value'
-            # Read only after confirming the test browser owns the new contents.
-            if((Get-Clipboard -Raw) -cne "$baseUrl/rule.html?keep=42"){throw 'Clean copy failed'}
-        } finally {
-            if($previousHeight){[BrowserWindow]::RestoreShieldHost($owner,$previousHeight)}
+                [ServiceSmoke]::GetForegroundWindow() -eq $owner -and
+                [ServiceSmoke]::Title($owner) -ceq 'Защита сайта — NOIVARD'
+            } 'the clean-copy Shield tab to own input'
+            $initial=[BrowserWindow]::GetClipboardSequenceNumber()
+            if([ServiceSmoke]::GetForegroundWindow() -ne $owner -or
+               [ServiceSmoke]::Title($owner) -cne 'Защита сайта — NOIVARD'){
+                throw 'Refusing clean-copy keys outside the verified Shield host'
+            }
+            $keySender.SendKeys('^+c')
+        }else{
+            [BrowserWindow]::Click($owner, 'legacy-copy')
+        }
+        Set-SmokeCheckpoint 'shield-copy-owner'
+        $newClipSequence=Wait-ServiceState {
+            $sequence=[BrowserWindow]::GetClipboardSequenceNumber()
+            if($sequence -ne 0 -and $sequence -ne $initial -and [BrowserWindow]::GetClipboardOwner() -eq $owner){$sequence}
+        } 'a new clipboard write by the fixture browser'
+        Set-SmokeCheckpoint 'shield-copy-value'
+        # Read only after confirming the test browser owns the new contents.
+        if([BrowserWindow]::GetClipboardOwner() -ne $owner -or
+           [BrowserWindow]::GetClipboardSequenceNumber() -ne $newClipSequence -or
+           (Get-Clipboard -Raw) -cne "$baseUrl/rule.html?keep=42" -or
+           [BrowserWindow]::GetClipboardOwner() -ne $owner -or
+           [BrowserWindow]::GetClipboardSequenceNumber() -ne $newClipSequence){
+            throw 'Clean copy failed'
         }
         Write-Host 'Clean copy passed'
         Set-SmokeCheckpoint 'reading-and-tab-sets'

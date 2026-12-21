@@ -12,7 +12,7 @@ function ConvertFrom-SmokeGeneralEvidence([string]$Name,[string]$Text) {
             'passed','failed-bootstrap','failed-profile','failed-inputs','failed-installed-smoke','failed-installer-recheck',
             'failed-install','failed-startup-and-reinstall','failed-javascript-and-warm-session','failed-download-and-collision',
             'failed-service-and-downloads','failed-cold-session','failed-network-shield','failed-cosmetic-shield',
-            'failed-custom-shield-rule','failed-shield-copy-layout','failed-shield-copy-owner','failed-shield-copy-value',
+            'failed-custom-shield-rule','failed-shield-copy-input','failed-shield-copy-owner','failed-shield-copy-value',
             'failed-reading-and-tab-sets','failed-split-and-transfer','failed-private-save-as',
             'failed-javascript-and-private-window','failed-uninstall'
         if($lines.Count -gt 16 -or @($lines | Where-Object {$_ -cnotin $allowed}).Count){return $null}
@@ -106,7 +106,7 @@ try {
     Write-Host 'Starting the complete pre-existing installed smoke as a verified standard Windows user.'
     $child=Start-SmokeStandardWorker -Account $account -ScriptPath $entry
     if(!$child.WaitForExit(11*60*1000)){throw 'Standard-user general smoke exceeded its bounded runtime'}
-    $workerExit=$child.ExitCode
+    $workerExit=$child.ReadExitCode()
     foreach($file in @($setup,(Join-Path $stage 'dist/NOIVARD-Setup.exe'))){
         if((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:EXPECTED_DIGEST){
             throw 'Candidate installer changed during standard-user testing'
@@ -117,7 +117,7 @@ try {
         try {
             if($child){
                 try {
-                    if(!$child.HasExited){$child.Kill();if(!$child.WaitForExit(5000)){throw 'Standard worker did not stop'}}
+                    if(!$child.WaitForExit(0)){$child.Kill();if(!$child.WaitForExit(5000)){throw 'Standard worker did not stop'}}
                 } finally {$child.Dispose()}
             }
         } finally {
@@ -143,6 +143,7 @@ try {
     }
 }
 if($workerState){Write-Host ('Verified fixture stages: '+($workerState -replace '\n',', '))}
+if($null -eq $workerExit){throw 'No verified standard-user general smoke exit code'}
 if($workerExit -ne 0){throw "Standard-user general smoke failed (exit $workerExit)"}
 if(!$workerState -or ($workerState -split '\n')[-1] -cne 'passed'){
     throw 'Missing successful standard-user fixture completion evidence'

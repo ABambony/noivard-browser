@@ -36,6 +36,44 @@ public static class SmokeStandardUser {
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateProcess(IntPtr process,uint code);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle,uint timeout);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll",EntryPoint="WaitForSingleObject",SetLastError=true)]
+    static extern uint WaitWorker(SafeProcessHandle handle,uint timeout);
+    [DllImport("kernel32.dll",EntryPoint="TerminateProcess",SetLastError=true)]
+    static extern bool TerminateWorker(SafeProcessHandle handle,uint code);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetExitCodeProcess(SafeProcessHandle handle,out uint result);
+
+    public sealed class VerifiedWorker : IDisposable {
+        // Own the original CreateProcessWithLogonW handle through wait and status
+        // retrieval. A PID-only Process can lose exit state or refer to a reused PID.
+        readonly SafeProcessHandle process;
+        public int Id {get;}
+        internal VerifiedWorker(SafeProcessHandle process,int id) {this.process=process;Id=id;}
+        public bool WaitForExit(int milliseconds) {
+            if(milliseconds<0)throw new ArgumentOutOfRangeException(nameof(milliseconds));
+            var state=WaitWorker(process,(uint)milliseconds);
+            if(state==0)return true;
+            if(state==258)return false; // WAIT_TIMEOUT
+            throw Error("Wait on the verified smoke worker");
+        }
+        public uint ReadExitCode() {
+            // An explicit method deliberately lets PowerShell propagate a native
+            // status error; PS can silently turn property getter exceptions into null.
+            if(!WaitForExit(0))throw new InvalidOperationException("Verified smoke worker is still running");
+            uint code;
+            if(!GetExitCodeProcess(process,out code))throw Error("Read the verified smoke worker exit code");
+            return code;
+        }
+        public void Kill() {
+            if(WaitForExit(0))return;
+            if(!TerminateWorker(process,1)) {
+                var error=Error("Stop the verified smoke worker");
+                if(!WaitForExit(0))throw error;
+            }
+        }
+        public void Dispose() {process.Dispose();}
+    }
+
 
     const uint FileRead=0x80000000, FileReadAttributes=0x80, FileListDirectory=1, ShareRead=1, ShareWrite=2;
     const uint OpenExisting=3, OpenReparse=0x00200000, DirectoryAccess=0x02000000;
@@ -169,7 +207,7 @@ public static class SmokeStandardUser {
             Environment.GetEnvironmentVariable("GITHUB_REPOSITORY")!="ABambony/noivard-browser")
             throw new InvalidOperationException("Only the disposable interactive NOIVARD hosted runner may create a smoke worker");
     }
-    public static Process Launch(string account,string sid,SecureString secret,string engine,string script) {
+    public static VerifiedWorker Launch(string account,string sid,SecureString secret,string engine,string script) {
         GuardController();
         if(!System.Text.RegularExpressions.Regex.IsMatch(account,@"\Anvsmk[a-f0-9]{12}\z"))
             throw new ArgumentException("Expected the temporary fixture account");
@@ -188,20 +226,22 @@ public static class SmokeStandardUser {
                  engine,command,CreateNoWindow|CreateSuspended,IntPtr.Zero,Path.GetDirectoryName(script),ref startup,out child))
                 throw Error("Create suspended fixture worker");
         } finally {Marshal.ZeroFreeGlobalAllocUnicode(password);}
-        Process result=null;
-        bool running=false;
+        SafeProcessHandle process=null;
+        bool handedOff=false;
         try {
+            process=new SafeProcessHandle(child.process,true);
             VerifyStandard(child.process,sid,session);
-            result=Process.GetProcessById(child.pid);
+            var worker=new VerifiedWorker(process,child.pid);
             if(ResumeThread(child.thread)!=1)throw Error("Resume verified fixture worker");
-            running=true;
-            return result;
+            handedOff=true;
+            return worker;
         } finally {
-            if(!running) {
-                if(result!=null)result.Dispose();
-                if(TerminateProcess(child.process,1))WaitForSingleObject(child.process,5000);
-            }
-            CloseHandle(child.thread);CloseHandle(child.process);
+            try {
+                if(!handedOff) {
+                    try {if(TerminateProcess(child.process,1))WaitForSingleObject(child.process,5000);}
+                    finally {if(process!=null)process.Dispose();else CloseHandle(child.process);}
+                }
+            } finally {CloseHandle(child.thread);}
         }
     }
     public static int StopAccountProcesses(string sid) {

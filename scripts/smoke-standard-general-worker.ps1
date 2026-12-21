@@ -74,7 +74,7 @@ try {
     Write-WorkerLog 'passed'
     exit 0
 } catch {
-    if($phase -ceq 'installed-smoke' -and $env:NOIVARD_SMOKE_PHASE -cmatch '\A(?:install|startup-and-reinstall|javascript-and-warm-session|download-and-collision|service-and-downloads|cold-session|network-shield|cosmetic-shield|custom-shield-rule|shield-copy-(?:layout|owner|value)|reading-and-tab-sets|split-and-transfer|private-save-as|javascript-and-private-window|uninstall)\z'){
+    if($phase -ceq 'installed-smoke' -and $env:NOIVARD_SMOKE_PHASE -cmatch '\A(?:install|startup-and-reinstall|javascript-and-warm-session|download-and-collision|service-and-downloads|cold-session|network-shield|cosmetic-shield|custom-shield-rule|shield-copy-(?:input|owner|value)|reading-and-tab-sets|split-and-transfer|private-save-as|javascript-and-private-window|uninstall)\z'){
         $phase=$env:NOIVARD_SMOKE_PHASE
     }
     Write-WorkerLog ('failed-'+$phase)
