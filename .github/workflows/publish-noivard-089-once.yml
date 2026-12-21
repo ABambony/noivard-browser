@@ -1,0 +1,92 @@
+name: Publish approved NOIVARD 0.8.9
+on:
+  push:
+    branches: [release-noivard-089-once]
+    paths: ['.github/workflows/publish-noivard-089-once.yml']
+permissions: {}
+concurrency:
+  group: noivard-089-single-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: >-
+      github.repository == 'ABambony/noivard-browser' &&
+      github.ref == 'refs/heads/release-noivard-089-once' &&
+      github.event.before == 'e1a207b9439c42e58acb1221230cb7d8be317ae7'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    env:
+      SOURCE: e1a207b9439c42e58acb1221230cb7d8be317ae7
+      BUILD_RUN: '50896383424'
+      INSTALLER_ID: '17478323954'
+      EXPECTED_ZIP: sha256:7841295b6641a4d6792678ed52f46e3ad285857a7f6eb6b6292614f828929c08
+      EXPECTED_EXE: 8ee4fc57733be1acb492bf795778800f0bccb684e0cf8939b0757da794ba8767
+    steps:
+      - name: Verify source run and successful setup and launch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" |
+            jq -e --arg sha "$SOURCE" '.commit.sha == $sha' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
+            jq -e --arg sha "$SOURCE" '.head_sha == $sha and .head_branch == "noivard-qualify-089-ui" and .event == "push" and .run_attempt == 1 and .status == "completed"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/jobs" |
+            jq -e 'any(.jobs[]; .name == "build" and .conclusion == "success") and
+              any(.jobs[]; .name == "Native Windows session regression" and .conclusion == "success") and
+              any(.jobs[]; .name == "smoke" and .conclusion == "success" and any(.steps[]; .name == "Verify source and downloaded installer before launching it" and .conclusion == "success") and
+                any(.steps[]; .name == "Exercise interactive setup, upgrade, repair and removal" and .conclusion == "success"))' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/artifacts" |
+            jq -e --argjson id "$INSTALLER_ID" --arg sha "$SOURCE" --arg digest "$EXPECTED_ZIP" 'any(.artifacts[];
+              .id == $id and .name == "windows-installer-1" and (.expired | not) and .digest == $digest and .workflow_run.head_sha == $sha)' >/dev/null
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          repository: ABambony/noivard-browser
+          run-id: 50896383424
+          artifact-ids: 17478323954
+          path: dist
+          merge-multiple: true
+      - name: Publish the exact verified installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ -f dist/NOIVARD-Setup.exe && ! -L dist/NOIVARD-Setup.exe ]]
+          printf '%s  dist/NOIVARD-Setup.exe\n' "$EXPECTED_EXE" | sha256sum --check --strict
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" |
+            jq -e --arg sha "$SOURCE" '.commit.sha == $sha' >/dev/null
+          check_absent() {
+            local status
+            status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+              --header 'Accept: application/vnd.github+json' --header "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1")
+            if [[ "$status" != 404 ]]; then echo "::error::Expected HTTP 404 for $1; got $status"; return 1; fi
+          }
+          check_absent releases/tags/v0.8.9
+          check_absent git/ref/tags/v0.8.9
+          notes=$(mktemp)
+          trap 'rm -f "$notes"' EXIT
+          cat >"$notes" <<'NOTES'
+          ### Что изменилось
+          - Настройки собраны в отдельную рабочую область: поиск и разделы слева, компактные группы и превью тем справа. Выровнена верхняя навигация, для текста настроек используются Segoe UI и Segoe UI Semibold.
+          - Между вкладками и адресной панелью есть видимый зазор. Кнопку вертикальных вкладок можно скрыть правым кликом или в «Оформление → Панель браузера». F9 работает и без кнопки.
+          - На новой вкладке меню «Оформление» разделяет фон, видимые элементы и ярлыки. В широком окне изменения видны сразу на самой стартовой.
+          - «Расширения» и «Загрузки» получили отдельные экраны. В загрузках есть поиск и фильтры, а полный список можно открыть вкладкой или поверх сайта, если включено открытие поверх вкладки.
+
+          ### Установка
+          Скачайте NOIVARD-Setup.exe для Windows x64. При обновлении не нужно удалять браузер или профиль.
+
+Основной Windows-тест, включая установку и запуск, прошёл. Расширенная проверка расширений WebView2 не завершена и продолжится после выпуска.
+          NOTES
+          gh release create v0.8.9 --repo "$GITHUB_REPOSITORY" --target "$SOURCE" \
+            --title 'NOIVARD Browser 0.8.9 · Windows x64' --notes-file "$notes" \
+            dist/NOIVARD-Setup.exe
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.8.9" |
+            jq -e --arg sha "$SOURCE" --arg digest "sha256:$EXPECTED_EXE" \
+              '.tag_name == "v0.8.9" and (.draft | not) and any(.assets[]; .name == "NOIVARD-Setup.exe" and .state == "uploaded" and .digest == $digest)' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.8.9" |
+            jq -e --arg sha "$SOURCE" '.object.type == "commit" and .object.sha == $sha' >/dev/null
