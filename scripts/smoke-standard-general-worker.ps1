@@ -56,7 +56,7 @@ try {
         $line=[string]$_
         if($line -ceq 'Cold relaunch restored ordered pages, active selection, and an inactive blank tab'){
             Write-WorkerLog 'session-restored'
-        }elseif($line -ceq 'Verified service tabs, persisted opt-in, live WebView focus and explicit full Downloads tab'){
+        }elseif($line -ceq 'Verified service tabs, Downloads overlay and tab, persisted preference and live WebView focus'){
             Write-WorkerLog 'downloads-and-service-verified'
         }elseif($line -ceq 'Clean copy passed'){
             Write-WorkerLog 'clean-copy-verified'
@@ -74,7 +74,7 @@ try {
     Write-WorkerLog 'passed'
     exit 0
 } catch {
-    if($phase -ceq 'installed-smoke' -and $env:NOIVARD_SMOKE_PHASE -cmatch '\A(?:install|startup-and-reinstall|javascript-and-warm-session|download-and-collision|service-and-downloads|cold-session|network-shield|cosmetic-shield|custom-shield-rule|shield-copy-(?:input|owner|value)|reading-and-tab-sets|split-and-transfer|private-save-as|javascript-and-private-window|uninstall)\z'){
+    if($phase -ceq 'installed-smoke' -and $env:NOIVARD_SMOKE_PHASE -cmatch '\A(?:install|startup-and-reinstall|javascript-and-warm-session|download-and-collision|service-and-downloads|service-full-(?:overlay-input|overlay-click|overlay-open|overlay-layout|overlay-return|overlay-dom|optout-settings|optout-save|optout-promote|optout-return|tab-input|tab-click|tab-open|tab-session|cleanup)|cold-session|network-shield|cosmetic-shield|custom-shield-rule|shield-copy-(?:input|owner|value)|reading-and-tab-sets|split-and-transfer|private-save-as|javascript-and-private-window|uninstall)\z'){
         $phase=$env:NOIVARD_SMOKE_PHASE
     }
     Write-WorkerLog ('failed-'+$phase)

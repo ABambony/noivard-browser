@@ -14,7 +14,12 @@ function ConvertFrom-SmokeGeneralEvidence([string]$Name,[string]$Text) {
             'failed-service-and-downloads','failed-cold-session','failed-network-shield','failed-cosmetic-shield',
             'failed-custom-shield-rule','failed-shield-copy-input','failed-shield-copy-owner','failed-shield-copy-value',
             'failed-reading-and-tab-sets','failed-split-and-transfer','failed-private-save-as',
-            'failed-javascript-and-private-window','failed-uninstall'
+            'failed-javascript-and-private-window','failed-uninstall',
+            'failed-service-full-overlay-input','failed-service-full-overlay-click','failed-service-full-overlay-open',
+            'failed-service-full-overlay-layout','failed-service-full-overlay-return','failed-service-full-overlay-dom',
+            'failed-service-full-optout-settings','failed-service-full-optout-save','failed-service-full-optout-promote',
+            'failed-service-full-optout-return','failed-service-full-tab-input','failed-service-full-tab-click',
+            'failed-service-full-tab-open','failed-service-full-tab-session','failed-service-full-cleanup'
         if($lines.Count -gt 16 -or @($lines | Where-Object {$_ -cnotin $allowed}).Count){return $null}
         return ($lines -join "`n")
     }
