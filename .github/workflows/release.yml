@@ -132,12 +132,14 @@ jobs:
           retention-days: 7
       - name: Install, open JavaScript page, reinstall and uninstall
         run: ./scripts/smoke.ps1
-      - name: Keep categorical Downloads corner diagnostics
+      - name: Keep categorical Downloads rendering and input diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: download-edge-qa-${{ github.run_attempt }}
-          path: dist/download-edge-qa/synthetic-corner.txt
+          path: |
+            dist/download-edge-qa/synthetic-corner.txt
+            dist/download-edge-qa/outside-click-focus.txt
           if-no-files-found: ignore
           retention-days: 7
       - name: Record the exact installer that passed all Windows smoke tests

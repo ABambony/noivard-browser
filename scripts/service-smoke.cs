@@ -19,6 +19,9 @@ public static class ServiceSmoke {
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h,int id);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint process);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder cls,int size);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
@@ -86,13 +89,22 @@ public static class ServiceSmoke {
         var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         try {
             Rect client,edit; Point origin=new Point();
-            if (!BelongsTo(GetForegroundWindow(),owner) || !GetClientRect(owner,out client) ||
-                !ClientToScreen(owner,ref origin) || !GetWindowRect(GetDlgItem(owner,101),out edit))
-                throw new Exception("Foreground owner or address field missing");
+            if(!IsWindow(owner))throw new Exception("Downloads owner HWND no longer exists");
+            if(!BelongsTo(GetForegroundWindow(),owner))
+                throw new Exception("Downloads owner is not foreground; "+DownloadsInputState(owner));
+            if(!GetClientRect(owner,out client) || client.R<=0 || client.B<=0)
+                throw new Exception("Downloads owner client bounds unavailable");
+            if(!ClientToScreen(owner,ref origin))throw new Exception("Downloads owner client origin unavailable");
+            var address=GetDlgItem(owner,101);
+            if(address==IntPtr.Zero || !IsWindow(address))throw new Exception("Downloads address EDIT #101 missing");
+            if(!IsWindowVisible(address))throw new Exception("Downloads address EDIT #101 is hidden");
+            if(!GetWindowRect(address,out edit) || edit.R<=edit.L || edit.B<=edit.T)
+                throw new Exception("Downloads address EDIT #101 bounds unavailable");
             double scale=GetDpiForWindow(owner)/96.0;
             var p=new Point{X=origin.X+client.R-(int)Math.Round(63*scale),Y=(edit.T+edit.B)/2};
-            if (WindowFromPoint(p)!=owner || !SetCursorPos(p.X,p.Y))
-                throw new Exception("Physical downloads-arrow target obscured (or layout changed)");
+            var hit=WindowFromPoint(p);
+            if(hit!=owner)throw new Exception("Physical Downloads arrow is obscured; target="+WindowRole(owner,hit));
+            if(!SetCursorPos(p.X,p.Y))throw new Exception("Cannot position the physical Downloads pointer");
             // Separate down and up to let Windows deliver real activation, as with a physical mouse.
             mouse_event(2,0,0,0,UIntPtr.Zero);System.Threading.Thread.Sleep(40);
             mouse_event(4,0,0,0,UIntPtr.Zero);
@@ -388,6 +400,75 @@ public static class ServiceSmoke {
         public Rect caretRect;
     }
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread,ref GuiThreadInfo info);
+    public static bool DownloadsFlyoutHasInput(IntPtr owner,IntPtr fly) {
+        if(fly==IntPtr.Zero || GetForegroundWindow()!=fly || GetWindow(fly,4)!=owner)return false;
+        var info=new GuiThreadInfo{size=Marshal.SizeOf(typeof(GuiThreadInfo))};
+        return GetGUIThreadInfo(0,ref info) && (info.focus==fly || IsChild(fly,info.focus));
+    }
+    // Captures Win32 topology only, never a title, address, text, raw HWND or PID.
+    public sealed class DownloadsInputProbe {
+        public bool OwnerExists,ForegroundBelongs,ClientBounds,ClientOrigin,AddressExists,AddressVisible,AddressBounds;
+        internal string Foreground,ForegroundQueue,OwnerQueue;
+        public bool Ready {
+            get {return OwnerExists && ForegroundBelongs && ClientBounds && ClientOrigin &&
+                AddressExists && AddressVisible && AddressBounds;}
+        }
+        public override string ToString() {
+            return "owner="+OwnerExists+" foreground="+Foreground+" belongs="+ForegroundBelongs+
+                " client="+ClientBounds+" origin="+ClientOrigin+" address="+AddressExists+
+                " addressVisible="+AddressVisible+" addressBounds="+AddressBounds+
+                " liveQueue=["+ForegroundQueue+"] ownerQueue=["+OwnerQueue+"]";
+        }
+    }
+    static string WindowRole(IntPtr owner,IntPtr window) {
+        if(window==IntPtr.Zero)return "none";
+        if(!IsWindow(window))return "stale";
+        string role=window==owner?"owner":IsChild(owner,window)?"owner-child":BelongsTo(window,owner)?"owned":"foreign";
+        uint process,ownerProcess;
+        uint thread=GetWindowThreadProcessId(window,out process);
+        uint ownerThread=GetWindowThreadProcessId(owner,out ownerProcess);
+        var cls=new StringBuilder(100);
+        string raw=GetClassName(window,cls,cls.Capacity)>0?cls.ToString():"";
+        // Use only fixed class categories in shared CI artifacts.
+        string kind=raw.StartsWith("NOIVARD",StringComparison.Ordinal)?"browser":
+            raw.StartsWith("Chrome_",StringComparison.Ordinal)?"webview":
+            raw=="Edit" || raw=="EDIT"?"edit":
+            raw=="Static" || raw=="STATIC"?"static":
+            raw=="Button" || raw=="BUTTON"?"button":
+            raw=="#32770"?"dialog":
+            raw=="Shell_TrayWnd" || raw=="Shell_SecondaryTrayWnd"?"taskbar":
+            raw=="Progman" || raw=="WorkerW"?"desktop":"other";
+        return role+"/"+kind+"/process="+(process!=0 && process==ownerProcess?"browser":"other")+
+            "/thread="+(thread!=0 && thread==ownerThread?"owner":"other");
+    }
+    static string QueueState(IntPtr owner,uint thread) {
+        var info=new GuiThreadInfo{size=Marshal.SizeOf(typeof(GuiThreadInfo))};
+        if(!GetGUIThreadInfo(thread,ref info))return "unavailable";
+        return "active="+WindowRole(owner,info.active)+" focus="+WindowRole(owner,info.focus)+
+            " capture="+WindowRole(owner,info.capture);
+    }
+    public static DownloadsInputProbe DownloadsInputState(IntPtr owner) {
+        var dpi=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var observed=new DownloadsInputProbe();
+            Rect r; Point origin=new Point();
+            var foreground=GetForegroundWindow();
+            observed.OwnerExists=IsWindow(owner);
+            observed.ForegroundBelongs=BelongsTo(foreground,owner);
+            observed.Foreground=WindowRole(owner,foreground);
+            observed.ClientBounds=GetClientRect(owner,out r) && r.R>0 && r.B>0;
+            observed.ClientOrigin=ClientToScreen(owner,ref origin);
+            var address=GetDlgItem(owner,101);
+            observed.AddressExists=address!=IntPtr.Zero && IsWindow(address);
+            observed.AddressVisible=observed.AddressExists && IsWindowVisible(address);
+            observed.AddressBounds=observed.AddressExists && GetWindowRect(address,out r) && r.R>r.L && r.B>r.T;
+            uint ownerProcess;
+            uint thread=GetWindowThreadProcessId(owner,out ownerProcess);
+            observed.ForegroundQueue=QueueState(owner,0);
+            observed.OwnerQueue=thread==0?"unavailable":QueueState(owner,thread);
+            return observed;
+        } finally {if(dpi!=IntPtr.Zero)SetThreadDpiAwarenessContext(dpi);}
+    }
     [DllImport("user32.dll")] static extern void keybd_event(byte vk,byte scan,uint flags,UIntPtr extra);
     public static void SelectFirstSettingsResult(IntPtr owner) {
         var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));

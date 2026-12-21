@@ -177,11 +177,51 @@ input.addEventListener('input',show); show()
         [ServiceSmoke]::ClickDownloadsArrow($owner)
         $fly=Wait-ServiceFlyout $owner
         # Real outside click on the same local WebView must dismiss without navigation.
-        [ServiceSmoke]::ClickLivePage($owner)
-        Wait-StablyClosedFlyout $owner
-        $null=WaitOwnerTitle $owner $after
-        [ServiceSmoke]::ClickDownloadsArrow($owner)
-        $fly=Wait-ServiceFlyout $owner
+        # Do not force activation: Windows can briefly have no foreground HWND
+        # during the native handoff. The actual click must return keyboard focus.
+        $trace=[Collections.Generic.List[string]]::new()
+        $elapsed=[Diagnostics.Stopwatch]::StartNew()
+        try {
+            # Visibility can be published before the flyout receives active/input
+            # focus. Test a handoff from an actually active native Downloads popup.
+            $trace.Add("after flyout became visible: $([ServiceSmoke]::DownloadsInputState($owner))")
+            $null=Wait-ServiceState { [ServiceSmoke]::DownloadsFlyoutHasInput($owner,$fly) } 'active Downloads flyout before outside click'
+            $trace.Add("before mouse down: $([ServiceSmoke]::DownloadsInputState($owner))")
+            [ServiceSmoke]::ClickLivePage($owner)
+            $trace.Add("after mouse up: $([ServiceSmoke]::DownloadsInputState($owner))")
+            Wait-StablyClosedFlyout $owner
+            $null=WaitOwnerTitle $owner $after
+            $settle=[Diagnostics.Stopwatch]::StartNew()
+            $last=''
+            $readyCount=0
+            do {
+                $state=[ServiceSmoke]::DownloadsInputState($owner)
+                $desc=$state.ToString()
+                if($desc -cne $last){
+                    $trace.Add("passive settle +$($settle.ElapsedMilliseconds) ms: $desc")
+                    $last=$desc
+                }
+                if($state.Ready){$readyCount++}else{$readyCount=0}
+                if($readyCount -ge 2){break}
+                Start-Sleep -Milliseconds 50
+            } while($settle.ElapsedMilliseconds -lt 2400)
+            if($readyCount -lt 2){throw "Outside click did not restore the usable foreground owner: $last"}
+            SendToBrowser $owner 'outside'
+            $expected=$after.Replace('liveagainarrowescape —','liveagainarrowescapeoutside —')
+            if($expected -ceq $after){throw 'The outside-click DOM checkpoint is malformed'}
+            try { $null=WaitOwnerTitle $owner $expected }
+            catch { throw 'Outside click did not restore typing to the same live WebView input' }
+            $trace.Add("same live DOM accepted outside-click typing at $($elapsed.ElapsedMilliseconds) ms")
+            [ServiceSmoke]::ClickDownloadsArrow($owner)
+            $fly=Wait-ServiceFlyout $owner
+            $trace.Add("physical Downloads arrow reopened at $($elapsed.ElapsedMilliseconds) ms")
+        } finally {
+            $trace.Add("last input state: $([ServiceSmoke]::DownloadsInputState($owner))")
+            if($edgeReport){
+                [IO.File]::WriteAllLines((Join-Path ([IO.Path]::GetDirectoryName($edgeReport)) 'outside-click-focus.txt'),$trace.ToArray())
+            }
+            foreach($line in $trace){Write-Host $line}
+        }
         [ServiceSmoke]::AllDownloads($fly)
         $null=WaitOwnerTitle $owner 'Загрузки*'
         if ([ServiceSmoke]::Child($owner,$cardClass,$null) -ne [IntPtr]::Zero) {throw 'All downloads opened as an overlay'}
