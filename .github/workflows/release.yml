@@ -107,6 +107,7 @@ jobs:
       EXPECTED_VERSION: ${{ needs.build.outputs.version }}
       EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
       EXPECTED_SOURCE: ${{ needs.build.outputs.source }}
+      EXPECTED_EXE_SHA256: ${{ needs.build.outputs.executable-digest }}
     steps:
       - uses: actions/checkout@v4
         with:

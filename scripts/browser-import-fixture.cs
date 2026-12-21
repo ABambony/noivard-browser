@@ -9,12 +9,17 @@ using System.Threading;
 public sealed class ImportTripwire : IDisposable {
     readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
     readonly Thread thread;
-    int attempts;
+    int attempts,translationCanaries,translationProviders;
+    readonly bool readTranslationProbe;
     volatile bool stopped;
     public string Url { get; private set; }
     public int Attempts { get { return Volatile.Read(ref attempts); } }
+    public int TranslationCanaries { get { return Volatile.Read(ref translationCanaries); } }
+    public int TranslationProviders { get { return Volatile.Read(ref translationProviders); } }
 
-    public ImportTripwire() {
+    public ImportTripwire() : this(false) {}
+    public ImportTripwire(bool readTranslationProbe) {
+        this.readTranslationProbe=readTranslationProbe;
         listener.Start();
         Url = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port;
         thread = new Thread(Run); thread.IsBackground = true; thread.Start();
@@ -24,8 +29,24 @@ public sealed class ImportTripwire : IDisposable {
             try {
                 using (var client = listener.AcceptTcpClient()) {
                     Interlocked.Increment(ref attempts);
-                    // A connection alone fails the test. No imported URL is
-                    // ever fetched by the test or served as active content.
+                    // No upstream connection or response, ever. For the
+                    // translation smoke only, recognize exact synthetic CONNECT
+                    // control lines without saving headers or arbitrary bytes.
+                    if(readTranslationProbe) {
+                        client.ReceiveTimeout=300;
+                        try {
+                            var raw=new byte[128];int count=0;var stream=client.GetStream();
+                            while(count<raw.Length) {
+                                int b=stream.ReadByte();if(b<0 || b==10)break;
+                                raw[count++]=(byte)b;
+                            }
+                            string line=Encoding.ASCII.GetString(raw,0,count).TrimEnd('\r');
+                            if(line=="CONNECT noivard-translation-proxy.test:443 HTTP/1.1")
+                                Interlocked.Increment(ref translationCanaries);
+                            if(line=="CONNECT www.deepl.com:443 HTTP/1.1")
+                                Interlocked.Increment(ref translationProviders);
+                        } catch(IOException) {} catch(SocketException) {}
+                    }
                 }
             } catch (SocketException) { if (!stopped) throw; }
               catch (ObjectDisposedException) { if (!stopped) throw; }

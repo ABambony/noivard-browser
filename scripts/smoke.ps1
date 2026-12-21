@@ -9,6 +9,7 @@ $profileDir = Join-Path $env:LOCALAPPDATA 'NOIVARD Studio/Browser'
 $profileFile = Join-Path $profileDir profile.txt
 if ((Test-Path $dir) -or (Test-Path $key) -or (Test-Path $profileDir)) { throw 'Not a clean user' }
 . (Join-Path $PSScriptRoot 'service-smoke.ps1')
+. (Join-Path $PSScriptRoot 'smoke-medium-browser.ps1')
 function Install-Browser {
     $task = Start-Process $setup -ArgumentList '/S' -PassThru -Wait
     if ($task.ExitCode -ne 0) { throw "Installer failed $($task.ExitCode)" }
@@ -46,9 +47,11 @@ $server = Start-Process python -ArgumentList ('"' + (Resolve-Path ./scripts/slow
 try {
     Start-Sleep -Seconds 2
     if ($server.HasExited) { throw 'Local test server failed' }
-    function Test-Page([string]$expected, [string]$url='http://127.0.0.1:17836/', [switch]$fresh) {
+    function Test-Page([string]$expected, [string]$url='http://127.0.0.1:17836/', [switch]$fresh, [switch]$Medium) {
         $launchArgs = if ($fresh) { @('--new-window',$url) } else { @($url) }
-        $page = Start-Process $exe -ArgumentList $launchArgs -PassThru
+        $page = if($Medium){
+            Start-VerifiedMediumBrowser -Executable $exe -Arguments $launchArgs -Installed -ExpectedExeSha256 $env:EXPECTED_EXE_SHA256
+        }else{Start-Process $exe -ArgumentList $launchArgs -PassThru}
         try {
             for ($i=0; $i -lt 100; $i++) {
                 Start-Sleep -Milliseconds 400

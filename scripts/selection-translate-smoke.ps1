@@ -8,11 +8,15 @@
 )
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'page-tools-profile.ps1')
+. (Join-Path $PSScriptRoot 'smoke-medium-browser.ps1')
+. (Join-Path $PSScriptRoot 'selection-translation-egress.ps1')
+Import-SmokeMediumBrowser
 $installedFixture=$null
 Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs'),(Join-Path $PSScriptRoot 'browser-import-fixture.cs'),
     (Join-Path $PSScriptRoot 'omnibox-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-origin.cs')
-$s=[PageToolsOrigin]::new();$trip=[ImportTripwire]::new()
-$p=$null;$provider=$null;$saved=@{}
+$s=[PageToolsOrigin]::new();$trip=[ImportTripwire]::new($true)
+$p=$null;$provider=$null;$guard=$null;$runtimeProcess=$null;$firewallName=$null;$saved=@{}
+$positiveParentId=0;$positiveStart=$null
 $t=[char]9;$n=[char]10;$utf8=[Text.UTF8Encoding]::new($false)
 $root=Join-Path ([IO.Path]::GetTempPath()) ('noivard-translation-'+[guid]::NewGuid().ToString('N'))
 $profile=Join-Path $root 'NOIVARD Studio/Preview'
@@ -28,9 +32,9 @@ function Keys([string]$text) {
     if(![ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner)){throw 'Refusing keys outside verified fixture window'}
     $shell.SendKeys($text)
 }
-function New-Browser($options) {
-    $pnew=if($options){Start-Process -FilePath $exe -ArgumentList $options -PassThru}else{Start-Process -FilePath $exe -PassThru}
-    return $pnew
+function New-Browser([string[]]$options) {
+    Start-VerifiedMediumBrowser -Executable $exe -Arguments $options -Installed:$InstalledDisposableRunner `
+        -ExpectedExeSha256 $ExpectedExeSha256
 }
 function Modal {
     Await {
@@ -94,6 +98,15 @@ try{
             $conn=[Net.Sockets.TcpClient]::new()
             try{$conn.Connect('127.0.0.1',([uri]$trip.Url).Port);$null=Await {$trip.Attempts -eq 1} 'closed proxy detects local attempts'}
             finally{$conn.Dispose()}
+            foreach($connect in 'unrelated.test','noivard-translation-proxy.test','www.deepl.com'){
+                $conn=[Net.Sockets.TcpClient]::new()
+                try{
+                    $conn.Connect('127.0.0.1',([uri]$trip.Url).Port)
+                    $bytes=[Text.Encoding]::ASCII.GetBytes("CONNECT ${connect}:443 HTTP/1.1`r`n`r`n")
+                    $conn.GetStream().Write($bytes,0,$bytes.Length)
+                }finally{$conn.Dispose()}
+            }
+            $null=Await {$trip.Attempts -eq 4 -and $trip.TranslationCanaries -eq 1 -and $trip.TranslationProviders -eq 1} 'exact fixture CONNECT classifier'
         }finally{$client.Dispose()}
         'PASS: shared helpers compile, synthetic selection fixture and non-forwarding proxy work. No Windows UI.'
         return
@@ -116,6 +129,21 @@ try{
     $env:WEBVIEW2_USER_DATA_FOLDER=$null
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--disable-background-networking --disable-component-update --proxy-server='+$trip.Url+
         ' --proxy-bypass-list=127.0.0.1;localhost --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"'
+    if($InstalledDisposableRunner){
+        # This is a reserved test name, not a service. Keep this verified private
+        # browser alive so the later child uses the same PrivateWeb runtime.
+        $privateWeb=Join-Path $profile 'PrivateWeb'
+        $guard=New-Browser @('--private','--new-window','https://noivard-translation-proxy.test/')
+        $null=Await {$trip.TranslationCanaries -gt 0} 'reserved private HTTPS CONNECT through the closed local proxy'
+        $runtime=Await {Get-TranslationPrivateRuntime $privateWeb} 'one WebView2 browser process owning the exact private fixture directory'
+        $runtimeProcess=Get-Process -Id $runtime.ProcessId -ErrorAction Stop
+        $null=$runtimeProcess.Handle # retain this specific process, not a later recycled PID
+        $runtimeImage=$runtime.ExecutablePath
+        if(!$runtimeImage -or $guard.HasExited -or $runtimeProcess.HasExited){throw 'Private proxy guard exited before egress certification'}
+        $firewallName='NOIVARD-translation-qa-'+[guid]::NewGuid().ToString('N')
+        Install-TranslationEgressFence $firewallName $runtimeImage
+        Write-Host 'Verified Medium private fixture, exact reserved CONNECT, and active program-only WebView2 egress fence'
+    }
     $p=New-Browser @()
     $owner=Await {if($p.MainWindowHandle){$p.MainWindowHandle}} 'ordinary browser frame'
     $shell=New-Object -ComObject WScript.Shell;$null=$shell.AppActivate($p.Id)
@@ -149,10 +177,25 @@ try{
     if([ImportUi]::DefaultButton($dlg) -ne 2){
         throw 'This runtime only offers the MessageBox fallback; do not exercise positive copy in the automated fixture'
     }
-    $beforeOpen=$trip.Attempts
-    [ImportUi]::ClickButton($dlg,101) # Open without copying; never paste or interact with provider.
+    # No actual provider URL may be triggered unless the same private runtime
+    # is still pinned under the active, independently verified OS egress block.
+    if(!$firewallName -or !$guard -or $guard.HasExited -or !$runtimeProcess -or $runtimeProcess.HasExited){
+        throw 'Positive provider action withheld: no active disposable-runner egress fence'
+    }
+    $currentRuntime=Get-TranslationPrivateRuntime $privateWeb
+    if(!$currentRuntime -or $currentRuntime.ProcessId -ne $runtimeProcess.Id -or
+       $currentRuntime.CreationDate -ne $runtime.CreationDate -or $currentRuntime.ExecutablePath -ne $runtimeImage){
+        throw 'Positive provider action withheld: the verified private runtime changed'
+    }
+    Test-TranslationEgressPolicy $firewallName $runtimeImage
+    $beforeOpen=$trip.TranslationProviders
+    if($beforeOpen -ne 0){throw 'Provider was contacted before explicit positive fixture action'}
+    $positiveParentId=$p.Id
+    $positiveStart=[DateTime]::UtcNow.AddSeconds(-1)
+    [ImportUi]::ClickButton($dlg,101) # Closed local proxy only; never paste or submit text.
     $child=Await {$cs=Provider-Children;if($cs.Count -eq 1){$cs[0]}} 'one isolated provider process'
     $provider=Get-Process -Id $child.ProcessId
+    [SmokeMediumBrowser]::AssertMedium($provider)
     $landing='https://www.deepl.com/translator'
     if(!$child.CommandLine.Contains($landing) -or !$child.CommandLine.Contains('--private') -or
        $child.CommandLine.Contains('Ordinary selected thyme')){
@@ -163,7 +206,7 @@ try{
         !$provider.HasExited -and $provider.MainWindowHandle -ne [IntPtr]::Zero -and
           [OmniboxFixture]::EditText($provider.MainWindowHandle,101) -ceq $landing
     } 'provider address is the exact empty landing URL'
-    $null=Await {$trip.Attempts -gt $beforeOpen} 'only the dead local proxy received the explicit provider navigation'
+    $null=Await {$trip.TranslationProviders -gt $beforeOpen} 'exact private provider CONNECT at the non-forwarding proxy'
     if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Open without copying changed Clipboard sequence'}
     if(!$provider.CloseMainWindow() -or !$provider.WaitForExit(12000)){throw 'Synthetic provider window did not close'}
     $provider.Dispose();$provider=$null
@@ -192,7 +235,39 @@ try{
     if((Get-FileHash -LiteralPath $file).Hash -cne $hash){throw 'Private attempt changed the ordinary profile'}
     'PASS: selected text only, provider choice, default cancel, non-copy empty private handoff intercepted locally, no automatic action in editable/private context.'
 }finally{
-    foreach($active in $provider,$p){if($active){if(!$active.HasExited){$active.Kill();$null=$active.WaitForExit(8000)};$active.Dispose()}}
+    foreach($active in $provider,$p,$guard){
+        if($active){
+            if(!$active.HasExited){
+                $active.Kill($true)
+                if(!$active.WaitForExit(8000)){throw 'Fixture still owns a browser; the egress block remains in place'}
+            }
+            $active.Dispose()
+        }
+    }
+    if($positiveParentId){Stop-TranslationFixtureChildren $positiveParentId $positiveStart $exe}
+    if($runtimeProcess){
+        if(!$runtimeProcess.WaitForExit(6000)){
+            $runtimeProcess.Kill($true)
+            if(!$runtimeProcess.WaitForExit(6000)){throw 'Private runtime still active; the egress block remains in place'}
+        }
+        $runtimeProcess.Dispose()
+    }
+    if($firewallName){
+        if((Get-TranslationPrivateRuntime $privateWeb) -or
+            ($positiveParentId -and @(Get-TranslationFixtureChildren $positiveParentId $positiveStart $exe).Count)){
+            throw 'Private fixture remains active; leave the scoped egress fence on this disposable runner'
+        }
+        $rule=Get-NetFirewallRule -PolicyStore PersistentStore -Name $firewallName -ErrorAction SilentlyContinue
+        if($rule){
+            if($rule.Description -cne "Only synthetic NOIVARD translation QA: $firewallName"){
+                throw 'Refusing to remove a rule not owned by this disposable fixture'
+            }
+            $rule|Remove-NetFirewallRule -ErrorAction Stop
+        }
+        if(Get-NetFirewallRule -PolicyStore ActiveStore -Name $firewallName -ErrorAction SilentlyContinue){
+            throw 'Could not remove the test-only WebView2 egress fence'
+        }
+    }
     foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key],'Process')}
     $s.Dispose();$trip.Dispose()
     if($installedFixture){Remove-PageToolsInstalledFixture $installedFixture}
