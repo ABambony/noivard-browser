@@ -195,6 +195,7 @@ pub fn startup(prefs: Prefs, private: bool, dir: PathBuf) -> App {
     let mut a = restored.unwrap_or_else(|| {
         let mut startup = prefs.clone();
         if leader.is_none() || args.iter().any(|s| s == "--new-window") {
+            startup.take_tabs(Prefs::default());
             startup.v[1] = 0;
         }
         let mut a = App::new(startup, false, dir.clone());

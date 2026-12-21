@@ -154,7 +154,12 @@ fn caption(a: &App, act: Act) -> Option<String> {
         match act {
             Act::Open(ADD, i) => {
                 let link = a.prefs.pins.get(i)?;
-                return Some(format!("{}\r\n{}", link.label, host(&link.url)?));
+                let site = host(&link.url)?;
+                return Some(if i < 9 {
+                    format!("{}\r\n{site}  ·  Alt+{}", link.label, i + 1)
+                } else {
+                    format!("{}\r\n{site}", link.label)
+                });
             }
             Act::CopyPath(_) => "Копировать путь",
             Act::ClearFilter => "Очистить поиск  ·  Esc",

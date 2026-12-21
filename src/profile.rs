@@ -46,6 +46,7 @@ impl Prefs {
             Err(e) => return Err(e),
         };
         let v: serde_json::Value = serde_json::from_slice(&data)?;
+        p.v[40] = 0; // The legacy JSON profile predates the wide board.
         for (key, list, limit) in [
             ("pins", &mut p.pins, super::MAX_PINS),
             ("stars", &mut p.stars, usize::MAX),
@@ -113,7 +114,6 @@ impl Prefs {
             && self.tab_flags == old.tab_flags
             && self.tab_zoom == old.tab_zoom
             && self.layout == old.layout
-            && self.v[1] == 1
         {
             self.recent = other.recent;
             self.session = other.session;
@@ -121,9 +121,6 @@ impl Prefs {
             self.tab_flags = other.tab_flags;
             self.tab_zoom = other.tab_zoom;
             self.layout = other.layout;
-        }
-        if self.v[1] != 1 {
-            self.take_tabs(Prefs::default());
         }
         if self.v[14] == 0 {
             self.recent.clear();

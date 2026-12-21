@@ -81,9 +81,9 @@ const MAX_PINS: usize = 18;
 const OPTS: [(&str, usize, &[&str], usize); 49] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
-        "При запуске",
+        "Если нет сохранённых вкладок",
         GENERAL,
-        &["Новая вкладка", "Прошлые вкладки", "Домашний сайт"],
+        &["Новая вкладка", "Стартовая", "Домашний сайт"],
         1,
     ),
     (
@@ -156,7 +156,7 @@ const OPTS: [(&str, usize, &[&str], usize); 49] = [
     ("Звезда в адресной строке", LOOK, &[], 1),
     ("Кнопка домашней страницы", LOOK, &[], 1),
     ("Анимация интерфейса", LOOK, &[], 1),
-    ("Форма ярлыков", LOOK, &["Квадрат", "Круг", "Плитка"], 0),
+    ("Форма ярлыков", LOOK, &["Квадрат", "Круг", "Табло"], 2),
     ("Размер ярлыков", LOOK, &["Мелкие", "Обычные", "Крупные"], 1),
     ("Подписи ярлыков", LOOK, &[], 1),
     ("Логотип на стартовой", LOOK, &[], 1),
@@ -479,6 +479,9 @@ impl Prefs {
         if !s.starts_with("VALE3\n") && !s.starts_with("NOIVARD4\n") {
             return p;
         }
+        // Profiles from before shortcut shapes used the square grid. An
+        // explicit choice below still wins, including an existing wide grid.
+        p.v[40] = 0;
         p.pins.clear();
         for line in s.lines() {
             let mut a = line.split('\t');
@@ -580,7 +583,7 @@ impl Prefs {
                 p.v[1] = 1;
             }
         }
-        if p.v[14] == 0 || p.v[1] != 1 {
+        if p.v[14] == 0 {
             p.recent.clear();
         }
         p.layout = p.layout.filter(|([l, r], _)| {
@@ -770,7 +773,7 @@ impl App {
             dir,
             prefs,
         };
-        if !private && a.prefs.v[1] == 1 {
+        if !private {
             if a.prefs.v[14] != 0 {
                 a.closed = a.prefs.recent.clone();
             }
@@ -811,22 +814,25 @@ impl App {
             self.select(self.tabs.len() - 1)
         }
     }
-    fn remember_closed(&mut self, index: usize, tab: Tab) {
+    fn push_closed(recent: &mut Vec<(usize, library::SavedTab)>, index: usize, tab: &Tab) {
         if !web(&tab.link.url) {
             return;
         }
-        if self.closed.len() >= 24 {
-            self.closed.remove(0);
+        if recent.len() >= 24 {
+            recent.remove(0);
         }
-        self.closed.push((
+        recent.push((
             index,
             library::SavedTab {
-                link: tab.link,
+                link: tab.link.clone(),
                 zoom: tab.zoom,
                 pinned: tab.pinned,
                 muted: tab.muted,
             },
         ));
+    }
+    fn remember_closed(&mut self, index: usize, tab: Tab) {
+        Self::push_closed(&mut self.closed, index, &tab);
     }
     fn reopen(&mut self) -> bool {
         let Some((index, saved)) = self.closed.pop() else {
@@ -932,61 +938,103 @@ impl App {
         }
     }
     fn checkpoint(&mut self) -> std::io::Result<()> {
+        self.checkpoint_window(false)
+    }
+    fn meaningful_window(&self) -> bool {
+        !self.private
+            && (self
+                .tabs
+                .iter()
+                .filter(|tab| tab.link.url.is_empty())
+                .take(2)
+                .count()
+                > 1
+                || self.tabs.iter().any(|tab| {
+                    web(&tab.link.url)
+                        || (tab.link.url.is_empty()
+                            && (tab.pinned || tab.muted || tab.zoom != ZOOMS[self.prefs.v[19]]))
+                }))
+    }
+    fn checkpoint_on_exit(&mut self, last_tab_closed: bool) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if self.secondary && !last_tab_closed && self.meaningful_window() {
+            // If the original window has already closed, its OS sharing lock
+            // is gone and this meaningful window can become the last session.
+            // Never replace another live window's session, and never promote
+            // a fresh auxiliary window just for opening or autosaving it.
+            if let Some(lock) = win::restart::primary(&self.dir) {
+                self.primary = Some(lock);
+                self.secondary = false;
+            }
+        }
+        self.checkpoint_window(last_tab_closed)
+    }
+    fn checkpoint_window(&mut self, last_tab_closed: bool) -> std::io::Result<()> {
         if self.private {
             return Ok(());
         }
         #[cfg(windows)]
         if self.secondary {
-            self.primary = win::restart::primary(&self.dir);
-            self.secondary = self.primary.is_none();
-            if self.secondary {
-                return self.persist();
-            }
+            // A secondary window may save shared settings, but cannot
+            // replace the ordinary tab session while it has no lock.
+            return self.persist();
         }
         let mut snapshot = Prefs::default();
         snapshot.v = self.prefs.v;
-        self.capture_tabs(&mut snapshot, false);
+        self.capture_tabs(&mut snapshot, last_tab_closed);
         self.prefs.take_tabs(snapshot);
         self.persist()
     }
-    fn capture_tabs(&self, p: &mut Prefs, force: bool) {
+    fn capture_tabs(&self, p: &mut Prefs, last_tab_closed: bool) {
         p.session.clear();
         p.tab_flags.clear();
         p.tab_zoom.clear();
         p.layout = None;
         p.selected = 0;
         p.recent.clear();
-        if force || p.v[1] == 1 {
-            if p.v[1] == 1 && p.v[14] != 0 {
-                p.recent = self.closed.clone();
+        if self.private {
+            return;
+        }
+        if p.v[14] != 0 {
+            p.recent = self.closed.clone();
+        }
+        if last_tab_closed {
+            // Ctrl+W on the only tab is not the same as closing the window.
+            // Don't reopen that site on launch; keep it in Ctrl+Shift+T.
+            if p.v[14] != 0 {
+                Self::push_closed(&mut p.recent, self.at, self.tab());
             }
-            let preserve_empty = force || self.tabs.iter().any(|t| web(&t.link.url));
-            let mut sides = [None; 2];
-            for (i, t) in self.tabs.iter().enumerate() {
-                if web(&t.link.url)
-                    || (preserve_empty
-                        && t.link.url.is_empty()
-                        && (force || i == self.at || t.pinned))
+            return;
+        }
+        let mut sides = [None; 2];
+        for (i, t) in self.tabs.iter().enumerate() {
+            if web(&t.link.url) || t.link.url.is_empty() {
+                if let Some(side) = self
+                    .split
+                    .and_then(|pair| pair.iter().position(|&id| id == t.id))
                 {
-                    if let Some(side) = self
-                        .split
-                        .and_then(|pair| pair.iter().position(|&id| id == t.id))
-                    {
-                        sides[side] = Some(p.session.len());
-                    }
-                    p.tab_zoom.push(t.zoom);
-                    if i == self.at {
-                        p.selected = p.session.len()
-                    }
-                    p.session.push(t.link.clone());
-                    p.tab_flags.push((t.pinned, t.muted));
+                    sides[side] = Some(p.session.len());
                 }
-            }
-            if let [Some(l), Some(r)] = sides {
-                if self.split.is_some_and(|pair| pair.contains(&self.tab().id)) {
-                    p.layout = Some(([l, r], self.ratio));
+                p.tab_zoom.push(t.zoom);
+                if i == self.at {
+                    p.selected = p.session.len()
                 }
+                p.session.push(t.link.clone());
+                p.tab_flags.push((t.pinned, t.muted));
             }
+        }
+        if let [Some(l), Some(r)] = sides {
+            if self.split.is_some_and(|pair| pair.contains(&self.tab().id)) {
+                p.layout = Some(([l, r], self.ratio));
+            }
+        }
+    }
+    fn startup_link(&mut self, url: &str, fresh: bool) {
+        let link = Link::new("Сайт", url);
+        if fresh && self.tabs.len() == 1 && self.home() && !self.tab().pinned {
+            self.tabs[self.at].link = link;
+        } else {
+            self.add(link, true);
         }
     }
     fn tab(&self) -> &Tab {

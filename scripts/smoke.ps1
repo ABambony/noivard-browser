@@ -45,8 +45,9 @@ $server = Start-Process python -ArgumentList ('"' + (Resolve-Path ./scripts/slow
 try {
     Start-Sleep -Seconds 2
     if ($server.HasExited) { throw 'Local test server failed' }
-    function Test-Page([string]$expected, [string]$url='http://127.0.0.1:17836/') {
-        $page = Start-Process $exe -ArgumentList $url -PassThru
+    function Test-Page([string]$expected, [string]$url='http://127.0.0.1:17836/', [switch]$fresh) {
+        $launchArgs = if ($fresh) { @('--new-window',$url) } else { @($url) }
+        $page = Start-Process $exe -ArgumentList $launchArgs -PassThru
         try {
             for ($i=0; $i -lt 100; $i++) {
                 Start-Sleep -Milliseconds 400
@@ -78,7 +79,8 @@ try {
         if($resumed.MainWindowTitle -notlike 'Ready-42*'){throw 'Session did not restore on startup'}
         if(!$resumed.CloseMainWindow() -or !$resumed.WaitForExit(8000)){throw 'Exit after session restore failed'}
     }finally{if(!$resumed.HasExited){$resumed.Kill()}}
-    [IO.File]::WriteAllText($profileFile,$sessionText.Replace("O`t1`t1`n","O`t1`t0`n"))
+    # Independent scenarios use --new-window. A legacy startup preference is
+    # not a session reset, and must never be used to disable restoration.
     # A local download must use the configured directory, keep existing files and
     # record the final, collision-free name reported by WebView2.
     $target = New-Item -ItemType Directory -Path "$root/Тест загрузки"
@@ -89,7 +91,7 @@ try {
     [IO.File]::WriteAllText("$target/test.txt","original")
     [IO.File]::WriteAllText("$www/file.txt","NOIVARD-test")
     Set-Content -Path "$www/save.html" -Encoding utf8 -Value '<!doctype html><title>SaveTest</title><a id="save" href="file.txt" download="test.txt">file</a><script>document.getElementById("save").click()</script>'
-    $page = Start-Process $exe -ArgumentList 'http://127.0.0.1:17836/save.html' -PassThru
+    $page = Start-Process $exe -ArgumentList '--new-window','http://127.0.0.1:17836/save.html' -PassThru
     try {
         for ($i=0; $i -lt 60; $i++) {
             Start-Sleep -Milliseconds 400
@@ -148,6 +150,11 @@ public class BrowserWindow {
         int step=Math.Clamp((height-92-99)/14,21,41);
         int x,y;
         switch(button) {
+            // Normal horizontal strip, no pinned tabs; pick stable hit centers in DIPs.
+            case "session-add-third": x=48+2*Math.Min(245,(width-286)/2)+18; y=22; break;
+            case "session-second-of-three": x=48+Math.Min(245,(width-286)/3)*3/2; y=22; break;
+            case "session-third-of-three": x=48+Math.Min(245,(width-286)/3)*5/2; y=22; break;
+            case "session-first": x=99; y=22; break;
             case "copy": x=right-panel/6; y=262; break;
             case "restore": x=right-180; y=282; break;
             case "vertical": x=22; y=18; break;
@@ -173,18 +180,56 @@ public class BrowserWindow {
     }
 }
 '@
-    function Wait-Title($page, $pattern) {
+    function Wait-Title($page, $pattern, [string]$notTitle = '') {
         for ($i=0; $i -lt 140; $i++) {
             Start-Sleep -Milliseconds 150
             $page.Refresh()
             if ($page.HasExited) {throw 'Browser exited unexpectedly'}
-            if ($page.MainWindowTitle -like $pattern) {
+            if ($page.MainWindowTitle -like $pattern -and $page.MainWindowTitle -cne $notTitle) {
                 Write-Host "Window title $($page.MainWindowTitle)"
                 return
             }
         }
         throw "Expected $pattern, got $($page.MainWindowTitle)"
     }
+    # Resume the real session saved above. The window opens the second local URL,
+    # then creates a third, blank tab through the UI. It must not drop that blank
+    # tab just because a different tab was selected when the window closed.
+    $sessionControls = [IO.File]::ReadAllText($profileFile)
+    # Exercise an existing profile whose old startup preference was "new tab".
+    $resumeFixture = $sessionText.Replace("O`t1`t1`n","O`t1`t0`n").Replace("O`t39`t1`n","O`t39`t0`n")
+    [IO.File]::WriteAllText($profileFile,$resumeFixture)
+    $secondUrl = 'http://127.0.0.1:17836/session-two.html'
+    Set-Content "$www/session-two.html" -Encoding utf8 -Value '<!doctype html><script>document.title="SessionTwo-"+Date.now()</script>'
+    $page = Start-Process $exe -ArgumentList $secondUrl -PassThru
+    try {
+        Wait-Title $page 'SessionTwo-*'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'session-add-third')
+        Wait-Title $page 'Новая вкладка — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'session-second-of-three')
+        Wait-Title $page 'SessionTwo-*'
+        $priorTitle = $page.MainWindowTitle
+        if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000) -or $page.ExitCode -ne 0) {throw 'Normal session close failed'}
+        $lines = [IO.File]::ReadAllLines($profileFile)
+        $tabs = @($lines | Where-Object {$_ -ceq 'N' -or $_.StartsWith("T`t")})
+        if ($tabs.Count -ne 3 -or $tabs[0] -cne "T`tReady-42`thttp://127.0.0.1:17836/" -or
+            !$tabs[1].EndsWith("`t$secondUrl") -or $tabs[2] -cne 'N' -or $lines -cnotcontains "A`t1") {
+            throw 'Graceful close lost tab order, selection, or inactive blank tab'
+        }
+        # Launch normally, without URL/restore switches. A different JS-generated
+        # title proves the selected WebView reloaded; its old saved title is not enough.
+        $page = Start-Process $exe -PassThru
+        Wait-Title $page 'SessionTwo-*' $priorTitle
+        [BrowserWindow]::Click($page.MainWindowHandle, 'session-third-of-three')
+        Wait-Title $page 'Новая вкладка — NOIVARD'
+        [BrowserWindow]::Click($page.MainWindowHandle, 'session-first')
+        Wait-Title $page 'Ready-42 — NOIVARD'
+        if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000) -or $page.ExitCode -ne 0) {throw 'Close after restored session failed'}
+        Write-Host 'Cold relaunch restored ordered pages, active selection, and an inactive blank tab'
+    } finally {
+        if (!$page.HasExited) { $page.Kill() }
+    }
+    [IO.File]::WriteAllText($profileFile,$sessionControls)
     # Use two different hosts on one loopback server. Give each request its own
     # URL so a cached script cannot mask changes to the filter or exceptions.
     Set-Content "$www/probe.js" -Encoding utf8 -Value 'window.probe = "Allowed";'
@@ -193,7 +238,7 @@ public class BrowserWindow {
         Set-Content "$www/$case.html" -Encoding utf8 -Value $html.Replace('CASE',$case)
     }
     $baseUrl = 'http://127.0.0.1:17836'
-    Test-Page 'Allowed' "$baseUrl/default.html"
+    Test-Page 'Allowed' "$baseUrl/default.html" -fresh
     $prefs = [IO.File]::ReadAllText($profileFile)
     $withRule = $prefs + "R`tlocalhost`n"
     [IO.File]::WriteAllText($profileFile,$withRule)
@@ -208,7 +253,7 @@ public class BrowserWindow {
         throw "Missing saved entry in $collection"
     }
     $url = "$baseUrl/rule.html?utm_medium=test&keep=42"
-    $page = Start-Process $exe -ArgumentList $url -PassThru
+    $page = Start-Process $exe -ArgumentList '--new-window',$url -PassThru
     try {
         Wait-Title $page 'Blocked — NOIVARD'
         [BrowserWindow]::Click($page.MainWindowHandle, 'shield')
@@ -233,7 +278,7 @@ public class BrowserWindow {
         if (!$page.HasExited) { $page.Kill() }
     }
     [IO.File]::WriteAllText($profileFile,$withRule + "X`t127.0.0.1`n")
-    Test-Page 'Allowed' "$baseUrl/exception.html"
+    Test-Page 'Allowed' "$baseUrl/exception.html" -fresh
     [IO.File]::WriteAllText($profileFile,$prefs)
     $library = [IO.File]::ReadAllText($libraryFile) | ConvertFrom-Json
     $article = $library.reading[0]
@@ -259,7 +304,7 @@ public class BrowserWindow {
         }
         throw "Layout failed, expected $low to $high, got $($page.MainWindowTitle)"
     }
-    $page = Start-Process $exe -ArgumentList "$baseUrl/width.html" -PassThru
+    $page = Start-Process $exe -ArgumentList '--new-window',"$baseUrl/width.html" -PassThru
     try {
         $windowWidth = Wait-Width $page 600 2400 $false
         [BrowserWindow]::Click($page.MainWindowHandle, 'vertical')
@@ -290,7 +335,7 @@ public class BrowserWindow {
         }
         if ($saved.split.ratio -ne 62 -or $saved.tabs.Count -ne 2) {throw 'Lost pane layout'}
         if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close before restart failed'}
-        $page = Start-Process $exe -PassThru
+        $page = Start-Process $exe -ArgumentList '--new-window' -PassThru
         Wait-Title $page '* — NOIVARD'
         [BrowserWindow]::Click($page.MainWindowHandle, 'reading')
         Wait-Title $page 'Список чтения — NOIVARD'
@@ -307,7 +352,7 @@ public class BrowserWindow {
     foreach ($name in 'slow','cancel') {
         $html = '<title>Transfer</title><a id="save" href="NAME.txt" download>test</a><script>document.getElementById("save").click()</script>'
         Set-Content "$www/$name.html" -Value $html.Replace('NAME',$name)
-        $page = Start-Process $exe -ArgumentList "http://127.0.0.1:17836/$name.html" -PassThru
+        $page = Start-Process $exe -ArgumentList '--new-window',"http://127.0.0.1:17836/$name.html" -PassThru
         try {
             Wait-Title $page 'Transfer*'
             [BrowserWindow]::Click($page.MainWindowHandle, 'list')
@@ -338,6 +383,7 @@ public class BrowserWindow {
     [IO.File]::WriteAllText($profileFile,$prefs)
     $privateHtml = '<a id="save" href="file.txt" download="private.txt">file</a><script>document.getElementById("save").click()</script>'
     Set-Content "$www/private.html" -Value $privateHtml
+    $normalProfileBeforePrivate = (Get-FileHash $profileFile).Hash
     $page = Start-Process $exe -ArgumentList '--private','http://127.0.0.1:17836/private.html' -PassThru
     try {
         $dialog = [IntPtr]::Zero
@@ -365,14 +411,15 @@ public class BrowserWindow {
         $page.Refresh()
         if (!$page.CloseMainWindow() -or !$page.WaitForExit(10000)) {throw 'Close after private download failed'}
         if (@(Get-ChildItem "$profileDir/downloads/*.json").Count -ne 2) {throw 'Private history persisted'}
-        Write-Host 'Private Save As and history isolation passed'
+        if ((Get-FileHash $profileFile).Hash -ne $normalProfileBeforePrivate) {throw 'Private tab changed ordinary profile/session'}
+        Write-Host 'Private Save As and history/session isolation passed'
     } finally {
         if (!$page.HasExited) { $page.Kill() }
     }
     $prefs = [IO.File]::ReadAllText($profileFile)
     if (!$prefs.Contains("O`t20`t1`n")) { throw 'JavaScript setting not found' }
     [IO.File]::WriteAllText($profileFile,$prefs.Replace("O`t20`t1`n","O`t20`t0`n"))
-    Test-Page 'Initial'
+    Test-Page 'Initial' -fresh
     if (![IO.File]::ReadAllText($profileFile).Contains("O`t20`t0`n")) { throw 'JavaScript unexpectedly enabled' }
     $digest = (Get-FileHash $profileFile).Hash
     $private = Start-Process $exe -ArgumentList '--private' -PassThru

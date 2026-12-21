@@ -21,6 +21,9 @@ pub(super) fn shift_home(s: &mut Scene, dx: i32, (list, hits): (usize, usize)) {
     if let Some((r, _, _)) = s.field.as_mut() {
         r[0] += dx
     }
+    if let Some(r) = s.start_search.as_mut() {
+        r[0] += dx
+    }
 }
 pub(super) fn render(
     s: &mut Scene,

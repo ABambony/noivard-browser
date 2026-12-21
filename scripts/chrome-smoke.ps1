@@ -14,6 +14,7 @@ public class ChromeWindow {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+ [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h,out Rect r);
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
@@ -64,6 +65,25 @@ function Open-Browser {
  }
  throw 'Browser window not found'
 }
+# Send Escape to the owner, not directly to the menu: the real modal loop
+# must route the key, dismiss without invoking the highlighted item, and leave
+# the browser usable. Test window state, not animation timings or pixel colors.
+function Assert-MenuCancel($process,$owner,$popup,$name) {
+ $process.Refresh()
+ $title=$process.MainWindowTitle
+ Save-Chrome $owner $name
+ [ChromeWindow]::Key($owner,35) # End: highlight Exit
+ [ChromeWindow]::Key($owner,27) # Escape: cancel, never activate Exit
+ for($i=0;$i -lt 60 -and [ChromeWindow]::IsWindow($popup);$i++){
+  Start-Sleep -Milliseconds 50
+ }
+ if([ChromeWindow]::IsWindow($popup)){throw "Escape did not dismiss menu ($name)"}
+ $process.Refresh()
+ if($process.HasExited -or $process.MainWindowHandle -ne $owner -or $process.MainWindowTitle -ne $title){
+  throw "Menu cancellation changed the active window or title ($name)"
+ }
+ if(([ChromeWindow]::Style($owner,-16).ToInt64() -band 0x00c00000) -ne 0){throw "System caption returned after Escape ($name)"}
+}
 $p=Open-Browser
 try {
  Start-Sleep -Milliseconds 800
@@ -77,6 +97,10 @@ try {
  if(([ChromeWindow]::Style($window,-16).ToInt64() -band 0x00c00000) -ne 0){throw 'System caption covers tabs'}
  if(([ChromeWindow]::Style($popup,-20).ToInt64() -band 0x08000000) -eq 0){throw 'Popup can steal activation'}
  Save-Chrome $popup '10-browser-menu'
+ Assert-MenuCancel $p $window $popup '10-owner-during-menu'
+ # Reopen through the same control. Dismissal must leave it clickable.
+ [ChromeWindow]::Click($window,($width-27),67)
+ $popup=Wait-Popup
  # End reaches Exit even on short screens, then three up goes to Settings.
  [ChromeWindow]::Key($popup,35)
  1..3 | ForEach-Object {[ChromeWindow]::Key($popup,38)}
@@ -106,10 +130,19 @@ try {
  if(![IO.File]::ReadAllText($prefs).Contains("O`t36`t0`n")){throw 'Toolbar switch did not hide Downloads'}
  $text=[IO.File]::ReadAllText($prefs)
  foreach($i in 32..38){$text=$text.Replace("O`t$i`t1`n","O`t$i`t0`n")}
+ # Exercise the same key path with the application's motion preference off.
+ if(!$text.Contains("O`t39`t1`n")){throw 'Expected default animation preference'}
+ $text=$text.Replace("O`t39`t1`n","O`t39`t0`n")
  [IO.File]::WriteAllText($prefs,$text)
  $p=Open-Browser
  Start-Sleep -Milliseconds 400
- Save-Chrome $p.MainWindowHandle '13-hidden-buttons'
+ $window=$p.MainWindowHandle
+ Save-Chrome $window '13-hidden-buttons'
+ if(![ChromeWindow]::GetClientRect($window,[ref]$r)){throw 'No rectangle after restart'}
+ $width=[int]($r.w*96/[ChromeWindow]::GetDpiForWindow($window))
+ [ChromeWindow]::Click($window,($width-27),67)
+ $popup=Wait-Popup
+ Assert-MenuCancel $p $window $popup '13-motion-off-owner-during-menu'
  if(!$p.CloseMainWindow() -or !$p.WaitForExit(8000)){throw 'Close after visibility check failed'}
 } finally {if(!$p.HasExited){$p.Kill()}}
 # Exercise the same silent handoff as Pending::launch. Use a disposable

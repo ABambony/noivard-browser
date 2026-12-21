@@ -13,7 +13,7 @@ pub(super) mod restart;
 mod surface;
 #[path = "tips.rs"]
 mod tips;
-use crate::web::Engine;
+use crate::{suggestions::Field as SuggestField, web::Engine};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -260,8 +260,9 @@ pub enum Event {
     Change,
     Address,
     Favicon(usize, String, Vec<u8>),
-    Arrow(i32),
-    Blur,
+    Arrow(H, i32),
+    Blur(H),
+    PickSuggestion(SuggestField, usize, bool),
     Loc,
     Zoom(i32),
     Tools,
@@ -274,6 +275,7 @@ thread_local! {
  static SCENE:RefCell<Option<Scene>>=const{RefCell::new(None)};static ED:Cell<[H;3]>=const{Cell::new([0;3])};
  static FONTS:RefCell<HashMap<(i32,i32),H>>=RefCell::new(HashMap::new());
  static FULL:Cell<bool>=const{Cell::new(false)};static IGNORE:Cell<bool>=const{Cell::new(false)};
+ static SUGGEST_EDIT:Cell<H>=const{Cell::new(0)};
 }
 pub fn signal(e: Event) {
     let posted = QUEUE.with(|q| {
@@ -528,10 +530,10 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
             signal(Event::Address)
         }
         0x111 if (w >> 16) == 0x100 && ED.with(Cell::get)[0] == l => signal(Event::Resize),
-        0x111 if (w >> 16) == 0x200 && ED.with(Cell::get)[0] == l => signal(Event::Blur),
-        0x111 if matches!(w >> 16, 0x100 | 0x200) && ED.with(Cell::get)[1] == l => {
-            signal(Event::Resize)
+        0x111 if (w >> 16) == 0x200 && ED.with(Cell::get)[..2].contains(&l) => {
+            signal(Event::Blur(l))
         }
+        0x111 if (w >> 16) == 0x100 && ED.with(Cell::get)[1] == l => signal(Event::Resize),
         0x111 if (w >> 16) == 0x300 && !IGNORE.with(Cell::get) && ED.with(Cell::get)[1] == l => {
             signal(Event::Change)
         }
@@ -673,8 +675,13 @@ pub unsafe fn pump(keys: bool) -> bool {
             focus(ed[if m.hw == ed[1] { 2 } else { 1 }]);
             return true;
         }
-        if matches!(m.w, 38 | 40) && ED.with(Cell::get)[0] == m.hw && GetKeyState(17) >= 0 {
-            signal(Event::Arrow(if m.w == 38 { -1 } else { 1 }));
+        if m.m == 0x100
+            && matches!(m.w, 38 | 40)
+            && SUGGEST_EDIT.with(Cell::get) == m.hw
+            && GetKeyState(17) >= 0
+            && GetKeyState(16) >= 0
+        {
+            signal(Event::Arrow(m.hw, if m.w == 38 { -1 } else { 1 }));
             return true;
         }
         if m.w == 13 {
@@ -695,6 +702,25 @@ pub unsafe fn pump(keys: bool) -> bool {
         if m.w == 65 && GetKeyState(17) < 0 && GetKeyState(16) >= 0 {
             SendMessageW(m.hw, 0xb1, 0, -1);
             return true;
+        }
+        // Start-page digits belong to the native Start surface, never to
+        // shortcut(), which is also used by the WebView accelerator handler.
+        if m.m == 0x104
+            && SUGGEST_EDIT.with(Cell::get) == 0
+            && (m.hw == HOST.with(Cell::get) || m.hw == ED.with(Cell::get)[1])
+        {
+            let act = SCENE.with(|s| {
+                s.borrow().as_ref()?.start_pin_shortcut(
+                    m.w as usize,
+                    m.l & (1 << 29) != 0, // WM_SYSKEYDOWN Alt context
+                    GetKeyState(17) < 0,
+                    GetKeyState(16) < 0,
+                )
+            });
+            if let Some(act) = act {
+                signal(Event::Key(act));
+                return true;
+            }
         }
         if let Some(e) = shortcut(m.w as i32) {
             signal(e);
@@ -987,7 +1013,17 @@ impl Frame {
         self.tips.sync(a, &scene);
         a.scroll = a.scroll.min(scene.maxscroll);
         DRAG.with(|d| d.set(scene.drag));
-        popup::Dropdown::sync(&mut self.dropdown, self.h, a, scene.address);
+        let field = a.suggestions.field;
+        let edit = self.suggestion_edit(field);
+        let anchor =
+            (!activate && GetFocus() == edit && field.available(a) && a.suggestions.from(field))
+                .then(|| scene.suggestion_anchor(field))
+                .flatten();
+        if anchor.is_none() {
+            a.suggestions = Default::default();
+        }
+        popup::Dropdown::sync(&mut self.dropdown, self.h, a, anchor);
+        SUGGEST_EDIT.with(|h| h.set(if self.dropdown.is_some() { edit } else { 0 }));
         let regions = [scene.input, scene.field, scene.pin_name];
         if a.page == Some(ADD) && self.field_mode != ADD {
             let pin = if a.from == Some(BOOK) {
@@ -1128,6 +1164,20 @@ impl Frame {
             return false;
         }
         true
+    }
+    fn suggestion_edit(&self, field: SuggestField) -> H {
+        self.ed[match field {
+            SuggestField::Address => 0,
+            SuggestField::Start => 1,
+        }]
+    }
+    unsafe fn active_suggestions(&self, a: &App, field: SuggestField) -> bool {
+        let edit = self.suggestion_edit(field);
+        self.dropdown.is_some()
+            && GetFocus() == edit
+            && SUGGEST_EDIT.with(Cell::get) == edit
+            && field.available(a)
+            && a.suggestions.from(field)
     }
     unsafe fn go(&mut self, a: &mut App, url: String) {
         a.suggestions = Default::default();
@@ -2103,8 +2153,10 @@ impl Frame {
                     || a.prefs.v[27] == 0
                     || confirm(h, "Закрыть окно со всеми вкладками?")
                 {
-                    a.save();
-                    return false;
+                    if a.checkpoint_on_exit(false).is_ok() {
+                        return false;
+                    }
+                    a.note("Не удалось сохранить вкладки. Окно оставлено открытым");
                 }
             }
             Act::Min => {
@@ -2139,8 +2191,11 @@ impl Frame {
                         return true;
                     }
                     if a.tabs.len() == 1 && a.prefs.v[3] == 0 {
-                        a.save();
-                        return false;
+                        if a.checkpoint_on_exit(true).is_ok() {
+                            return false;
+                        }
+                        a.note("Не удалось сохранить вкладки. Окно оставлено открытым");
+                        return true;
                     }
                     let t = a.tabs.remove(i);
                     if a.split.is_some_and(|pair| pair.contains(&t.id)) {
@@ -2499,13 +2554,15 @@ impl Frame {
                 Event::EditMenu(e) => {
                     a.suggestions = Default::default();
                     self.dropdown = None;
+                    SUGGEST_EDIT.with(|h| h.set(0));
                     self.edit_menu(a, e);
                     continue;
                 }
                 Event::OpenAddressTab => {
-                    let target = a
-                        .suggestions
-                        .selected
+                    let target = self
+                        .active_suggestions(a, SuggestField::Address)
+                        .then_some(a.suggestions.selected)
+                        .flatten()
                         .and_then(|i| a.suggestions.list.get(i))
                         .map(|s| s.link.url.clone())
                         .or_else(|| dest(&text(self.ed[0]), a.prefs.v[0]));
@@ -2601,7 +2658,7 @@ impl Frame {
                 }
                 Event::Update(id, l, done, ok) => {
                     if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id && t.live) {
-                        if t.link != l && !a.private && a.prefs.v[1] == 1 {
+                        if t.link != l && !a.private {
                             self.pending_save = true;
                         }
                         t.link = l.clone();
@@ -2649,6 +2706,9 @@ impl Frame {
                     }
                 }
                 Event::Key(act) => {
+                    let close_last = matches!(act, Act::Close(0 | usize::MAX))
+                        && a.tabs.len() == 1
+                        && a.prefs.v[3] == 0;
                     a.motion.clock();
                     a.motion.press(act);
                     self.dropdown = None;
@@ -2681,26 +2741,28 @@ impl Frame {
                             | Act::CopyClean
                             | Act::CopyAddress
                     );
-                    save = !matches!(
-                        act,
-                        Act::AddressFocus
-                            | Act::ClearAddress
-                            | Act::Transfer(..)
-                            | Act::ClearFilter
-                            | Act::FocusFilter
-                            | Act::SortLinks(_)
-                            | Act::TransferFilter
-                            | Act::CopyPath(_)
-                            | Act::CopyLink(..)
-                            | Act::RailScroll(_)
-                            | Act::CopyClean
-                            | Act::CopyAddress
-                            | Act::Collapse
-                            | Act::Do(6 | 26)
-                            | Act::Min
-                            | Act::Max
-                            | Act::Panel(_)
-                    );
+                    save = !close_last
+                        && !matches!(
+                            act,
+                            Act::AddressFocus
+                                | Act::ClearAddress
+                                | Act::Transfer(..)
+                                | Act::ClearFilter
+                                | Act::FocusFilter
+                                | Act::SortLinks(_)
+                                | Act::TransferFilter
+                                | Act::CopyPath(_)
+                                | Act::CopyLink(..)
+                                | Act::RailScroll(_)
+                                | Act::CopyClean
+                                | Act::CopyAddress
+                                | Act::Collapse
+                                | Act::Do(6 | 26)
+                                | Act::Min
+                                | Act::Max
+                                | Act::Exit
+                                | Act::Panel(_)
+                        );
                 }
                 Event::Release(pos) => {
                     if let Some((i, _, _)) = self.pin_press.take() {
@@ -3143,19 +3205,36 @@ impl Frame {
                         continue;
                     }
                     a.page = None;
-                    a.suggest(&text(self.ed[0]));
+                    a.suggest(SuggestField::Address, &text(self.ed[0]));
                 }
-                Event::Blur => {
-                    if GetFocus() == self.ed[0] {
+                Event::Blur(edit) => {
+                    if GetFocus() == edit {
                         continue;
                     }
-                    a.suggestions = Default::default();
+                    if edit == self.suggestion_edit(a.suggestions.field) {
+                        a.suggestions = Default::default();
+                    }
                 }
-                Event::Arrow(dir) => {
-                    if a.suggestions.list.is_empty() {
+                Event::Arrow(edit, dir) => {
+                    let field = a.suggestions.field;
+                    if edit != self.suggestion_edit(field) || !self.active_suggestions(a, field) {
                         continue;
                     }
                     a.suggestions.step(dir);
+                }
+                Event::PickSuggestion(field, index, background) => {
+                    if !self.active_suggestions(a, field) {
+                        continue;
+                    }
+                    let Some(choice) = a.suggestions.list.get(index) else {
+                        continue;
+                    };
+                    signal(if background {
+                        Event::Open(choice.link.url.clone(), false)
+                    } else {
+                        Event::Key(Act::Suggest(index))
+                    });
+                    continue;
                 }
                 Event::Esc => {
                     if a.page == Some(ADD) && a.from == Some(BOOK) {
@@ -3194,7 +3273,8 @@ impl Frame {
                     focus = true
                 }
                 Event::Enter(e) => {
-                    if e == self.ed[0] {
+                    let field = a.suggestions.field;
+                    if e == self.suggestion_edit(field) && self.active_suggestions(a, field) {
                         if let Some(i) = a.suggestions.selected {
                             signal(Event::Key(Act::Suggest(i)));
                             continue;
@@ -3238,14 +3318,20 @@ impl Frame {
                     }
                 }
                 Event::Change => {
-                    if !matches!(
+                    if SuggestField::Start.available(a) {
+                        if GetFocus() != self.ed[1] {
+                            continue;
+                        }
+                        a.suggest(SuggestField::Start, &text(self.ed[1]));
+                    } else if matches!(
                         a.page,
                         Some(GENERAL..=ABOUT | BOOK | HIST | TABS | DOWNLOADS | READING)
                     ) {
+                        a.filter = text(self.ed[1]).to_lowercase();
+                        a.scroll = 0;
+                    } else {
                         continue;
                     }
-                    a.filter = text(self.ed[1]).to_lowercase();
-                    a.scroll = 0;
                 }
                 Event::Zoom(d) => {
                     let z = if d == 0 {
@@ -3489,11 +3575,11 @@ pub unsafe fn start() {
         .filter_map(|s| s.into_string().ok())
         .find(|s| web(s))
     {
-        if a.home() {
-            a.tabs[a.at].link = Link::new("Сайт", &url)
-        } else {
-            a.add(Link::new("Сайт", &url), true)
-        }
+        let fresh = a.private
+            || a.secondary
+            || a.prefs.session.is_empty()
+            || std::env::args_os().any(|arg| arg == "--new-window");
+        a.startup_link(&url, fresh);
     }
     restart::busy(h, a.private);
     now(&mut a);

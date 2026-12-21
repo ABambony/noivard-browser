@@ -1,5 +1,32 @@
 use super::*;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Field {
+    #[default]
+    Address,
+    Start,
+}
+impl Field {
+    pub fn available(self, a: &App) -> bool {
+        !a.full
+            && match self {
+                Self::Address => a.page.is_none(),
+                Self::Start => a.home() && !a.customize && !a.tab().crashed,
+            }
+    }
+}
+
+// Prefer a full list below the field; otherwise use the side that fits more
+// complete rows. Keep the edit itself outside the suggestion popup.
+pub fn fit_rows(below: i32, above: i32, count: usize, chrome: i32, row: i32) -> (usize, bool) {
+    let fit = |space: i32| (((space - chrome).max(0) / row) as usize).min(count);
+    let (down, up) = (fit(below), fit(above));
+    if up > down {
+        (up, true)
+    } else {
+        (down, false)
+    }
+}
 pub struct Suggestion {
     pub link: Link,
     pub tab: Option<usize>,
@@ -7,6 +34,7 @@ pub struct Suggestion {
 }
 #[derive(Default)]
 pub struct Suggestions {
+    pub field: Field,
     pub list: Vec<Suggestion>,
     pub selected: Option<usize>,
 }
@@ -18,6 +46,9 @@ impl Suggestions {
             12 + self.list.len() as i32 * 46
         }
     }
+    pub fn from(&self, field: Field) -> bool {
+        !self.list.is_empty() && self.field == field
+    }
     pub fn step(&mut self, dir: i32) {
         // Include the unmodified address in the keyboard cycle.
         let n = self.list.len() as i32;
@@ -26,8 +57,14 @@ impl Suggestions {
     }
 }
 impl App {
-    pub fn suggest(&mut self, input: &str) {
-        self.suggestions = Suggestions::default();
+    pub fn suggest(&mut self, field: Field, input: &str) {
+        self.suggestions = Suggestions {
+            field,
+            ..Default::default()
+        };
+        if !field.available(self) {
+            return;
+        }
         let query = input.trim().to_lowercase();
         if query.is_empty() || query.len() > 512 {
             return;

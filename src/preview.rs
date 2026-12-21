@@ -17,9 +17,6 @@ pub fn preview() {
                 app.downloads.push(e);
             }
         }
-        if mode == 6 {
-            app.suggest("g")
-        }
         if mode == 7 {
             app.suggestions = Default::default();
             app.downloads.clear();
@@ -57,6 +54,9 @@ pub fn preview() {
             11 => Some(RULES),
             _ => None,
         };
+        if mode == 6 {
+            app.suggest(suggestions::Field::Address, "g");
+        }
         let mut out =
             String::from("<svg xmlns='http://www.w3.org/2000/svg' width='1280' height='790'>");
         let scene = render(&app, 1280, 790);

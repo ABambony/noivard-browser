@@ -4,6 +4,11 @@ on:
     branches: [main, 'noivard-*']
     paths: ['Cargo.*', 'src/**', 'assets/**', 'installer/**', 'build.rs', 'app.rc', 'scripts/**', '.github/workflows/release.yml']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a release (canonical main only)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,6 +22,8 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       digest: ${{ steps.meta.outputs.digest }}
+      source: ${{ steps.meta.outputs.source }}
+      installer-id: ${{ steps.installer.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,28 +40,73 @@ jobs:
         run: |
           echo "version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')" >> "$GITHUB_OUTPUT"
           echo "digest=$(sha256sum dist/NOIVARD-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+          echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: installer
+        uses: actions/upload-artifact@v4
         with:
-          name: windows-release
+          name: windows-installer-${{ github.run_attempt }}
           path: dist/NOIVARD-Setup.exe
           if-no-files-found: error
           retention-days: 7
+      - name: Require the immutable installer artifact ID
+        env:
+          INSTALLER_ID: ${{ steps.installer.outputs.artifact-id }}
+        run: '[[ "$INSTALLER_ID" =~ ^[1-9][0-9]*$ ]]'
+
+  windows-session:
+    name: Native Windows session regression
+    # Rust 1.88 predates the current windows-latest Visual Studio image.
+    runs-on: windows-2022
+    timeout-minutes: 8
+    env:
+      RUST_TOOLCHAIN: 1.88.0-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned x64 MSVC Rust toolchain
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+      - name: Run the required last-window session ownership regression
+        run: |
+          $test = 'tests::secondary_only_takes_the_unlocked_session_on_meaningful_graceful_exit'
+          $argsForTest = @("+$env:RUST_TOOLCHAIN", 'test', '--locked', '--color', 'never',
+                           '--target', 'x86_64-pc-windows-msvc', '--bin', 'noivard', $test, '--', '--exact')
+          # libtest exits successfully when a filter selects zero tests.
+          $catalog = @(cargo @argsForTest --list --format terse)
+          if ($LASTEXITCODE -ne 0 -or $catalog.Count -ne 1 -or $catalog[0] -cne ($test + ': test')) {
+            throw "Required native regression missing from test catalog: $test"
+          }
+          $result = @(cargo @argsForTest --color never)
+          $exitCode = $LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if ($exitCode -ne 0 -or @($result -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+            throw "Required native regression did not pass exactly once: $test"
+          }
 
   smoke:
-    needs: build
+    needs: [build, windows-session]
     runs-on: windows-latest
     timeout-minutes: 8
+    outputs:
+      validated-digest: ${{ steps.validated.outputs.digest }}
+      validated-source: ${{ steps.validated.outputs.source }}
+    env:
+      EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+      EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+      EXPECTED_SOURCE: ${{ needs.build.outputs.source }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: windows-release
+          artifact-ids: ${{ needs.build.outputs.installer-id }}
           path: dist
+          merge-multiple: true # Download-by-ID otherwise adds an artifact-name directory.
+      - name: Verify source and downloaded installer before launching it
+        run: ./scripts/verify-candidate.ps1
       - name: Exercise interactive setup, upgrade, repair and removal
-        env:
-          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
         run: ./scripts/setup-smoke.ps1
       - name: Check browser menus and toolbar preferences
         run: ./scripts/chrome-smoke.ps1
@@ -62,40 +114,61 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: setup-screenshots
+          name: setup-screenshots-${{ github.run_attempt }}
           path: dist/setup-screenshots/*.png
           if-no-files-found: warn
           retention-days: 7
       - name: Install, open JavaScript page, reinstall and uninstall
-        env:
-          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
         run: ./scripts/smoke.ps1
+      - name: Record the exact installer that passed all Windows smoke tests
+        id: validated
+        run: ./scripts/verify-candidate.ps1 -Record
 
   publish:
     needs: [build, smoke]
-    if: github.ref == 'refs/heads/main' && github.repository == 'ABambony/noivard-browser'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ABambony/noivard-browser' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: windows-release
+          artifact-ids: ${{ needs.build.outputs.installer-id }}
           path: dist
+          merge-multiple: true # Download-by-ID otherwise adds an artifact-name directory.
       - name: Publish installer only
         env:
           GH_TOKEN: ${{ github.token }}
           version: ${{ needs.build.outputs.version }}
           digest: ${{ needs.build.outputs.digest }}
+          validated_digest: ${{ needs.smoke.outputs.validated-digest }}
+          validated_source: ${{ needs.smoke.outputs.validated-source }}
         run: |
           set -euo pipefail
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          printf '%s  dist/NOIVARD-Setup.exe\n' "$digest" | sha256sum --check
-          if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Already published v$version"
-            exit 0
-          fi
-          gh release create "v$version" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          [[ "$digest" =~ ^[0-9a-f]{64}$ && "$digest" == "$validated_digest" && "$GITHUB_SHA" == "$validated_source" ]]
+          printf '%s  dist/NOIVARD-Setup.exe\n' "$digest" | sha256sum --check --strict
+          tag="v$version"
+          release_status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+            --header 'Accept: application/vnd.github+json' --header "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          case "$release_status" in
+            200) echo "Already published $tag"; exit 0 ;;
+            404) ;;
+            *) echo "::error::Release lookup failed: HTTP $release_status"; exit 1 ;;
+          esac
+          # --target only controls automatic tag creation, not an existing tag.
+          status=0
+          GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$tag" || status=$?
+          case "$status" in
+            0) echo "::error::Tag $tag already exists without a published release. Investigate before retrying."; exit 1 ;;
+            2) ;;
+            *) echo "::error::Could not validate release tag (git exit $status)"; exit 1 ;;
+          esac
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "NOIVARD Browser $version · Windows x64" \
             --notes "Скачайте NOIVARD-Setup.exe и закройте окна NOIVARD. При первой установке выберите фон новой вкладки. Обновление и восстановление сохраняют профиль. Для сайтов нужен Microsoft Edge WebView2 Runtime. [Возможности и сочетания клавиш](https://github.com/$GITHUB_REPOSITORY/blob/v$version/README.md)." \
             dist/NOIVARD-Setup.exe

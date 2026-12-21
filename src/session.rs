@@ -45,7 +45,7 @@ impl App {
         self.checkpoint()?;
         let mut p = Prefs::default();
         p.v = self.prefs.v;
-        self.capture_tabs(&mut p, true);
+        self.capture_tabs(&mut p, false);
         let mut data = format!("NOIVARD4\nS\t1\nA\t{}\n", p.selected);
         p.encode_tabs(&mut data);
         data += "END\n";
@@ -73,7 +73,6 @@ impl App {
         }
         let mut startup = prefs.clone();
         startup.take_tabs(tabs);
-        startup.v[1] = 1;
         let mut a = Self::new(startup, false, dir);
         a.prefs = prefs.clone();
         a.baseline = prefs;

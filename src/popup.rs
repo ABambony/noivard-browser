@@ -102,7 +102,7 @@ impl Entry {
     }
 }
 struct Popup {
-    suggest: bool,
+    suggest: Option<SuggestField>,
     items: Vec<Entry>,
     selector: bool,
     hot: usize,
@@ -472,17 +472,13 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
     }
     let p = &mut *ptr;
     let (x, y) = (dp(l as i16 as i32), dp((l >> 16) as i16 as i32));
-    if p.suggest {
+    if let Some(field) = p.suggest {
         match m {
             0x100 | 0x102 => return 0,
             0x21 => return 3, // MA_NOACTIVATE. The edit keeps its caret.
             0x201 | 0x207 => {
                 if let Some(i) = p.hit(x, y) {
-                    if m == 0x201 {
-                        signal(Event::Key(Act::Suggest(i)));
-                    } else if let Some(url) = &p.items[i].url {
-                        signal(Event::Open(url.clone(), false));
-                    }
+                    signal(Event::PickSuggestion(field, i, m == 0x207));
                 }
                 return 0;
             }
@@ -681,7 +677,7 @@ unsafe fn run(owner: H, items: Vec<Entry>, selected: Option<usize>, at: Point) -
         .filter(|i| *i < items.len())
         .unwrap_or_else(|| items.iter().position(|v| v.enabled).unwrap());
     let mut p = Popup {
-        suggest: false,
+        suggest: None,
         items,
         selector: selected.is_some(),
         hot,
@@ -774,30 +770,56 @@ impl Drop for Dropdown {
     }
 }
 impl Dropdown {
-    pub unsafe fn sync(slot: &mut Option<Self>, owner: H, a: &App, bar: R) {
-        if a.suggestions.list.is_empty()
-            || !a.address_focus
-            || bar[2] < 1
-            || a.full
-            || a.page.is_some()
-        {
+    pub unsafe fn sync(slot: &mut Option<Self>, owner: H, a: &App, bar: Option<R>) {
+        let Some([x, y, w, h]) = bar else {
             *slot = None;
             return;
-        }
+        };
+        let field = a.suggestions.field;
         let mut at = Point {
-            x: px(bar[0] - PAD),
-            y: px(bar[1] + bar[3] + 5 - PAD),
+            x: px(x - PAD),
+            y: px(y + h + 5 - PAD),
         };
         ClientToScreen(owner, &mut at);
-        let width = bar[2] + PAD * 2;
-        let height = EDGE * 2 + 48 * a.suggestions.list.len() as i32;
+        let width = w + PAD * 2;
+        let count = a.suggestions.list.len();
+        let height = if field == SuggestField::Start {
+            let work = monitor(owner).work;
+            let mut above = Point {
+                x: at.x,
+                y: px(y - 5 + PAD),
+            };
+            ClientToScreen(owner, &mut above);
+            let (rows, up) = suggestions::fit_rows(
+                dp(work.b - at.y.max(work.t)),
+                dp(above.y.min(work.b) - work.t),
+                count,
+                EDGE * 2,
+                48,
+            );
+            if rows == 0 || px(width) > work.r - work.l {
+                *slot = None;
+                return;
+            }
+            let height = EDGE * 2 + 48 * rows as i32;
+            at.x = at.x.clamp(work.l, work.r - px(width));
+            at.y = if up { above.y - px(height) } else { at.y }.clamp(work.t, work.b - px(height));
+            height
+        } else {
+            EDGE * 2 + 48 * count as i32
+        };
         let entries: Vec<_> = a
             .suggestions
             .list
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let mut row = Entry::new(&s.link.label, i as i32);
+                let label = if s.link.label.is_empty() {
+                    host(&s.link.url).unwrap_or(&s.link.url)
+                } else {
+                    &s.link.label
+                };
+                let mut row = Entry::new(label, i as i32);
                 row.key = s.source.into();
                 row.url = Some(s.link.url.clone());
                 row
@@ -806,7 +828,8 @@ impl Dropdown {
         let hot = a.suggestions.selected.unwrap_or(usize::MAX);
         if let Some(dd) = slot.as_mut() {
             let p = &mut dd.state;
-            if p.width == width
+            if p.suggest == Some(field)
+                && p.width == width
                 && p.height == height
                 && p.frame.width == px(width)
                 && p.frame.height == px(height)
@@ -814,6 +837,9 @@ impl Dropdown {
                 p.items = entries;
                 p.at = at;
                 p.select(hot);
+                if hot < p.items.len() {
+                    p.keep_visible();
+                }
                 p.dirty = true;
                 p.present(dd.h);
                 return;
@@ -845,7 +871,7 @@ impl Dropdown {
         };
         RegisterClassW(&wc);
         let mut state = Box::new(Popup {
-            suggest: true,
+            suggest: Some(field),
             items: entries,
             selector: false,
             hot,
@@ -884,6 +910,9 @@ impl Dropdown {
             return;
         }
         SetWindowLongPtrW(h, -21, &mut *state as *mut Popup as H);
+        if hot < state.items.len() {
+            state.keep_visible();
+        }
         state.present(h);
         ShowWindow(h, 4);
         *slot = Some(Self { h, state });

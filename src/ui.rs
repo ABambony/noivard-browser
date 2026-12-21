@@ -137,6 +137,7 @@ pub struct Scene {
     pub paint_height: i32,
     pub header: (usize, i32),
     pub address: R,
+    pub start_search: Option<R>,
     pub overlay: bool,
     pub maxscroll: usize,
     pub bar: Option<scroll::Scrollbar>,
@@ -158,6 +159,37 @@ impl Scene {
             .rposition(|(r, _)| inside(*r, x, y))
             .map(|i| i as i32)
             .unwrap_or(-1)
+    }
+    pub fn suggestion_anchor(&self, field: suggestions::Field) -> Option<R> {
+        match field {
+            suggestions::Field::Address => (self.address[2] > 0).then_some(self.address),
+            suggestions::Field::Start => self.start_search,
+        }
+    }
+    pub fn start_pin_shortcut(
+        &self,
+        key: usize,
+        alt: bool,
+        control: bool,
+        shift: bool,
+    ) -> Option<Act> {
+        if !alt || control || shift || !(0x31..=0x39).contains(&key) {
+            return None;
+        }
+        let act = Act::Open(ADD, key - 0x31);
+        // Use the same current hit target as a click, not merely a saved pin:
+        // the grid may be hidden, in customization, or behind another view.
+        self.hits
+            .iter()
+            .enumerate()
+            .any(|(i, &([x, y, w, h], candidate))| {
+                candidate == act
+                    && w > 0
+                    && h > 0
+                    && y + h <= self.paint_height
+                    && self.hit(x + w / 2, y + h / 2) == i as i32
+            })
+            .then_some(act)
     }
     fn rect(&mut self, r: R, k: i32, c: C) {
         self.list.push(Item::Box(r, k, c))
@@ -254,6 +286,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         drag: [0; 4],
         header: (0, 0),
         address: [0; 4],
+        start_search: None,
         overlay: !a.notice.is_empty() && a.page.is_none() && !a.home(),
         paint_height: if a.rail(w) == 0
             && a.pair().is_none()
@@ -881,14 +914,29 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
     #[cfg(not(windows))]
     if !a.suggestions.list.is_empty() {
         let height = a.suggestions.height();
-        if s.field.is_some_and(|(r, _, _)| r[1] < t + height) {
-            s.field = None
-        }
-        let width = (w - 360).max(380).min(w - rail);
-        let x = ((w - width) / 2).max(rail);
-        s.rect([rail, t, w - rail, height], 0, base);
+        let (x, y, width) = if let Some([x, y, w, h]) = s
+            .suggestion_anchor(suggestions::Field::Start)
+            .filter(|_| a.suggestions.field == suggestions::Field::Start)
+        {
+            let below = y + h + 6;
+            let top = if below + height <= s.paint_height {
+                below
+            } else {
+                y - height - 6
+            };
+            s.rect([x, top, w, height], 16, base);
+            (x, top, w)
+        } else {
+            if s.field.is_some_and(|(r, _, _)| r[1] < t + height) {
+                s.field = None
+            }
+            let width = (w - 360).max(380).min(w - rail);
+            let x = ((w - width) / 2).max(rail);
+            s.rect([rail, t, w - rail, height], 0, base);
+            (x, t, width)
+        };
         for (i, item) in a.suggestions.list.iter().enumerate() {
-            let y = t + 4 + i as i32 * 46;
+            let y = y + 4 + i as i32 * 46;
             let b = [x, y, width, 44];
             if a.suggestions.selected == Some(i) {
                 s.rect(b, 8, active)
@@ -972,7 +1020,7 @@ include!("preview.rs");
 fn setting_hint(i: usize) -> &'static str {
     match i {
         0 => "Для поиска из адресной строки",
-        1 => "Что открыть после запуска",
+        1 => "Прошлые вкладки восстанавливаются автоматически",
         5 => "Применяется ко всему интерфейсу",
         6 => "Палитра стартовой страницы и панели",
         7 => "Высота вкладок и адресной строки",

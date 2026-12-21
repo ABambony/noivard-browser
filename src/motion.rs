@@ -40,7 +40,8 @@ pub struct Motion {
     switched: f32,
     focus: (f32, bool, f32),
     hovered: Option<Act>,
-    last: Option<Act>,
+    hover_start: f32,
+    cooling: Vec<(Act, f32, f32)>,
     hover_time: f32,
     pressed: Option<(Act, f32)>,
     pub copied: Option<f32>,
@@ -61,21 +62,40 @@ impl Motion {
             1.
         }
     }
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+    fn clear_hover(&mut self) {
+        self.hovered = None;
+        self.cooling.clear();
+        self.hover_start = 0.;
+    }
     pub fn hover(&mut self, act: Option<Act>) {
-        if self.hovered != act {
-            self.last = self.hovered;
-            self.hovered = act;
-            self.hover_time = self.now;
+        if self.hovered == act {
+            return;
         }
+        // Start both directions at what is actually on screen. A quick sweep
+        // across three targets must not flash the middle one at full strength.
+        let start = act.map_or(0., |a| self.heat(a));
+        let leaving = self.hovered.map(|a| (a, self.heat(a)));
+        let now = self.now;
+        self.cooling
+            .retain(|&(a, _, at)| Some(a) != act && now - at < 0.145);
+        if let Some((a, k)) = leaving.filter(|&(_, k)| self.enabled && k > 0.) {
+            self.cooling.push((a, k, now));
+        }
+        self.hovered = act;
+        self.hover_start = start;
+        self.hover_time = now;
     }
     pub fn heat(&self, act: Act) -> f32 {
-        let k = ease(self.phase(self.hover_time, 0.145));
         if self.hovered == Some(act) {
-            k
-        } else if self.last == Some(act) {
-            1. - k
+            self.hover_start + (1. - self.hover_start) * ease(self.phase(self.hover_time, 0.145))
         } else {
-            0.
+            self.cooling
+                .iter()
+                .find(|&&(a, _, _)| a == act)
+                .map_or(0., |&(_, k, at)| k * (1. - ease(self.phase(at, 0.145))))
         }
     }
     pub fn press(&mut self, act: Act) {
@@ -232,7 +252,11 @@ impl Motion {
         enabled: bool,
     ) {
         self.clock();
-        self.enabled = enabled;
+        if self.enabled != enabled {
+            self.cooling.clear();
+            self.hover_start = 1.;
+            self.enabled = enabled;
+        }
         if self.focus.1 != focus {
             self.focus = (self.focused(), focus, self.now);
         }
@@ -293,8 +317,7 @@ impl App {
             m.page = self.page;
             m.page_at = m.now;
             m.switch = None;
-            m.hovered = None;
-            m.last = None;
+            m.clear_hover();
         }
         if self.page == Some(crate::DOWNLOADS) {
             m.progress = self
@@ -317,8 +340,7 @@ impl App {
             m.reordered = None;
             m.home = home;
             m.start_at = m.now;
-            m.last = None;
-            m.hovered = None;
+            m.clear_hover();
         }
         if m.search.1 != self.finder_focus {
             m.search = (m.search_focus(), self.finder_focus, m.now);
