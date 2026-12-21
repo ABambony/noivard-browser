@@ -42,6 +42,7 @@ $site = (New-Item -ItemType Directory -Path (Join-Path $root 'site')).FullName
 $serverScript = Join-Path $root 'serve.py'
 $serverSource = @'
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 class Handler(SimpleHTTPRequestHandler):
     def end_headers(self):
@@ -49,12 +50,17 @@ class Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
 with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-    print(server.server_port, flush=True)
+    # Handshake on a real file, not Start-Process stdout redirection.
+    ready = Path(__file__).with_name("port.txt")
+    pending = ready.with_suffix(".pending")
+    pending.write_text(str(server.server_port), encoding="ascii")
+    pending.replace(ready)
     server.serve_forever()
 '@
 [IO.File]::WriteAllText($serverScript, $serverSource)
 $portFile = Join-Path $root 'port.txt'
-$server = Start-Process python -ArgumentList ('"' + $serverScript + '"') -WorkingDirectory $site -PassThru -RedirectStandardOutput $portFile
+$python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+$server = Start-Process -FilePath $python -ArgumentList ('"' + $serverScript + '"') -WorkingDirectory $site -PassThru
 
 function Write-Beta([string]$phase) {
     [IO.File]::WriteAllText((Join-Path $site 'beta.html'),
