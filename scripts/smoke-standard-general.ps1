@@ -17,7 +17,9 @@ function ConvertFrom-SmokeGeneralEvidence([string]$Name,[string]$Text) {
             'failed-javascript-and-private-window','failed-uninstall',
             'failed-service-full-overlay-input','failed-service-full-overlay-click','failed-service-full-overlay-open',
             'failed-service-full-overlay-layout','failed-service-full-overlay-return','failed-service-full-overlay-dom',
-            'failed-service-full-optout-settings','failed-service-full-optout-save','failed-service-full-optout-promote',
+            'failed-service-full-optout-settings','failed-service-full-optout-settings-title',
+            'failed-service-full-optout-settings-card','failed-service-full-optout-settings-search',
+            'failed-service-full-optout-save','failed-service-full-optout-promote',
             'failed-service-full-optout-return','failed-service-full-tab-input','failed-service-full-tab-click',
             'failed-service-full-tab-open','failed-service-full-tab-session','failed-service-full-cleanup'
         if($lines.Count -gt 16 -or @($lines | Where-Object {$_ -cnotin $allowed}).Count){return $null}

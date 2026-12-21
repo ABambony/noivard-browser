@@ -70,7 +70,7 @@ function Invoke-ServiceSmoke([string]$executable,[string]$prefsFile,[string]$www
     # Never add window titles, URLs, paths, OCR, handle values or exceptions.
     function Set-FullDownloadsStage([ValidateSet(
         'overlay-input','overlay-click','overlay-open','overlay-layout','overlay-return','overlay-dom',
-        'optout-settings','optout-save','optout-promote','optout-return',
+        'optout-settings','optout-settings-title','optout-settings-card','optout-settings-search','optout-save','optout-promote','optout-return',
         'tab-input','tab-click','tab-open','tab-session','cleanup'
     )][string]$phase) {
         if($env:NOIVARD_SMOKE_DIAGNOSTICS){$env:NOIVARD_SMOKE_PHASE='service-full-'+$phase}
@@ -134,6 +134,8 @@ input.addEventListener('input',show); show()
             if ($h -ne [IntPtr]::Zero) {$h}
         } 'visible Settings overlay'
         [ServiceSmoke]::AssertCardAndWeb($owner,$card)
+        $null=Wait-ServiceState { [ServiceSmoke]::SearchVisible($owner) } 'first Settings overlay native search'
+        [ServiceSmoke]::AssertSearchInServiceCard($owner,$card)
         SendToBrowser $owner '{ESC}'
         $null=Wait-ServiceState { [ServiceSmoke]::Child($owner,$cardClass,$null) -eq [IntPtr]::Zero } 'dismissed overlay'
         $null=WaitOwnerTitle $owner $before
@@ -261,11 +263,17 @@ input.addEventListener('input',show); show()
         # Turn the option off through the real Settings search/result. Retain
         # the default full-list tab/session test instead of replacing it.
         Set-FullDownloadsStage 'optout-settings'
-        SendToBrowser $owner '^,'
-        $null=Wait-ServiceState {
-            [ServiceSmoke]::Child($owner,$cardClass,$null) -ne [IntPtr]::Zero -and
-            [ServiceSmoke]::SearchVisible($owner)
-        } 'Settings overlay search for disabling opt-in'
+        [ServiceSmoke]::PressSettingsShortcut($owner)
+        Set-FullDownloadsStage 'optout-settings-title'
+        $null=WaitOwnerTitle $owner 'Основные — NOIVARD'
+        Set-FullDownloadsStage 'optout-settings-card'
+        $optoutCard=Wait-ServiceState {
+            $h=[ServiceSmoke]::Child($owner,$cardClass,'Служебное окно NOIVARD')
+            if($h -ne [IntPtr]::Zero){$h}
+        } 'Settings service card for disabling opt-in'
+        Set-FullDownloadsStage 'optout-settings-search'
+        $null=Wait-ServiceState { [ServiceSmoke]::SearchVisible($owner) } 'Settings overlay native search for disabling opt-in'
+        [ServiceSmoke]::AssertSearchInServiceCard($owner,$optoutCard)
         Set-FullDownloadsStage 'optout-save'
         [ServiceSmoke]::FilterServiceOverlay($owner)
         Start-Sleep -Milliseconds 450

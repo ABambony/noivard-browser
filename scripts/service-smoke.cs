@@ -353,6 +353,20 @@ public static class ServiceSmoke {
         Rect r;if(!GetClientRect(hwnd,out r) || r.R<=0 || r.B<=0)throw new Exception("Invalid capture bounds");
         return new int[]{r.R,r.B};
     }
+    public static void AssertSearchInServiceCard(IntPtr owner,IntPtr card) {
+        var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var edit=GetDlgItem(owner,102);
+            Rect field,panel;
+            if(GetAncestor(card,1)!=owner || edit==IntPtr.Zero || !IsWindowVisible(edit) ||
+               !IsWindowEnabled(edit) || !GetWindowRect(edit,out field) || !GetWindowRect(card,out panel) ||
+               field.R<=field.L || field.B<=field.T || field.L<panel.L || field.R>panel.R ||
+               field.T<panel.T || field.B>panel.B)
+                throw new Exception("Settings search is not inside the visible service card");
+            var center=new Point{X=(field.L+field.R)/2,Y=(field.T+field.B)/2};
+            if(WindowFromPoint(center)!=edit)throw new Exception("Settings search is obscured");
+        } finally {if(previous!=IntPtr.Zero)SetThreadDpiAwarenessContext(previous);}
+    }
     public static void FilterServiceOverlay(IntPtr owner) {
         var field=GetDlgItem(owner,102);
         if(field==IntPtr.Zero || !IsWindowVisible(field)) throw new Exception("No settings search field");
@@ -469,6 +483,24 @@ public static class ServiceSmoke {
         } finally {if(dpi!=IntPtr.Zero)SetThreadDpiAwarenessContext(dpi);}
     }
     [DllImport("user32.dll")] static extern void keybd_event(byte vk,byte scan,uint flags,UIntPtr extra);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    public static void PressSettingsShortcut(IntPtr owner) {
+        if(!BelongsTo(GetForegroundWindow(),owner) || GetAsyncKeyState(0x11)<0 ||
+           GetAsyncKeyState(0x10)<0 || GetAsyncKeyState(0x12)<0)
+            throw new Exception("Settings shortcut needs the foreground browser and released modifiers");
+        // Exercise the same Ctrl+Comma accelerator a person would use. Keep
+        // Ctrl down across WebView2's callback; an instantaneous SendKeys
+        // chord can release the modifier before the asynchronous dispatch.
+        keybd_event(0x11,0,0,UIntPtr.Zero);
+        try {
+            System.Threading.Thread.Sleep(30);
+            if(!BelongsTo(GetForegroundWindow(),owner))
+                throw new Exception("Browser lost the foreground before the Settings chord");
+            keybd_event(0xbc,0,0,UIntPtr.Zero); // VK_OEM_COMMA, not typed text
+            try {System.Threading.Thread.Sleep(85);}
+            finally {keybd_event(0xbc,0,2,UIntPtr.Zero);}
+        } finally {keybd_event(0x11,0,2,UIntPtr.Zero);}
+    }
     public static void SelectFirstSettingsResult(IntPtr owner) {
         var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         try {

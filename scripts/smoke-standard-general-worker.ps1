@@ -74,7 +74,7 @@ try {
     Write-WorkerLog 'passed'
     exit 0
 } catch {
-    if($phase -ceq 'installed-smoke' -and $env:NOIVARD_SMOKE_PHASE -cmatch '\A(?:install|startup-and-reinstall|javascript-and-warm-session|download-and-collision|service-and-downloads|service-full-(?:overlay-input|overlay-click|overlay-open|overlay-layout|overlay-return|overlay-dom|optout-settings|optout-save|optout-promote|optout-return|tab-input|tab-click|tab-open|tab-session|cleanup)|cold-session|network-shield|cosmetic-shield|custom-shield-rule|shield-copy-(?:input|owner|value)|reading-and-tab-sets|split-and-transfer|private-save-as|javascript-and-private-window|uninstall)\z'){
+    if($phase -ceq 'installed-smoke' -and $env:NOIVARD_SMOKE_PHASE -cmatch '\A(?:install|startup-and-reinstall|javascript-and-warm-session|download-and-collision|service-and-downloads|service-full-(?:overlay-input|overlay-click|overlay-open|overlay-layout|overlay-return|overlay-dom|optout-settings(?:-(?:title|card|search))?|optout-save|optout-promote|optout-return|tab-input|tab-click|tab-open|tab-session|cleanup)|cold-session|network-shield|cosmetic-shield|custom-shield-rule|shield-copy-(?:input|owner|value)|reading-and-tab-sets|split-and-transfer|private-save-as|javascript-and-private-window|uninstall)\z'){
         $phase=$env:NOIVARD_SMOKE_PHASE
     }
     Write-WorkerLog ('failed-'+$phase)
