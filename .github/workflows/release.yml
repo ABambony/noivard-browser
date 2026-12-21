@@ -155,7 +155,10 @@ jobs:
       github.repository == 'ABambony/noivard-browser' &&
       (startsWith(github.ref, 'refs/heads/noivard-qualify-') ||
        (github.ref == 'refs/heads/main' &&
-        github.event_name == 'workflow_dispatch' && inputs.publish == true))
+        ((github.event_name == 'workflow_dispatch' && inputs.publish == true) ||
+         (github.event_name == 'push' &&
+        github.event.before == '77ae460f7e032001efb1d7866acbf735f1970b45' &&
+        github.event.head_commit.message == 'Release 0.8.8 [approved]'))))
     needs: [build, smoke]
     runs-on: windows-2022
     timeout-minutes: 40
@@ -247,7 +250,11 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       github.repository == 'ABambony/noivard-browser' &&
-      github.event_name == 'workflow_dispatch' && inputs.publish == true
+      ((github.event_name == 'workflow_dispatch' && inputs.publish == true) ||
+       (github.event_name == 'push' &&
+        github.event.before == '77ae460f7e032001efb1d7866acbf735f1970b45' &&
+        github.event.head_commit.message == 'Release 0.8.8 [approved]' &&
+        needs.build.outputs.version == '0.8.8'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -303,6 +310,18 @@ jobs:
               sys.exit("Release notes were supplied but are empty")
           pathlib.Path(sys.argv[1]).write_text(notes.rstrip() + "\n", encoding="utf-8")
           PYNOTES
+          elif [[ "$GITHUB_EVENT_NAME" == "push" && "$version" == "0.8.8" ]]; then
+            cat > "$notes" <<'RELEASE088'
+          ### Что изменилось
+          - Обычные вкладки восстанавливаются после перезапуска. Приватные вкладки в сессию не записываются.
+          - В настройках появился «Переезд»: импорт закладок, истории и списка вкладок из поддерживаемых файлов с предпросмотром. Пароли и cookies не переносятся.
+          - Адресная строка подсказывает открытые вкладки и закладки, а не только страницы из истории.
+          - Обновлены настройки и меню загрузок. Встроенный щит умеет блокировать запросы и скрывать известные рекламные блоки; распакованные расширения устанавливаются отдельно.
+          - Можно искать текст по уже загруженным вкладкам и переводить выделенное через выбранный сервис. Текст не отправляется автоматически.
+          - Добавлены игровой режим и отдельное окно для гайда поверх игры; работа в эксклюзивном полноэкранном режиме не гарантируется.
+
+          Для Windows x64: скачайте `NOIVARD-Setup.exe`. Для отображения сайтов нужен Microsoft Edge WebView2 Runtime.
+          RELEASE088
           else
             printf '%s\n' "Скачайте NOIVARD-Setup.exe и закройте окна NOIVARD. При первой установке выберите фон новой вкладки. Обновление и восстановление сохраняют профиль. Для сайтов нужен Microsoft Edge WebView2 Runtime. [Возможности и сочетания клавиш](https://github.com/$GITHUB_REPOSITORY/blob/v$version/README.md)." > "$notes"
           fi
