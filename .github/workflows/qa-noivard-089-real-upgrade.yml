@@ -1,0 +1,19 @@
+name: Verify released NOIVARD 0.8.8 to 0.8.9
+on:
+  push:
+    branches: [qa/noivard-089-real-upgrade]
+    paths: ['.github/workflows/qa-noivard-089-real-upgrade.yml', 'scripts/migration-smoke.ps1']
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.repository == 'ABambony/noivard-browser' && github.ref == 'refs/heads/qa/noivard-089-real-upgrade'
+    runs-on: windows-2022
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install released 0.8.8 and upgrade using released 0.8.9
+        shell: pwsh
+        run: ./scripts/migration-smoke.ps1 -Published088To089
