@@ -134,7 +134,8 @@ input.addEventListener('input',show); show()
         $null=WaitOwnerTitle $owner $after
         $edgeReport=$null
         if($env:EXPECTED_SOURCE){
-            $diag=(New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot '../dist/download-edge-qa') -Force).FullName
+            $diagPath=if($env:NOIVARD_SMOKE_DIAGNOSTICS){$env:NOIVARD_SMOKE_DIAGNOSTICS}else{Join-Path $PSScriptRoot '../dist/download-edge-qa'}
+            $diag=(New-Item -ItemType Directory -Path $diagPath -Force).FullName
             $edgeReport=Join-Path $diag 'synthetic-corner.txt'
         }
         try {

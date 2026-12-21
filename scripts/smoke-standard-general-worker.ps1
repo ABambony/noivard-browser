@@ -1,0 +1,58 @@
+# Entry point of the temporary, already attested standard-user process.
+$ErrorActionPreference='Stop'
+$stage=$PSScriptRoot
+$log=Join-Path $stage 'evidence/standard-worker.txt'
+$utf8=[Text.UTF8Encoding]::new($false)
+function Write-WorkerLog($value) {
+    [IO.File]::AppendAllText($log,([string]$value)+[Environment]::NewLine,$utf8)
+}
+try {
+    $cfg=Get-Content -Raw -LiteralPath (Join-Path $stage 'smoke-input.json') | ConvertFrom-Json
+    Add-Type -Path (Join-Path $stage 'scripts/smoke-standard-user.cs')
+    [SmokeStandardUser]::AssertCurrent([string]$cfg.Sid,[int]$cfg.Session)
+    if(!$IsWindows -or ![Environment]::UserInteractive -or ![Threading.Thread]::CurrentThread.GetApartmentState().Equals([Threading.ApartmentState]::STA)){
+        throw 'General smoke requires a standard STA worker on the runner desktop'
+    }
+    if($cfg.Source -cnotmatch '\A[0-9a-f]{40}\z' -or $cfg.Version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or
+       $cfg.InstallerSha -cnotmatch '\A[0-9a-f]{64}\z' -or $cfg.ExeSha -cnotmatch '\A[0-9a-f]{64}\z'){
+        throw 'Invalid readonly staged qualification metadata'
+    }
+    if(!$env:LOCALAPPDATA -or !$env:USERPROFILE -or
+       $env:LOCALAPPDATA -ine [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData) -or
+       $env:USERPROFILE -ine [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile) -or
+       $env:USERPROFILE -ieq [string]$cfg.ControllerProfile -or
+       $env:LOCALAPPDATA -ieq [string]$cfg.ControllerLocalAppData -or
+       (Get-ChildItem Env: | Where-Object Name -Like 'WEBVIEW2_*')){
+        throw 'Unexpected profile or inherited WebView2 environment in standard worker'
+    }
+    $python=Get-Item -LiteralPath ([string]$cfg.Python)
+    if($python.PSIsContainer -or $python.Name -ine 'python.exe' -or ($python.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+        throw 'The staged smoke requires the explicitly resolved Python executable'
+    }
+    $setup=Join-Path $stage 'dist/NOIVARD-Setup.exe'
+    if((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant() -cne $cfg.InstallerSha){
+        throw 'The standard worker received different installer bytes'
+    }
+    # Pass ONLY deliberate qualification inputs into the environment created for this
+    # local user. Do not forward the controller PATH, GITHUB_TOKEN or other context.
+    $env:EXPECTED_VERSION=[string]$cfg.Version
+    $env:EXPECTED_SOURCE=[string]$cfg.Source
+    $env:EXPECTED_DIGEST=[string]$cfg.InstallerSha
+    $env:EXPECTED_EXE_SHA256=[string]$cfg.ExeSha
+    $env:GITHUB_ACTIONS='true'
+    $env:RUNNER_ENVIRONMENT='github-hosted'
+    $env:RUNNER_TEMP=Join-Path $stage 'temp'
+    $env:NOIVARD_SMOKE_DIAGNOSTICS=Join-Path $stage 'evidence'
+    Set-Location -LiteralPath $stage
+    Write-WorkerLog 'Verified temporary standard user, isolated profile, and exact staged installer.'
+    & ./scripts/smoke.ps1 -PythonPath $python.FullName *>&1 | ForEach-Object {Write-WorkerLog $_}
+    if((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant() -cne $cfg.InstallerSha){
+        throw 'Staged installer changed during the standard-user smoke'
+    }
+    Write-WorkerLog 'Full installed Windows smoke passed under the verified standard account.'
+    exit 0
+} catch {
+    Write-WorkerLog ('FAIL: '+$_.Exception.Message)
+    Write-WorkerLog $_.ScriptStackTrace
+    exit 1
+}

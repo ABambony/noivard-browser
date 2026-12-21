@@ -1,4 +1,5 @@
 # Only use a disposable Windows CI user. Never overwrite an existing installation.
+param([string]$PythonPath)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or !$env:EXPECTED_VERSION) { throw 'Requires Windows CI' }
 $dir = Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser'
@@ -11,10 +12,18 @@ if ((Test-Path $dir) -or (Test-Path $key) -or (Test-Path $profileDir)) { throw '
 . (Join-Path $PSScriptRoot 'service-smoke.ps1')
 . (Join-Path $PSScriptRoot 'smoke-medium-browser.ps1')
 function Install-Browser {
+    if($env:EXPECTED_DIGEST -and ($env:EXPECTED_DIGEST -cnotmatch '\A[0-9a-f]{64}\z' -or
+        (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:EXPECTED_DIGEST)){
+        throw 'Installed smoke requires the exact qualified installer before every install'
+    }
     $task = Start-Process $setup -ArgumentList '/S' -PassThru -Wait
     if ($task.ExitCode -ne 0) { throw "Installer failed $($task.ExitCode)" }
     if ((Get-ItemProperty $key).DisplayVersion -ne $env:EXPECTED_VERSION) { throw 'Missing registration' }
     if ((Get-Item $exe).VersionInfo.ProductVersion -ne $env:EXPECTED_VERSION) { throw 'Wrong PE version' }
+    if($env:EXPECTED_DIGEST -and ($env:EXPECTED_EXE_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+        (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:EXPECTED_EXE_SHA256)){
+        throw 'Installed smoke requires the exact qualified executable before launching it'
+    }
     if (!(Test-Path "$dir/WebView2Loader.dll")) { throw 'Missing loader' }
     if (!(Test-Path "$dir/ThirdParty.txt") -or !(Test-Path "$dir/AdAway.txt")) { throw 'Missing license notices' }
     if (!(Test-Path "$dir/Uninstall.exe")) { throw 'No uninstaller' }
@@ -43,7 +52,11 @@ New-Item -ItemType Directory -Path $root | Out-Null
 $www = New-Item -ItemType Directory -Path "$root/www"
 Copy-Item ./assets/mark.png "$www/icon.png"
 Set-Content -Path "$www/index.html" -Encoding utf8 -Value '<!doctype html><title>Initial</title><link rel="icon" href="/icon.png"><script>document.title="Ready-"+(20+22)</script>'
-$server = Start-Process python -ArgumentList ('"' + (Resolve-Path ./scripts/slow_download.py).Path + '"') -WorkingDirectory $www.FullName -PassThru
+if($PythonPath){
+    $server = Start-Process -FilePath $PythonPath -ArgumentList ('-I -B "' + (Resolve-Path ./scripts/slow_download.py).Path + '"') -WorkingDirectory $www.FullName -WindowStyle Hidden -PassThru
+}else{
+    $server = Start-Process python -ArgumentList ('"' + (Resolve-Path ./scripts/slow_download.py).Path + '"') -WorkingDirectory $www.FullName -PassThru
+}
 try {
     Start-Sleep -Seconds 2
     if ($server.HasExited) { throw 'Local test server failed' }

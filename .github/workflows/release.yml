@@ -131,14 +131,15 @@ jobs:
           path: dist/setup-screenshots/*.png
           if-no-files-found: warn
           retention-days: 7
-      - name: Install, open JavaScript page, reinstall and uninstall
-        run: ./scripts/smoke.ps1
+      - name: Install, open JavaScript page, reinstall and uninstall as a standard user
+        run: ./scripts/smoke-standard-general.ps1 -Python (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
       - name: Keep categorical Downloads rendering and input diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: download-edge-qa-${{ github.run_attempt }}
           path: |
+            dist/download-edge-qa/standard-worker.txt
             dist/download-edge-qa/synthetic-corner.txt
             dist/download-edge-qa/outside-click-focus.txt
           if-no-files-found: ignore
