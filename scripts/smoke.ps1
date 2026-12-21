@@ -2,6 +2,10 @@
 param([string]$PythonPath)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or !$env:EXPECTED_VERSION) { throw 'Requires Windows CI' }
+function Set-SmokeCheckpoint([string]$name) {
+    if($env:NOIVARD_SMOKE_DIAGNOSTICS){$env:NOIVARD_SMOKE_PHASE=$name}
+}
+Set-SmokeCheckpoint 'install'
 $dir = Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser'
 $exe = Join-Path $dir NOIVARD.exe
 $setup = (Get-Item dist/NOIVARD-Setup.exe).FullName
@@ -29,6 +33,7 @@ function Install-Browser {
     if (!(Test-Path "$dir/Uninstall.exe")) { throw 'No uninstaller' }
 }
 Install-Browser
+Set-SmokeCheckpoint 'startup-and-reinstall'
 $p = Start-Process $exe -PassThru
 try {
     for ($i = 0; $i -lt 80; $i++) {
@@ -83,6 +88,7 @@ try {
     }
     # The initial close can now persist the blank startup tab. This independent
     # page check must create a fresh window, not restore and append to that tab.
+    Set-SmokeCheckpoint 'javascript-and-warm-session'
     Test-Page 'Ready-42' -fresh
     # The first URL is saved by default. Verify an ordinary restart before
     # isolating later scenarios, which each expect exactly one fresh page.
@@ -106,6 +112,7 @@ try {
     # not a session reset, and must never be used to disable restoration.
     # A local download must use the configured directory, keep existing files and
     # record the final, collision-free name reported by WebView2.
+    Set-SmokeCheckpoint 'download-and-collision'
     $target = New-Item -ItemType Directory -Path "$root/Тест загрузки"
     $prefs = [IO.File]::ReadAllText($profileFile)
     if (!$prefs.Contains("O`t26`t1`n") -or !$prefs.Contains("D`t`n")) {throw 'Missing download preferences'}
@@ -164,6 +171,73 @@ public class BrowserWindow {
     }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
     [DllImport("user32.dll")] static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Rect rect,uint count);
+    [DllImport("user32.dll",SetLastError=true)] static extern bool SetWindowPos(IntPtr h,IntPtr z,int x,int y,int w,int height,uint flags);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] public static extern IntPtr GetClipboardOwner();
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point p);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    struct Point { public int x,y; }
+    public static int ResizeForShieldFooter(IntPtr h) {
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            Rect outer,client;int dpi=(int)GetDpiForWindow(h);
+            if(h==IntPtr.Zero || GetForegroundWindow()!=h || dpi<96 || !GetWindowRect(h,out outer) ||
+               !GetClientRect(h,out client) || client.h<1)
+                throw new Exception("Shield footer host is unavailable");
+            int original=outer.h-outer.y;
+            // Force scroll overflow in every one-row layout. At End the
+            // last real action lands relative to viewport bottom, independent
+            // of wrapping, report rows, palette and header height.
+            int wanted=(400*dpi+48)/96;
+            if(!SetWindowPos(h,IntPtr.Zero,0,0,outer.w-outer.x,original-client.h+wanted,0x16))
+                throw new Exception("Could not prepare a scrollable Shield fixture");
+            return original;
+        } finally { if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old); }
+    }
+    public static void RestoreShieldHost(IntPtr h,int original) {
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            Rect outer;
+            if(original<1 || !GetWindowRect(h,out outer) ||
+               !SetWindowPos(h,IntPtr.Zero,0,0,outer.w-outer.x,original,0x16))
+                throw new Exception("Could not restore the disposable Shield window");
+        } finally { if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old); }
+    }
+    public static int[] ShieldFooterPoint(int width,int height) {
+        if(width<530 || height<380 || height>420)
+            throw new Exception("Unexpected scrollable Shield fixture bounds");
+        // ui.rs: full-tab side + centered panel. shield_panel.rs footer slots
+        // use (panel-12)/3. Scroll END aligns footer bottom 14 DIPs above
+        // the clipped list bottom at clientHeight-12. Click its third slot.
+        int side=width<720?145:width<830?166:198;
+        int panel=Math.Min(820,width-side-58), left=side+(width-side-panel)/2;
+        int b=(panel-12)/3;
+        return new[]{left+2*(b+6)+b/2,height-12-14-17};
+    }
+    public static void ScrollShieldToEnd(IntPtr h) {
+        if(GetForegroundWindow()!=h || !PostMessage(h,0x100,(IntPtr)35,IntPtr.Zero) ||
+           !PostMessage(h,0x101,(IntPtr)35,IntPtr.Zero))
+            throw new Exception("Could not scroll the foreground Shield fixture");
+    }
+    public static void ClickShieldFooter(IntPtr h) {
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            Rect client;int dpi=(int)GetDpiForWindow(h);
+            if(h==IntPtr.Zero || GetForegroundWindow()!=h || dpi<96 || !GetClientRect(h,out client))
+                throw new Exception("Shield footer owner is unavailable");
+            var pt=ShieldFooterPoint(client.w*96/dpi,client.h*96/dpi);
+            var p=new Point{x=(pt[0]*dpi+48)/96,y=(pt[1]*dpi+48)/96};
+            var screen=p;
+            if(!ClientToScreen(h,ref screen) || WindowFromPoint(screen)!=h)
+                throw new Exception("Shield footer fixture action is obscured");
+            var click=(IntPtr)((p.y<<16)|p.x);
+            if(!PostMessage(h,0x201,(IntPtr)1,click)||!PostMessage(h,0x202,IntPtr.Zero,click))
+                throw new Exception("Could not click the rendered Shield footer");
+        } finally { if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old); }
+    }
+
     public static void Click(IntPtr h, string button) {
         Rect r;
         if (!GetClientRect(h, out r)) throw new Exception("Missing window");
@@ -186,7 +260,7 @@ public class BrowserWindow {
             case "session-second-of-three": x=48+Math.Min(245,(width-286)/3)*3/2; y=22; break;
             case "session-third-of-three": x=48+Math.Min(245,(width-286)/3)*5/2; y=22; break;
             case "session-first": x=99; y=22; break;
-            case "copy": x=right-panel/6; y=262; break;
+            case "legacy-copy": x=right-panel/6; y=262; break;
             case "restore": x=right-180; y=282; break;
             case "vertical": x=22; y=18; break;
             case "split": x=width-171; y=nav; break;
@@ -201,7 +275,7 @@ public class BrowserWindow {
             case "add-article": case "save-set": x=right-80; y=187; break;
             default: throw new ArgumentException(button);
         }
-        if (button=="copy" || button=="restore" || button=="resize" || button=="swap" ||
+        if (button=="legacy-copy" || button=="restore" || button=="resize" || button=="swap" ||
             button=="pause" || button=="resume" || button=="cancel" || button=="sets" ||
             button=="add-article" || button=="save-set") y+=inset;
         IntPtr point=(IntPtr)(((int)(y*scale)<<16)|(int)(x*scale));
@@ -235,11 +309,13 @@ public class BrowserWindow {
     if ($env:EXPECTED_SOURCE -and !$servicePages) {throw 'Built candidate has no default-off service overlay setting'}
     if ($servicePages) {
         Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs')
+        Set-SmokeCheckpoint 'service-and-downloads'
         Invoke-ServiceSmoke $exe $profileFile $www.FullName 'http://127.0.0.1:17836/service-probe.html'
     }
     # Resume the real session saved above. The window opens the second local URL,
     # then creates a third, blank tab through the UI. It must not drop that blank
     # tab just because a different tab was selected when the window closed.
+    Set-SmokeCheckpoint 'cold-session'
     $sessionControls = [IO.File]::ReadAllText($profileFile)
     $sessionControlSidecars=Read-SmokeSessionSidecars $profileDir
     # Exercise an existing profile whose old startup preference was "new tab".
@@ -293,9 +369,11 @@ public class BrowserWindow {
     $baseUrl = 'http://127.0.0.1:17836'
     if($studioCandidate){
         . (Join-Path $PSScriptRoot 'shield-network-smoke.ps1')
+        Set-SmokeCheckpoint 'network-shield'
         Test-NetworkShieldSnapshot
         # Build metadata pins the source containing cosmetic filtering. The
         # separate live verifier may intentionally be checking an older stable.
+        Set-SmokeCheckpoint 'cosmetic-shield'
         if($env:EXPECTED_SOURCE){Test-CosmeticShieldSnapshot}
     }
     Test-Page 'Allowed' "$baseUrl/default.html" -fresh
@@ -312,19 +390,46 @@ public class BrowserWindow {
         }
         throw "Missing saved entry in $collection"
     }
+    Set-SmokeCheckpoint 'custom-shield-rule'
     $url = "$baseUrl/rule.html?utm_medium=test&keep=42"
     $page = Start-Process $exe -ArgumentList '--new-window',$url -PassThru
     try {
         Wait-Title $page 'Blocked — NOIVARD'
         [BrowserWindow]::Click($page.MainWindowHandle, 'shield')
         Wait-Title $page 'Защита сайта — NOIVARD'
-        [BrowserWindow]::Click($page.MainWindowHandle, 'copy')
-        for ($i=0; $i -lt 30; $i++) {
-            Start-Sleep -Milliseconds 150
-            if ((Get-Clipboard -Raw) -eq "$baseUrl/rule.html?keep=42") {break}
+        Set-SmokeCheckpoint 'shield-copy-layout'
+        $owner=$page.MainWindowHandle
+        $initial=[BrowserWindow]::GetClipboardSequenceNumber()
+        $previousHeight=0
+        try {
+            if($studioCandidate -and $servicePages){
+                # The current Shield footer is below maintenance and activity.
+                # Its old y=262 belongs to unrelated content. Test the real
+                # «Без меток» button, not its separate keyboard shortcut.
+                $null=Wait-ServiceState {
+                    [ServiceSmoke]::GetForegroundWindow() -eq $owner -and
+                    [ServiceSmoke]::Title($owner) -ceq 'Защита сайта — NOIVARD'
+                } 'the clean-copy Shield tab to own input'
+                $previousHeight=[BrowserWindow]::ResizeForShieldFooter($owner)
+                [BrowserWindow]::ScrollShieldToEnd($owner)
+                Start-Sleep -Milliseconds 250
+                [BrowserWindow]::ClickShieldFooter($owner)
+            }else{
+                [BrowserWindow]::Click($owner, 'legacy-copy')
+            }
+            Set-SmokeCheckpoint 'shield-copy-owner'
+            $null=Wait-ServiceState {
+                $sequence=[BrowserWindow]::GetClipboardSequenceNumber()
+                $sequence -ne 0 -and $sequence -ne $initial -and [BrowserWindow]::GetClipboardOwner() -eq $owner
+            } 'a new clipboard write by the fixture browser'
+            Set-SmokeCheckpoint 'shield-copy-value'
+            # Read only after confirming the test browser owns the new contents.
+            if((Get-Clipboard -Raw) -cne "$baseUrl/rule.html?keep=42"){throw 'Clean copy failed'}
+        } finally {
+            if($previousHeight){[BrowserWindow]::RestoreShieldHost($owner,$previousHeight)}
         }
-        if ($i -eq 30) {throw 'Clean copy failed'}
         Write-Host 'Clean copy passed'
+        Set-SmokeCheckpoint 'reading-and-tab-sets'
         [BrowserWindow]::Click($page.MainWindowHandle, 'reading')
         Wait-Title $page 'Список чтения — NOIVARD'
         [BrowserWindow]::Click($page.MainWindowHandle, 'add-article')
@@ -346,6 +451,7 @@ public class BrowserWindow {
     if ($article.url -ne $url -or $article.read -ne $false -or $article.label -ne 'Blocked') {throw 'Invalid saved article'}
     if ($saved.name -ne 'Blocked' -or $saved.selected -ne 0 -or $saved.tabs.Count -ne 1 -or $saved.tabs[0].url -ne $url) {throw 'Invalid saved tab set'}
     Write-Host 'Custom filter, per-site exception, reading list and tab set persistence passed'
+    Set-SmokeCheckpoint 'split-and-transfer'
     # A local page reports its actual CSS viewport size through the window title.
     Set-Content "$www/width.html" -Encoding utf8 -Value '<!doctype html><script>window.onresize = () => document.title = "Width-" + innerWidth; window.onresize()</script>'
     [IO.File]::WriteAllText($profileFile,$prefs.Replace("O`t27`t1`n","O`t27`t0`n"))
@@ -448,6 +554,7 @@ public class BrowserWindow {
             if (!$page.HasExited) { $page.Kill() }
         }
     }
+    Set-SmokeCheckpoint 'private-save-as'
     # Check the default Save As flow and private history isolation together.
     $prefs = [IO.File]::ReadAllText($profileFile).Replace("O`t26`t0`n","O`t26`t1`n")
     [IO.File]::WriteAllText($profileFile,$prefs)
@@ -489,6 +596,7 @@ public class BrowserWindow {
     $prefs = [IO.File]::ReadAllText($profileFile)
     if (!$prefs.Contains("O`t20`t1`n")) { throw 'JavaScript setting not found' }
     [IO.File]::WriteAllText($profileFile,$prefs.Replace("O`t20`t1`n","O`t20`t0`n"))
+    Set-SmokeCheckpoint 'javascript-and-private-window'
     Test-Page 'Initial' -fresh
     if (![IO.File]::ReadAllText($profileFile).Contains("O`t20`t0`n")) { throw 'JavaScript unexpectedly enabled' }
     $digest = (Get-FileHash $profileFile).Hash
@@ -507,6 +615,7 @@ public class BrowserWindow {
 } finally {
     if (!$server.HasExited) { $server.Kill() }
 }
+Set-SmokeCheckpoint 'uninstall'
 $task = Start-Process "$dir/Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
 if ($task.ExitCode -ne 0 -or (Test-Path $exe) -or (Test-Path $key)) { throw 'Uninstall failed' }
 if (!(Test-Path $profileFile)) { throw 'Uninstall removed profile' }

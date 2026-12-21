@@ -225,10 +225,8 @@ jobs:
         run: |
           $app=Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser/NOIVARD.exe'
           ./scripts/page-find-smoke.ps1 -PreviewExe $app -InstalledDisposableRunner -ExpectedExeSha256 $env:EXPECTED_EXE_SHA256
-      - name: Check native translation consent with a non-forwarding loopback proxy
-        run: |
-          $app=Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser/NOIVARD.exe'
-          ./scripts/selection-translate-smoke.ps1 -PreviewExe $app -InstalledDisposableRunner -ExpectedExeSha256 $env:EXPECTED_EXE_SHA256
+      - name: Check native translation consent as a standard user behind a non-forwarding loopback proxy
+        run: ./scripts/selection-translation-standard.ps1
       - name: Check installed Guide native refusal without public navigation
         # Positive page/topmost/hotkey/foreground still need separate manual review.
         run: |

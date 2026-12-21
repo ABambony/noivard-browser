@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 public static class SmokeStandardUser {
     const uint QueryAndDuplicate=0x000a, QueryAndTerminateAndWait=0x00101001;
@@ -36,6 +37,77 @@ public static class SmokeStandardUser {
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle,uint timeout);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
 
+    const uint FileRead=0x80000000, FileReadAttributes=0x80, FileListDirectory=1, ShareRead=1, ShareWrite=2;
+    const uint OpenExisting=3, OpenReparse=0x00200000, DirectoryAccess=0x02000000;
+    const uint DirectoryAttribute=0x10, DeviceAttribute=0x40, ReparseAttribute=0x400, DiskType=1;
+    [StructLayout(LayoutKind.Sequential)]
+    struct EvidenceInfo {
+        public uint attributes,createdLow,createdHigh,accessLow,accessHigh,writeLow,writeHigh;
+        public uint serial,sizeHigh,sizeLow,linkCount,indexHigh,indexLow;
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr security,
+        uint disposition,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle,out EvidenceInfo info);
+    [DllImport("kernel32.dll")] static extern uint GetFileType(SafeFileHandle handle);
+
+    // Pin both the controller-owned staging root and the evidence subdirectory
+    // before starting a worker. No share-delete means no rename/replacement while
+    // the non-elevated worker runs, even if its staging ancestor is Public.
+    public static SafeFileHandle PinEvidenceDirectory(string directory) {
+        if(!Path.IsPathFullyQualified(directory))
+            throw new ArgumentException("Evidence directory must be explicit");
+        var h=CreateFileW(directory,FileReadAttributes|FileListDirectory,ShareRead|ShareWrite,IntPtr.Zero,
+            OpenExisting,OpenReparse|DirectoryAccess,IntPtr.Zero);
+        if(h.IsInvalid) {
+            var e=Error("Open fixed fixture directory");
+            h.Dispose();
+            throw e;
+        }
+        try {
+            EvidenceInfo info;
+            if(!GetFileInformationByHandle(h,out info))throw Error("Check fixed fixture directory");
+            if((info.attributes & (ReparseAttribute|DeviceAttribute|DirectoryAttribute))!=DirectoryAttribute ||
+               GetFileType(h)!=DiskType)throw new InvalidOperationException("Unsafe fixture evidence directory");
+            return h;
+        } catch {h.Dispose();throw;}
+    }
+    public static bool IsRegularEvidence(uint attributes,uint type,uint links,ulong length,int limit) {
+        return type==DiskType && (attributes & (ReparseAttribute|DeviceAttribute|DirectoryAttribute))==0 &&
+            links==1 && limit>0 && limit<=65536 && length<=(ulong)limit;
+    }
+    public static string ReadEvidence(string directory,string leaf,int maxBytes) {
+        if(leaf==null || !System.Text.RegularExpressions.Regex.IsMatch(leaf,@"\A[a-z0-9][a-z0-9-]{0,50}\.(?:txt|json)\z") ||
+           maxBytes<1 || maxBytes>65536)
+            throw new ArgumentException("Invariant fixture evidence name and bounded read required");
+        using(var dir=PinEvidenceDirectory(directory))
+        using(var file=CreateFileW(Path.Combine(directory,leaf),FileRead,ShareRead,IntPtr.Zero,
+                 OpenExisting,OpenReparse,IntPtr.Zero)) {
+            if(file.IsInvalid) {
+                int error=Marshal.GetLastWin32Error();
+                if(error==2)return null; // Only a missing leaf under a held, proven directory.
+                throw new Win32Exception(error,"Fixture evidence open refused (Win32 "+error+")");
+            }
+            EvidenceInfo info;
+            if(!GetFileInformationByHandle(file,out info))throw Error("Check opened fixture evidence");
+            ulong length=((ulong)info.sizeHigh<<32)|info.sizeLow;
+            if(!IsRegularEvidence(info.attributes,GetFileType(file),info.linkCount,length,maxBytes))
+                throw new InvalidOperationException("Non-regular, hard-linked or oversized fixture evidence refused");
+            var bytes=new byte[(int)length];
+            using(var stream=new FileStream(file,FileAccess.Read,4096,false)) {
+                stream.ReadExactly(bytes,0,bytes.Length);
+                if(stream.ReadByte()!=-1 || !GetFileInformationByHandle(file,out info) ||
+                   !IsRegularEvidence(info.attributes,GetFileType(file),info.linkCount,
+                       ((ulong)info.sizeHigh<<32)|info.sizeLow,maxBytes) ||
+                   (((ulong)info.sizeHigh<<32)|info.sizeLow)!=length)
+                    throw new InvalidOperationException("Fixture evidence changed while held");
+            }
+            // Fail closed on invalid bytes. Strip at most one legitimate UTF-8 BOM.
+            int offset=bytes.Length>=3 && bytes[0]==239 && bytes[1]==187 && bytes[2]==191?3:0;
+            return new UTF8Encoding(false,true).GetString(bytes,offset,bytes.Length-offset);
+        }
+    }
     static Exception Error(string what) {
         int error=Marshal.GetLastWin32Error();
         return new Win32Exception(error,what+" (Win32 "+error+")");

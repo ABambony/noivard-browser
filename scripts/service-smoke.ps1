@@ -134,8 +134,9 @@ input.addEventListener('input',show); show()
         $null=WaitOwnerTitle $owner $after
         $edgeReport=$null
         if($env:EXPECTED_SOURCE){
-            $diagPath=if($env:NOIVARD_SMOKE_DIAGNOSTICS){$env:NOIVARD_SMOKE_DIAGNOSTICS}else{Join-Path $PSScriptRoot '../dist/download-edge-qa'}
-            $diag=(New-Item -ItemType Directory -Path $diagPath -Force).FullName
+            $diag=if($env:NOIVARD_SMOKE_DIAGNOSTICS){
+                (Get-Item -LiteralPath $env:NOIVARD_SMOKE_DIAGNOSTICS).FullName
+            }else{(New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot '../dist/download-edge-qa') -Force).FullName}
             $edgeReport=Join-Path $diag 'synthetic-corner.txt'
         }
         try {
@@ -155,8 +156,9 @@ input.addEventListener('input',show); show()
             Write-Host ([ServiceSmoke]::VerifyDownloadEdgeAfterClose($owner,$edgeProbe,$edgeReport))
         } catch {
             # Even an early capture/geometry failure gets a diagnostic, no raw pixels.
-            if($edgeReport -and !(Test-Path -LiteralPath $edgeReport)){
-                [IO.File]::WriteAllText($edgeReport,$_.Exception.Message)
+            if($edgeReport -and (!(Test-Path -LiteralPath $edgeReport) -or
+                (Get-Item -LiteralPath $edgeReport).Length -eq 0)){
+                [IO.File]::WriteAllText($edgeReport,'capture-unavailable')
             }
             throw
         }

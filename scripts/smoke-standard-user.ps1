@@ -40,7 +40,12 @@ function New-SmokeStandardAccount {
 }
 
 function New-SmokePrivateDirectory {
-    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][Security.Principal.SecurityIdentifier]$Sid,[switch]$Writable)
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][Security.Principal.SecurityIdentifier]$Sid,
+          [switch]$Writable,[switch]$Evidence,[string[]]$EvidenceFiles=@())
+    if(($Writable -and $Evidence) -or (!$Evidence -and $EvidenceFiles.Count) -or
+       @($EvidenceFiles | Where-Object {$_ -cnotmatch '\A[a-z0-9][a-z0-9-]{0,50}\.(?:txt|json)\z'}).Count){
+        throw 'Invalid fixture directory ACL inputs'
+    }
     if(Test-Path -LiteralPath $Path){throw 'Refusing to reuse a fixture directory'}
     $dir=New-Item -Path $Path -ItemType Directory
     $acl=Get-Acl -LiteralPath $dir.FullName
@@ -49,14 +54,32 @@ function New-SmokePrivateDirectory {
     try {$ourSid=$identity.User} finally {$identity.Dispose()}
     $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
     $inherit=[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
-    $workerRights=if($Writable){'Modify'}else{'ReadAndExecute'}
-    foreach($entry in @(@{Id=$ourSid;Rights='FullControl'},@{Id=$system;Rights='FullControl'},@{Id=$Sid;Rights=$workerRights})){
-        $rule=[Security.AccessControl.FileSystemAccessRule]::new(
-            $entry.Id,[Security.AccessControl.FileSystemRights]$entry.Rights,
-            $inherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow)
-        $acl.AddAccessRule($rule)
+    foreach($admin in @($ourSid,$system)){
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $admin,'FullControl',$inherit,'None','Allow'))
+    }
+    $workerRights=if($Writable){'Modify'}elseif($Evidence -and !$EvidenceFiles.Count){
+        'ReadAndExecute,CreateFiles'
+    }else{'ReadAndExecute'}
+    $workerInheritance=if($Evidence){'None'}else{$inherit}
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $Sid,$workerRights,$workerInheritance,'None','Allow'))
+    if($Evidence -and !$EvidenceFiles.Count){
+        # Atomic worker handoffs may rename their own files, but the evidence
+        # directory itself has no Delete, attributes-write or mkdir permission.
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $Sid,'Modify','ObjectInherit','InheritOnly','Allow'))
     }
     Set-Acl -LiteralPath $dir.FullName -AclObject $acl
+    foreach($leaf in $EvidenceFiles){
+        # General smoke has a fixed manifest: controller-owned files may be
+        # truncated/appended by the worker, never replaced, renamed or linked in.
+        $file=New-Item -Path (Join-Path $dir.FullName $leaf) -ItemType File
+        $entryAcl=Get-Acl -LiteralPath $file.FullName
+        $entryAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $Sid,'Read,Write,Synchronize','Allow'))
+        Set-Acl -LiteralPath $file.FullName -AclObject $entryAcl
+    }
     $dir.FullName
 }
 

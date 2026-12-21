@@ -6,6 +6,7 @@ $utf8=[Text.UTF8Encoding]::new($false)
 function Write-WorkerLog($value) {
     [IO.File]::AppendAllText($log,([string]$value)+[Environment]::NewLine,$utf8)
 }
+$phase='bootstrap'
 try {
     $cfg=Get-Content -Raw -LiteralPath (Join-Path $stage 'smoke-input.json') | ConvertFrom-Json
     Add-Type -Path (Join-Path $stage 'scripts/smoke-standard-user.cs')
@@ -17,6 +18,7 @@ try {
        $cfg.InstallerSha -cnotmatch '\A[0-9a-f]{64}\z' -or $cfg.ExeSha -cnotmatch '\A[0-9a-f]{64}\z'){
         throw 'Invalid readonly staged qualification metadata'
     }
+    $phase='profile'
     if(!$env:LOCALAPPDATA -or !$env:USERPROFILE -or
        $env:LOCALAPPDATA -ine [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData) -or
        $env:USERPROFILE -ine [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile) -or
@@ -25,6 +27,7 @@ try {
        (Get-ChildItem Env: | Where-Object Name -Like 'WEBVIEW2_*')){
         throw 'Unexpected profile or inherited WebView2 environment in standard worker'
     }
+    $phase='inputs'
     $python=Get-Item -LiteralPath ([string]$cfg.Python)
     if($python.PSIsContainer -or $python.Name -ine 'python.exe' -or ($python.Attributes -band [IO.FileAttributes]::ReparsePoint)){
         throw 'The staged smoke requires the explicitly resolved Python executable'
@@ -44,15 +47,36 @@ try {
     $env:RUNNER_TEMP=Join-Path $stage 'temp'
     $env:NOIVARD_SMOKE_DIAGNOSTICS=Join-Path $stage 'evidence'
     Set-Location -LiteralPath $stage
-    Write-WorkerLog 'Verified temporary standard user, isolated profile, and exact staged installer.'
-    & ./scripts/smoke.ps1 -PythonPath $python.FullName *>&1 | ForEach-Object {Write-WorkerLog $_}
+    $phase='installed-smoke'
+    $env:NOIVARD_SMOKE_PHASE=$null
+    Write-WorkerLog 'standard-profile-and-artifact-verified'
+    # Do not put arbitrary browser titles, exception messages, or subprocess
+    # text in a file the controller will read. Only fixed fixture checkpoints.
+    & ./scripts/smoke.ps1 -PythonPath $python.FullName *>&1 | ForEach-Object {
+        $line=[string]$_
+        if($line -ceq 'Cold relaunch restored ordered pages, active selection, and an inactive blank tab'){
+            Write-WorkerLog 'session-restored'
+        }elseif($line -ceq 'Verified service tabs, persisted opt-in, live WebView focus and explicit full Downloads tab'){
+            Write-WorkerLog 'downloads-and-service-verified'
+        }elseif($line -ceq 'Clean copy passed'){
+            Write-WorkerLog 'clean-copy-verified'
+        }elseif($line -ceq 'Private Save As and history/session isolation passed'){
+            Write-WorkerLog 'private-save-as-verified'
+        }elseif($line -cmatch '\APage title CssProbe-(Hidden|Visible)-FormIntact — NOIVARD\z'){
+            if($Matches[1] -ceq 'Hidden'){Write-WorkerLog 'cosmetic-hidden-form-intact'}
+            else{Write-WorkerLog 'cosmetic-visible-form-intact'}
+        }
+    }
+    $phase='installer-recheck'
     if((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant() -cne $cfg.InstallerSha){
         throw 'Staged installer changed during the standard-user smoke'
     }
-    Write-WorkerLog 'Full installed Windows smoke passed under the verified standard account.'
+    Write-WorkerLog 'passed'
     exit 0
 } catch {
-    Write-WorkerLog ('FAIL: '+$_.Exception.Message)
-    Write-WorkerLog $_.ScriptStackTrace
+    if($phase -ceq 'installed-smoke' -and $env:NOIVARD_SMOKE_PHASE -cmatch '\A(?:install|startup-and-reinstall|javascript-and-warm-session|download-and-collision|service-and-downloads|cold-session|network-shield|cosmetic-shield|custom-shield-rule|shield-copy-(?:layout|owner|value)|reading-and-tab-sets|split-and-transfer|private-save-as|javascript-and-private-window|uninstall)\z'){
+        $phase=$env:NOIVARD_SMOKE_PHASE
+    }
+    Write-WorkerLog ('failed-'+$phase)
     exit 1
 }
