@@ -196,7 +196,9 @@ try{
             'default-consent-popup','default-consent-dispatch','default-consent-menu-owner','default-consent-menu-popup',
             'default-consent-menu-pid','default-consent-menu-foreground','default-consent-menu-caption-unreadable',
             'default-consent-menu-caption-other','default-consent-context-native-ineligible','default-consent-context-no-witness',
-            'default-consent-context-hit','default-consent-context-selection','default-consent-context-witness-ambiguous',
+            'default-consent-select-range-count','default-consent-select-collapsed','default-consent-select-mismatch',
+            'default-consent-context-hit','default-consent-context-range-count','default-consent-context-collapsed',
+            'default-consent-context-mismatch','default-consent-context-witness-ambiguous',
             'default-consent-menu-dismiss','default-consent-dialog-discovery','default-consent-dialog-foreground','default-consent-text',
             'default-consent-button','default-consent-proxy','default-consent-clipboard','default-consent-cancel',
             'default-cancel-child','default-cancel-proxy','default-cancel-clipboard',
@@ -205,11 +207,14 @@ try{
             'provider-consent-dispatch','provider-consent-menu-dismiss','provider-consent-menu-owner','provider-consent-menu-popup',
             'provider-consent-menu-pid','provider-consent-menu-foreground','provider-consent-menu-caption-unreadable',
             'provider-consent-menu-caption-other','provider-consent-context-native-ineligible','provider-consent-context-no-witness',
-            'provider-consent-context-hit','provider-consent-context-selection','provider-consent-context-witness-ambiguous',
+            'provider-consent-select-range-count','provider-consent-select-collapsed','provider-consent-select-mismatch',
+            'provider-consent-context-hit','provider-consent-context-range-count','provider-consent-context-collapsed',
+            'provider-consent-context-mismatch','provider-consent-context-witness-ambiguous',
             'provider-consent-dialog-discovery','provider-consent-dialog-foreground','provider-consent-text','provider-consent-button',
             'positive-permit','provider-handoff-click','provider-handoff-child','provider-handoff-address',
             'provider-handoff-connect','provider-handoff-clipboard','provider-handoff-close',
             'editable-foreground','editable-select','editable-refusal','private-ready','private-foreground',
+            'private-select','private-select-range-count','private-select-collapsed','private-select-mismatch',
             'private-refusal','profile-isolation','native-proof')){
             $detail=$complete.detail
         }

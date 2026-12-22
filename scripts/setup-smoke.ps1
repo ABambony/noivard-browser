@@ -13,11 +13,15 @@ Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class SetupWindow {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")]
+    static extern IntPtr ReadText(IntPtr h, uint m, IntPtr w, StringBuilder l, uint flags, uint ms, out UIntPtr result);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int process);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect rect);
@@ -33,6 +37,28 @@ public static class SetupWindow {
         int process;
         GetWindowThreadProcessId(h, out process);
         return process;
+    }
+    public static bool IsPanel(IntPtr h, int process, string page) {
+        return h != IntPtr.Zero && process > 0 && Owner(h) == process && Find(page) == h;
+    }
+    static IntPtr RetryButton(IntPtr h, int process) {
+        if (!IsPanel(h, process, "Удаление") || !IsWindowEnabled(h)) return IntPtr.Zero;
+        IntPtr button = GetDlgItem(h, 101);
+        if (button == IntPtr.Zero || Owner(button) != process ||
+            !IsWindowVisible(button) || !IsWindowEnabled(button)) return IntPtr.Zero;
+        var label = new StringBuilder(64);
+        UIntPtr result;
+        return ReadText(button, 0x000D, (IntPtr)label.Capacity, label, 2, 500, out result) != IntPtr.Zero
+            && label.ToString() == "Повторить" ? button : IntPtr.Zero;
+    }
+    public static bool HasRemoveRetry(IntPtr h, int process) {
+        return RetryButton(h, process) != IntPtr.Zero;
+    }
+    public static void ClickRemoveRetry(IntPtr h, int process) {
+        IntPtr button = RetryButton(h, process);
+        if (button == IntPtr.Zero || GetForegroundWindow() != h ||
+            !PostMessage(button, 0x00F5, IntPtr.Zero, IntPtr.Zero))
+            throw new Exception("Could not invoke the exact foreground uninstaller Retry button");
     }
     public static Rect Size(IntPtr h) {
         Rect rect;
@@ -121,6 +147,41 @@ function Close-Panel([IntPtr]$window, [int]$button, [int]$expectedCode = 0) {
     } finally { $owner.Dispose() }
 }
 
+function Wait-RemoveRetryForeground([IntPtr]$window, [Diagnostics.Process]$uninstaller) {
+    $shell = New-Object -ComObject WScript.Shell
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($uninstaller.HasExited) { throw 'Original uninstaller exited before Retry' }
+        if (![SetupWindow]::HasRemoveRetry($window, $uninstaller.Id)) {
+            throw 'Original uninstaller no longer shows enabled Retry'
+        }
+        if ([SetupWindow]::GetForegroundWindow() -eq $window) { return }
+        $null = $shell.AppActivate($uninstaller.Id)
+        Start-Sleep -Milliseconds 200
+    } while ($deadline.Elapsed.TotalSeconds -lt 8)
+    throw 'Could not activate the exact uninstaller Retry screen'
+}
+
+function Wait-RemovalDone([IntPtr]$window, [Diagnostics.Process]$uninstaller) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    $last = 'unknown'
+    do {
+        if ($uninstaller.HasExited) { throw 'Original uninstaller exited before the Done screen' }
+        if ([SetupWindow]::IsPanel($window, $uninstaller.Id, 'Ошибка')) { throw 'Uninstaller reported a removal error after Retry' }
+        if ([SetupWindow]::IsPanel($window, $uninstaller.Id, 'Готово')) {
+            Write-Host 'Found installer screen Готово'
+            Start-Sleep -Milliseconds 200
+            if (![SetupWindow]::IsPanel($window, $uninstaller.Id, 'Готово')) { throw 'Original uninstaller lost its Done screen' }
+            Save-Panel $window '09-removed'
+            return
+        }
+        if ([SetupWindow]::IsPanel($window, $uninstaller.Id, 'В процессе')) { $last = 'working' }
+        elseif ([SetupWindow]::IsPanel($window, $uninstaller.Id, 'Удаление')) { $last = 'remove' }
+        Start-Sleep -Milliseconds 150
+    } while ($deadline.Elapsed.TotalSeconds -lt 22.5)
+    throw "Missing installer screen Готово after verified Retry (last phase: $last)"
+}
+
 function Assert-Clean {
     foreach ($path in $dir, $profileDir, $key, $desktop, $startMenu, 'HKCU:\Software\Clients\StartMenuInternet\NOIVARDBrowser', 'HKCU:\Software\Classes\NOIVARD.URL') {
         if (Test-Path -LiteralPath $path) { throw "Expected clean user, found $path" }
@@ -184,26 +245,37 @@ for ($i=0; $i -lt 80; $i++) {
     if ($browser) { break }
 }
 if (!$browser) { throw 'Finish did not launch NOIVARD' }
+$uninstaller = $null
 try {
-    Start-Process "$dir/Uninstall.exe"
-    $window = Wait-Panel 'Удаление' '08-remove'
-    [SetupWindow]::Click($window, 101)
-    Start-Sleep -Milliseconds 400
-    if ([SetupWindow]::Find('Удаление') -ne $window -or !(Test-Path "$dir/NOIVARD.exe")) {
-        throw 'Uninstaller ignored a running browser'
+    try {
+        Start-Process "$dir/Uninstall.exe"
+        $window = Wait-Panel 'Удаление' '08-remove'
+        $uninstaller = [Diagnostics.Process]::GetProcessById([SetupWindow]::Owner($window))
+        $null = $uninstaller.Handle
+        [SetupWindow]::Click($window, 101)
+        $runningCheck = [Diagnostics.Stopwatch]::StartNew()
+        while (![SetupWindow]::HasRemoveRetry($window, $uninstaller.Id)) {
+            if ($uninstaller.HasExited -or $browser.HasExited -or !(Test-Path "$dir/NOIVARD.exe") -or
+                $runningCheck.Elapsed.TotalSeconds -ge 4) { throw 'Uninstaller did not refuse removal while the browser was running' }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($browser.HasExited -or !(Test-Path "$dir/NOIVARD.exe")) { throw 'Uninstaller ignored a running browser' }
+        Save-Panel $window '08-running'
+        if (!$browser.CloseMainWindow() -or !$browser.WaitForExit(8000)) { throw 'Failed to close first run' }
+    } finally {
+        if (!$browser.HasExited) { $browser.Kill() }
     }
-    Save-Panel $window '08-running'
-    if (!$browser.CloseMainWindow() -or !$browser.WaitForExit(8000)) { throw 'Failed to close first run' }
+    $savedPrefs = Join-Path $profileDir profile.txt
+    if (![IO.File]::ReadAllText($savedPrefs).Contains("O`t6`t0`n")) { throw 'Browser did not apply Ice' }
+    $digest = (Get-FileHash $savedPrefs).Hash
+    Wait-RemoveRetryForeground $window $uninstaller
+    [SetupWindow]::ClickRemoveRetry($window, $uninstaller.Id)
+    Wait-RemovalDone $window $uninstaller
+    Close-Panel $window 101
+    if ((Get-FileHash $savedPrefs).Hash -ne $digest) { throw 'Uninstall changed the browser profile' }
 } finally {
-    if (!$browser.HasExited) { $browser.Kill() }
+    if ($uninstaller) { $uninstaller.Dispose() }
 }
-$savedPrefs = Join-Path $profileDir profile.txt
-if (![IO.File]::ReadAllText($savedPrefs).Contains("O`t6`t0`n")) { throw 'Browser did not apply Ice' }
-$digest = (Get-FileHash $savedPrefs).Hash
-[SetupWindow]::Click($window, 101)
-$window = Wait-Panel 'Готово' '09-removed'
-Close-Panel $window 101
-if ((Get-FileHash $savedPrefs).Hash -ne $digest) { throw 'Uninstall changed the browser profile' }
 # Keep the profile created by this test separate from the clean-user /S suite.
 for ($i=0; ; $i++) {
     try {

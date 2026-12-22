@@ -51,7 +51,7 @@ public sealed class PageToolsOrigin : IDisposable {
                 for(int i=0;i<=100;i++){if(Line(s)==String.Empty)break;if(i==100)return;}
                 string path=request[1];
                 if(path=="/changed"){Interlocked.Increment(ref changed);Reply(s,"204 No Content","");return;}
-                if(System.Text.RegularExpressions.Regex.IsMatch(path,@"\A/translate-context-[1-4]-(ready|hit|selection)\z")){
+                if(System.Text.RegularExpressions.Regex.IsMatch(path,@"\A/translate-context-[1-4]-(ready|hit|range-count|collapsed|mismatch)\z")){
                     lock(gate){int n;docs.TryGetValue(path,out n);docs[path]=n+1;}
                     Reply(s,"204 No Content","");return;
                 }
@@ -63,13 +63,13 @@ public sealed class PageToolsOrigin : IDisposable {
                 }
                 if(path!="/a"&&path!="/b"&&path!="/sleep"&&path!="/translate"){Reply(s,"404 Not Found","");return;}
                 lock(gate){int n;docs.TryGetValue(path,out n);docs[path]=n+1;}
-                const string page="<!doctype html><meta charset=utf-8><link rel=icon href='data:,'><style>body{margin:0;font:22px Segoe UI}#jump{margin-top:1700px}#box,#typed{height:46vh;width:100%;display:block;box-sizing:border-box;margin:0}#box{position:relative}#snippet{position:absolute;left:36%;top:16vh;transform:translate(-50%,-50%);white-space:nowrap}#box small{position:absolute;left:32%;bottom:10%}</style>";
+                const string page="<!doctype html><meta charset=utf-8><link rel=icon href='data:,'><style>body{margin:0;font:22px Segoe UI}#jump{margin-top:1700px}#box,#typed{height:46vh;width:100%;display:block;box-sizing:border-box;margin:0}#box{position:relative}#snippet{position:absolute;left:18%;width:36%;top:16vh;transform:translateY(-50%);text-align:center;white-space:nowrap;user-select:all}#box small{position:absolute;left:32%;bottom:10%}</style>";
                 string body;
                 switch(path){
                     case "/a":body="<title>Probe-A</title><p>Ordinary local page</p><p hidden>Hidden Thistle</p><input value='Form Acorn'><textarea>Editable Hemlock</textarea><div contenteditable>Editor Maple</div><span aria-hidden='true' style='display:none'>Hidden Lilac</span>";break;
                     case "/b":body="<title>Probe-B</title><p id='stale'>Stale Eucalyptus</p><p id='jump'>Cobble Prism</p><div style='height:900px'></div><script>const e=new EventSource('/flip');e.onmessage=()=>{stale.textContent='Updated document';document.title='Probe-B-Changed';fetch('/changed');e.close();};addEventListener('scroll',()=>{if(scrollY>1000)document.title='Probe-B-Jump';});</script>";break;
                     case "/sleep":body="<title>Probe-Sleep</title><p>Unloaded Citron</p>";break;
-                    default:body="<title>Probe-Translate</title><p id='box'><span id='snippet'>Ordinary selected thyme</span><small>Neighbor Cedar</small></p><textarea id='typed'>Editable Amber</textarea><span hidden>Hidden Rowan</span><script>let clicks=0;box.onclick=()=>{getSelection().selectAllChildren(snippet);document.title='Probe-Selected-'+(++clicks);};typed.onfocus=()=>{typed.select();document.title='Probe-Editable';};addEventListener('contextmenu',e=>{const sel=getSelection();const category=e.target!==snippet?'hit':!sel||sel.rangeCount!==1||sel.isCollapsed||sel.toString()!==snippet.textContent?'selection':'ready';if(clicks>=1&&clicks<=4)fetch('/translate-context-'+clicks+'-'+category,{cache:'no-store'}).catch(()=>{});});</script>";break;
+                    default:body="<title>Probe-Translate</title><p id='box'><span id='snippet'>Ordinary selected thyme</span><small>Neighbor Cedar</small></p><textarea id='typed'>Editable Amber</textarea><span hidden>Hidden Rowan</span><script>let gestures=0;const selectionState=()=>{const s=getSelection();return !s||s.rangeCount!==1?'range-count':s.isCollapsed?'collapsed':s.toString()!==snippet.textContent?'mismatch':'ready';};snippet.addEventListener('mousedown',e=>{if(e.button===0)++gestures;});snippet.addEventListener('mouseup',e=>{if(e.button!==0||gestures<1||gestures>4)return;const n=gestures;requestAnimationFrame(()=>{if(n===gestures){const state=selectionState();document.title=(state==='ready'?'Probe-Selected-':'Probe-Selection-'+state+'-')+n;}});});typed.onfocus=()=>{typed.select();document.title='Probe-Editable';};addEventListener('contextmenu',e=>{const category=e.target!==snippet?'hit':selectionState();if(gestures>=1&&gestures<=4)fetch('/translate-context-'+gestures+'-'+category,{cache:'no-store'}).catch(()=>{});});</script>";break;
                 }
                 Reply(s,"200 OK",page+body);
             }catch(IOException){}catch(SocketException){}

@@ -104,21 +104,41 @@ function Assert-FixtureConsent([IntPtr]$dialog) {
         throw 'Refusing to read or click a different consent dialog'
     }
 }
+function Select-FixtureSnippet([string]$phase) {
+    Set-TranslationNativeStage "$phase-select"
+    Assert-FixtureForeground
+    $previousTitle=$p.MainWindowTitle
+    # A second click on already-selected text clears it in Chromium.
+    # Deselect at a known empty point, then use the span's native atomic selection.
+    Click-FixturePage .80 .16 $false
+    Start-Sleep -Milliseconds 50
+    Click-FixturePage .36 .16 $false
+    $title=Await {
+        $current=$p.MainWindowTitle
+        if($current -cne $previousTitle -and $current -cmatch '\AProbe-(?:Selected|Selection-(?:range-count|collapsed|mismatch))-[1-4](?![0-9])'){
+            $current
+        }
+    } 'fresh native synthetic text selection'
+    if($title -cmatch '\AProbe-Selection-(range-count|collapsed|mismatch)-[1-4](?![0-9])'){
+        Set-TranslationNativeStage "$phase-select-$($Matches[1])"
+        throw 'The native click did not select exactly the synthetic text'
+    }
+    $serial=[regex]::Match($title,'\AProbe-Selected-([1-4])(?![0-9])')
+    if(!$serial.Success){throw 'No bounded fresh synthetic selection identifier'}
+    return [int]$serial.Groups[1].Value
+}
 function Context-Witness([int]$sequence) {
     # This is only a synthetic loopback marker, never selection text or a URL
     # read from the browser. A deferred menu can delay the event until dismissal.
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do{
-        $ready=$s.Loads("/translate-context-$sequence-ready")
-        $hit=$s.Loads("/translate-context-$sequence-hit")
-        $selection=$s.Loads("/translate-context-$sequence-selection")
-        $total=$ready+$hit+$selection
-        if($total -gt 1){return 'witness-ambiguous'}
-        if($total -eq 1){
-            if($ready -eq 1){return 'ready'}
-            if($hit -eq 1){return 'hit'}
-            return 'selection'
+        $observed=$null
+        foreach($category in 'ready','hit','range-count','collapsed','mismatch'){
+            $count=$s.Loads("/translate-context-$sequence-$category")
+            if($count -gt 1 -or ($count -eq 1 -and $observed)){return 'witness-ambiguous'}
+            if($count -eq 1){$observed=$category}
         }
+        if($observed){return $observed}
         Start-Sleep -Milliseconds 80
     }while($clock.Elapsed.TotalSeconds -lt 3)
     return 'no-witness'
@@ -127,17 +147,9 @@ function Preview-Selection([string]$name,[string]$phase) {
     for($attempt=0;$attempt -lt 2;$attempt++){
         Set-TranslationNativeStage "$phase-foreground"
         Focus-FixtureBrowser
-        # Each physical click must produce fresh selection, not a title
-        # carried over from the earlier consent on the same fixture page.
-        Set-TranslationNativeStage "$phase-select"
-        $previousTitle=$p.MainWindowTitle
-        Click-FixturePage .36 .16 $false
-        $null=Await {$p.MainWindowTitle -like 'Probe-Selected-*' -and $p.MainWindowTitle -cne $previousTitle} 'fresh synthetic selected span'
+        $sequence=Select-FixtureSnippet $phase
         Set-TranslationNativeStage "$phase-popup"
-        $serial=[regex]::Match($p.MainWindowTitle,'\AProbe-Selected-([1-4])(?![0-9])')
-        if(!$serial.Success){throw 'No bounded fresh synthetic selection identifier'}
-        $sequence=[int]$serial.Groups[1].Value
-        foreach($category in 'ready','hit','selection'){
+        foreach($category in 'ready','hit','range-count','collapsed','mismatch'){
             if($s.Loads("/translate-context-$sequence-$category") -ne 0){throw 'Unexpected preexisting context witness'}
         }
         Click-FixturePage .36 .16 $true
@@ -225,7 +237,7 @@ try{
             foreach($term in 'Ordinary selected thyme','Neighbor Cedar','Editable Amber','Hidden Rowan'){
                 if(!$fixture.Contains($term)){throw 'Missing a synthetic selection control'}
             }
-            foreach($category in 'ready','hit','selection'){
+            foreach($category in 'ready','hit','range-count','collapsed','mismatch'){
                 $route="/translate-context-2-$category"
                 $null=$client.DownloadString("$($s.Url)$route")
                 if($s.Loads($route) -ne 1 -or $s.Loads("/translate-context-1-$category") -ne 0){
@@ -462,8 +474,8 @@ try{
     Set-TranslationNativeStage 'private-foreground'
     Focus-FixtureBrowser
     $privateProxy=$trip.Attempts
+    $null=Select-FixtureSnippet 'private'
     Set-TranslationNativeStage 'private-refusal'
-    Click-FixturePage .36 .16 $false
     Click-FixturePage .36 .16 $true
     $popup=Menu
     if([PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup) -cne 'generic'){
