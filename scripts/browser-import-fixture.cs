@@ -156,13 +156,31 @@ public static class ImportUi {
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
 
+    delegate bool DialogChild(IntPtr window,IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr dialog,DialogChild callback,IntPtr data);
+    [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr window);
     static IntPtr TranslationButton(IntPtr dialog,int id) {
-        var button=GetDlgItem(dialog,id);
-        if(button==IntPtr.Zero || !IsWindowVisible(button) || !IsWindowEnabled(button))
-            return IntPtr.Zero;
-        var cls=new StringBuilder(32);
-        return GetClassName(button,cls,cls.Capacity)>0 &&
-            cls.ToString().Equals("Button",StringComparison.OrdinalIgnoreCase) ? button : IntPtr.Zero;
+        // Native versions can nest HWND buttons; enumerate only this dialog's
+        // descendants and reject duplicates rather than picking the first hit.
+        IntPtr found=IntPtr.Zero;
+        uint expected;
+        if(GetWindowThreadProcessId(dialog,out expected)==0)return found;
+        int walked=0;
+        bool ambiguous=false;
+        EnumChildWindows(dialog,(window,_)=>{
+            if(++walked>128){ambiguous=true;return false;}
+            if(GetDlgCtrlID(window)!=id || !IsChild(dialog,window) ||
+               !IsWindowVisible(window) || !IsWindowEnabled(window))return true;
+            uint actual;
+            if(GetWindowThreadProcessId(window,out actual)==0 || actual!=expected)return true;
+            var cls=new StringBuilder(32);
+            if(GetClassName(window,cls,cls.Capacity)<=0 ||
+               !cls.ToString().Equals("Button",StringComparison.OrdinalIgnoreCase))return true;
+            if(found!=IntPtr.Zero){ambiguous=true;return false;}
+            found=window;
+            return true;
+        },IntPtr.Zero);
+        return ambiguous ? IntPtr.Zero : found;
     }
 
     static IntPtr TranslationDialogFocus(IntPtr dialog,uint thread) {
@@ -235,6 +253,98 @@ public static class ImportUi {
         try {System.Threading.Thread.Sleep(35);}
         finally {keybd_event(0x0d,0x1c,2,UIntPtr.Zero);}
         return state;
+    }
+
+    // Microsoft Windows SDK UIAutomationClient.h, in vtable order. The
+    // read-only prefix is used by the fixture when DirectUI buttons have no HWND.
+    [ComImport,Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface NativeAutomation {
+        [PreserveSig] int CompareElements(IntPtr one,IntPtr two,out int same);
+        [PreserveSig] int CompareRuntimeIds(IntPtr one,IntPtr two,out int same);
+        [PreserveSig] int GetRootElement(out NativeElement result);
+        [PreserveSig] int ElementFromHandle(IntPtr window,out NativeElement result);
+        [PreserveSig] int ElementFromPoint(DialogPoint point,out NativeElement result);
+        [PreserveSig] int GetFocusedElement(out NativeElement result);
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct DialogPoint { public int X,Y; }
+    [ComImport,Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface NativeElement {
+        [PreserveSig] int SetFocus(); // ABI slot only; never called.
+        [PreserveSig] int GetRuntimeId([MarshalAs(UnmanagedType.SafeArray,SafeArraySubType=VarEnum.VT_I4)] out int[] result);
+        [PreserveSig] int FindFirst(int scope,IntPtr condition,out NativeElement result);
+        [PreserveSig] int FindAll(int scope,IntPtr condition,out IntPtr result);
+        [PreserveSig] int FindFirstBuildCache(int scope,IntPtr condition,IntPtr cache,out NativeElement result);
+        [PreserveSig] int FindAllBuildCache(int scope,IntPtr condition,IntPtr cache,out IntPtr result);
+        [PreserveSig] int BuildUpdatedCache(IntPtr cache,out NativeElement result);
+        [PreserveSig] int GetCurrentPropertyValue(int property,[MarshalAs(UnmanagedType.Struct)] out object result);
+        [PreserveSig] int GetCurrentPropertyValueEx(int property,int ignoreDefault,[MarshalAs(UnmanagedType.Struct)] out object result);
+    }
+    [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent,IntPtr child);
+
+    static bool SameTaskFocus(NativeAutomation automation,int pid,int[] expected,out NativeElement element) {
+        element=null;
+        if(automation.GetFocusedElement(out element)<0 || element==null ||
+           element.GetRuntimeId(out int[] actual)<0 || actual==null || actual.Length!=expected.Length) return false;
+        for(int i=0;i<actual.Length;i++)if(actual[i]!=expected[i])return false;
+        return element.GetCurrentPropertyValueEx(30002,1,out object process)>=0 && process is int id && id==pid;
+    }
+
+    public static string VerifyTaskCancel(IntPtr owner,int pid,IntPtr modal,int[] cancelRuntimeId,bool enter) {
+        const string title="Перевод выделенного текста";
+        if(modal==IntPtr.Zero || pid<=0 || GetForegroundWindow()!=modal || Dialog(owner,pid,title)!=modal ||
+           ServiceSmoke.Title(modal)!=title) return "modal";
+        if(cancelRuntimeId==null || cancelRuntimeId.Length==0 || cancelRuntimeId.Length>64)return "uia-identity";
+        uint process;
+        var thread=GetWindowThreadProcessId(modal,out process);
+        if(thread==0 || process!=(uint)pid)return "modal";
+        int declared=DefaultButton(modal);
+        if(declared==100 || declared==101 || declared==6)return "dm-positive";
+        if(declared!=0 && declared!=2)return "dm-other";
+        object instance=null;
+        NativeElement element=null,rechecked=null;
+        try {
+            instance=Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e"),true));
+            var automation=(NativeAutomation)instance;
+            if(!SameTaskFocus(automation,pid,cancelRuntimeId,out element))return "uia-focus";
+            string evidence="ready-dm";
+            if(declared==0) {
+                // UIA_LegacyIAccessibleStatePropertyId + STATE_SYSTEM_DEFAULT,
+                // not a guessed default value from the managed UIA property map.
+                if(element.GetCurrentPropertyValueEx(30096,1,out object value)<0 ||
+                   !(value is int || value is uint))return "uia-default-unavailable";
+                uint state=value is int signed ? unchecked((uint)signed) : (uint)value;
+                if((state&0x100)==0)return "uia-not-default";
+                evidence="ready-uia";
+            }
+            if(!enter)return evidence;
+            if(GetAsyncKeyState(0x0d)<0 || GetAsyncKeyState(0x11)<0 || GetAsyncKeyState(0x10)<0 ||
+               GetAsyncKeyState(0x12)<0 || GetAsyncKeyState(0x5b)<0 || GetAsyncKeyState(0x5c)<0)return "modifiers";
+            if(!SameTaskFocus(automation,pid,cancelRuntimeId,out rechecked))return "uia-focus";
+            var focus=TranslationDialogFocus(modal,thread);
+            if(focus==IntPtr.Zero || (focus!=modal && !IsChild(modal,focus)))return "focus-other";
+            if(GetWindowThreadProcessId(modal,out process)!=thread || process!=(uint)pid ||
+               GetWindow(modal,4)!=owner || GetForegroundWindow()!=modal)return "modal";
+            keybd_event(0x0d,0x1c,0,UIntPtr.Zero);
+            try {System.Threading.Thread.Sleep(35);}
+            finally {keybd_event(0x0d,0x1c,2,UIntPtr.Zero);}
+            return evidence;
+        } catch(ExternalException) {return "uia-query";}
+          catch(InvalidCastException) {return "uia-query";}
+        finally {
+            if(rechecked!=null)Marshal.ReleaseComObject(rechecked);
+            if(element!=null)Marshal.ReleaseComObject(element);
+            if(instance!=null && Marshal.IsComObject(instance))Marshal.ReleaseComObject(instance);
+        }
+    }
+
+    public static bool InvokeNativeTranslationOpenOnly(IntPtr owner,int pid,IntPtr dialog) {
+        string state=TranslationCancelState(owner,pid,dialog,true);
+        if(state!="ready-dm" && state!="ready-style")return false;
+        var open=TranslationButton(dialog,101);
+        if(open==IntPtr.Zero || Dialog(owner,pid,"Перевод выделенного текста")!=dialog ||
+           GetForegroundWindow()!=dialog)return false;
+        return PostMessage(open,0x00F5,IntPtr.Zero,IntPtr.Zero); // Verified native Button, even if nested.
     }
 
     public static bool HasConfirmationButtons(IntPtr dialog) {

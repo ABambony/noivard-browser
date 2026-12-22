@@ -168,13 +168,70 @@ function Preview-Selection([string]$name,[string]$phase) {
     Assert-FixtureConsent $dlg
     return $dlg
 }
-function Assert-TranslationDefault([IntPtr]$dialog,[string]$phase,[bool]$requireTaskDialog) {
+function Get-TaskConsentButtons([IntPtr]$dialog) {
+    Assert-FixtureConsent $dialog
+    if([ServiceSmoke]::Title($dialog) -cne 'Перевод выделенного текста'){return}
+    $rootElement=[System.Windows.Automation.AutomationElement]::FromHandle($dialog)
+    if(!$rootElement -or $rootElement.Current.ProcessId -ne $p.Id -or
+       [IntPtr]$rootElement.Current.NativeWindowHandle -ne $dialog){
+        return
+    }
+    $condition=[System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
+    $nodes=$rootElement.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    if($nodes.Count -gt 32){return}
+    $labels=@('Отмена','Скопировать и открыть','Открыть без копирования')
+    $buttons=@{}
+    for($i=0;$i -lt $nodes.Count;$i++){
+        $button=$nodes.Item($i)
+        $current=$button.Current
+        if($current.ProcessId -ne $p.Id -or $current.Name -cnotin $labels){continue}
+        if($buttons.ContainsKey($current.Name) -or !$current.IsEnabled -or $current.IsOffscreen -or
+           $current.BoundingRectangle.IsEmpty){return}
+        $buttons[$current.Name]=$button
+    }
+    if($buttons.Count -eq $labels.Count){
+        Assert-FixtureConsent $dialog
+        return $buttons
+    }
+}
+function Assert-TranslationDefault([IntPtr]$dialog,[string]$phase,[bool]$requireTaskDialog,[switch]$Enter) {
     Set-TranslationNativeStage "$phase-button"
     $verification=[ImportUi]::TranslationCancelState($owner,$p.Id,$dialog,$requireTaskDialog)
-    if($verification -cnotin 'ready-dm','ready-style'){
+    if($verification -cin 'layout','cancel-missing','dm-unknown-no-style'){
+        # TaskDialog may render DirectUI buttons without individual Win32 HWNDs.
+        try {
+            $buttons=Get-TaskConsentButtons $dialog
+            if(!$buttons){$verification='uia-layout'}
+            else{
+                $cancel=$buttons['Отмена']
+                if(!$cancel.Current.HasKeyboardFocus){$verification='uia-focus'}
+                else {
+                    $runtimeId=$cancel.GetRuntimeId()
+                    $verification=[ImportUi]::VerifyTaskCancel($owner,$p.Id,$dialog,$runtimeId,$Enter.IsPresent)
+                }
+            }
+        } catch {$verification='uia-query'}
+    }elseif($Enter -and $verification -cin 'ready-dm','ready-style'){
+        $verification=[ImportUi]::PressTranslationCancelEnter($owner,$p.Id,$dialog)
+    }
+    if($verification -cnotin 'ready-dm','ready-style','ready-uia'){
         Set-TranslationNativeStage "$phase-button-$verification"
         throw "Consent default could not be verified: $verification"
     }
+}
+function Invoke-TranslationOpenOnly([IntPtr]$dialog) {
+    $buttons=Get-TaskConsentButtons $dialog
+    if(!$buttons){
+        if([ImportUi]::InvokeNativeTranslationOpenOnly($owner,$p.Id,$dialog)){return}
+        throw 'Missing complete owned TaskDialog button layout'
+    }
+    $open=$buttons['Открыть без копирования']
+    $invoke=$open.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    Assert-FixtureConsent $dialog
+    if($open.Current.ProcessId -ne $p.Id -or $open.Current.Name -cne 'Открыть без копирования' -or
+       !$open.Current.IsEnabled -or $open.Current.IsOffscreen){throw 'Refusing mismatched Open-only control'}
+    $invoke.Invoke()
 }
 function Get-ConsentText([IntPtr]$h) {
     # Only interrogate the exact modal owned by the fixture browser. TaskDialog
@@ -391,11 +448,7 @@ try{
     Set-TranslationNativeStage 'default-consent-cancel'
     Assert-FixtureConsent $dlg
     # Exercise Enter without changing focus or choosing a button by ID.
-    $sent=[ImportUi]::PressTranslationCancelEnter($owner,$p.Id,$dlg)
-    if($sent -cnotin 'ready-dm','ready-style'){
-        Set-TranslationNativeStage "default-consent-button-$sent"
-        throw "Refusing Enter without the same safe native default: $sent"
-    }
+    Assert-TranslationDefault $dlg 'default-consent' $false -Enter
     $null=Await {[ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -eq [IntPtr]::Zero} 'consent cancelled'
     Start-Sleep -Milliseconds 400
     Set-TranslationNativeStage 'default-cancel-child'
@@ -475,7 +528,7 @@ try{
     if($beforeOpen -ne 0){throw 'Provider was contacted before explicit positive fixture action'}
     $positiveParentId=$p.Id
     $positiveStart=[DateTime]::UtcNow.AddSeconds(-1)
-    [ImportUi]::ClickButton($dlg,101) # Closed local proxy only; never paste or submit text.
+    Invoke-TranslationOpenOnly $dlg # Verified provider permit; never paste or submit text.
     Set-TranslationNativeStage 'provider-handoff-child'
     $child=Await {$cs=Provider-Children;if($cs.Count -eq 1){$cs[0]}} 'one isolated provider process'
     $provider=Get-Process -Id $child.ProcessId
