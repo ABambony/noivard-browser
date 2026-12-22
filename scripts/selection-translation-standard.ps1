@@ -224,7 +224,7 @@ try{
     $workerExit=$child.ReadExitCode()
     if($null -eq $workerExit){throw 'No verified ordinary-user translation exit code'}
     $complete=Read-TranslationWorkerEvidence 'worker-result.json'
-    $proxyCounters='a[0-9]{1,3}-g[0-9]{1,3}-d[0-9]{1,3}-y[0-9]{1,3}-c[0-9]{1,3}-f[0-9]{1,3}-e[0-9]{1,3}-i[0-9]{1,3}-x[0-9]{1,3}-h[0-9]{1,3}-v[0-9]{1,3}-r[0-9]{1,3}-o[0-9]{1,3}-u[0-9]{1,3}-p[0-9]{1,3}'
+    $proxyCounters='a[0-9]{1,3}-g[0-9]{1,3}-d[0-9]{1,3}-y[0-9]{1,3}-c[0-9]{1,3}-f[0-9]{1,3}-e[0-9]{1,3}-i[0-9]{1,3}-x[0-9]{1,3}-h[0-9]{1,3}-v[0-9]{1,3}-r[0-9]{1,3}-o[0-9]{1,3}-u[0-9]{1,3}-p[0-9]{1,3}-s[0-9]{1,3}'
     $proxyStages='ordinary-launch|ordinary-ready|default-consent-proxy|default-cancel-proxy|native-right-click-before|ordinary-reload|provider-settings-proxy|provider-handoff-click|provider-handoff-connect|provider-handoff-close|editable-shortcut|frame-shortcut|frame-context|private-shortcut'
     if($complete -and $complete.nonce -ceq $nonce -and $complete.preOrdinaryConnect -is [string] -and
        $complete.preOrdinaryConnect.Length -le 2600){
@@ -240,7 +240,7 @@ try{
     }
     if($complete -and $complete.nonce -ceq $nonce -and $complete.cancelProxy -is [string] -and
        $complete.cancelProxy -cmatch ('\A'+$proxyCounters+'\z')){
-        Write-Host "Fenced Cancel proxy deltas: $($complete.cancelProxy) (accepted, Google, DeepL, Yandex, canaries, empty/idle, unknown data, owner image, pending)"
+        Write-Host "Fenced Cancel proxy deltas: $($complete.cancelProxy) (accepted, Google, DeepL, Yandex, canaries, empty/idle, raw other data, owner image, pending, attributed SmartScreen)"
     }
     if($workerExit -ne 0 -or !$armed -or !$positive -or !$complete -or
        $complete.nonce -cne $nonce -or $complete.status -cne 'passed' -or $complete.checkpoint -cne 'native'){
@@ -255,7 +255,7 @@ try{
             'guard-exited','arm-permit','armed-loopback-launch','armed-loopback-frame','armed-loopback-connect',
             'armed-loopback-probe-exit','armed-loopback-guard-exit','armed-loopback-runtime',
             'armed-loopback-close-post','armed-loopback-close-wait','armed-loopback-close-exit-code',
-            'ordinary-launch','ordinary-ready','ordinary-runtime-fence','default-consent-foreground','default-consent-select',
+            'ordinary-proxy-root','ordinary-launch','ordinary-ready','ordinary-runtime-fence','default-consent-foreground','default-consent-select',
             'default-consent-popup','default-consent-dispatch','default-consent-menu-owner','default-consent-menu-popup',
             'default-consent-menu-pid','default-consent-menu-foreground','default-consent-menu-caption-unreadable',
             'default-consent-menu-caption-other','default-consent-context-native-ineligible','default-consent-context-no-witness',

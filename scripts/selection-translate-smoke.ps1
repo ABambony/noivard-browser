@@ -27,7 +27,7 @@ $guardNonce=if($TranslationBroker){[string]$TranslationBroker.nonce}else{[guid]:
 $guardPath="/translation-guard-$guardNonce"
 $guardProofPath="/translation-guard-proof-$guardNonce"
 $s=[PageToolsOrigin]::new($guardNonce);$trip=[ImportTripwire]::new($true)
-$p=$null;$provider=$null;$guard=$null;$loopbackProbe=$null;$runtimeProcess=$null;$ordinaryRuntimeProcess=$null;$firewallName=$null;$fenceAuthorized=$false;$saved=@{}
+$p=$null;$provider=$null;$guard=$null;$loopbackProbe=$null;$runtimeProcess=$null;$ordinaryRuntimeProcess=$null;$ordinaryWorker=$null;$firewallName=$null;$fenceAuthorized=$false;$saved=@{}
 $positiveParentId=0;$positiveStart=$null
 $t=[char]9;$n=[char]10;$utf8=[Text.UTF8Encoding]::new($false)
 $root=Join-Path ([IO.Path]::GetTempPath()) ('noivard-translation-'+[guid]::NewGuid().ToString('N'))
@@ -251,13 +251,13 @@ function Assert-TranslationProxy([string]$Stage,$Before,[switch]$PrePermit,[swit
     }
     $settled=$false
     $now=Read-TranslationProbe ([ref]$settled)
-    # Only empty/no-byte sockets and exact reserved fixture canaries can be
-    # ambient. Every unknown CONNECT, real non-provider request, or invalid
-    # partial request remains a failure, irrespective of process attribution.
+    # Only empty/no-byte sockets, fixture canaries and the exact separately
+    # proved SmartScreen CONNECT can be ambient. Every unproved CONNECT,
+    # other request or invalid partial line still fails this closed proxy.
     $wrongProvider=if($PrePermit){$now.Providers -ne 0}
         elseif($AllowFencedDeepL){$now.Google -ne 0 -or $now.Yandex -ne 0 -or $now.DeepL -lt $Before.DeepL}
         else{$now.Providers -ne $Before.Providers}
-    if(!$settled -or $wrongProvider -or $now.OtherData -ne $Before.OtherData){
+    if(!$settled -or $wrongProvider -or $now.UnclassifiedData -ne $Before.UnclassifiedData){
         Set-TranslationNativeStage "$Stage-net-$($now.Delta($Before))"
         throw 'Forbidden or unclassified data reached the strictly non-forwarding fixture proxy'
     }
@@ -273,7 +273,7 @@ function Assert-NoTranslation([string]$Stage,$BeforeProxy,[uint32]$BeforeClip) {
             throw 'A prohibited shortcut produced a consent or handoff'
         }
         $fast=$trip.TranslationSnapshot()
-        if($fast.Providers -ne $BeforeProxy.Providers -or $fast.OtherData -ne $BeforeProxy.OtherData){
+        if($fast.Providers -ne $BeforeProxy.Providers -or $fast.UnclassifiedData -ne $BeforeProxy.UnclassifiedData){
             $null=Assert-TranslationProxy $Stage $BeforeProxy
         }
         Start-Sleep -Milliseconds 80
@@ -413,6 +413,35 @@ try{
                    $offline.Details -cne 'unknown|unarmed|1'){
                     throw 'Unarmed proxy may not disclose raw authorities or approve background'
                 }
+                $classify=[ImportTripwire].GetMethod('IsAttributedSmartNav',[Reflection.BindingFlags]'NonPublic,Static')
+                $authority='nav-edge.smartscreen.microsoft.com:443'
+                if(!$classify.Invoke($null,[object[]]@($authority.ToUpperInvariant(),$true,3)) -or
+                   $classify.Invoke($null,[object[]]@($authority,$false,3))){
+                    throw 'SmartScreen authority must be exact and armed for this socket'
+                }
+                foreach($otherOwner in 0,1,2){
+                    if($classify.Invoke($null,[object[]]@($authority,$true,$otherOwner))){
+                        throw 'SmartScreen classification requires exact disposable process lineage, not image alone'
+                    }
+                }
+                foreach($otherSite in @('nav-edge.smartscreen.microsoft.com:80','ping-edge.smartscreen.microsoft.com:443',
+                    'nav-edge.smartscreen.microsoft.com.invalid:443','nav-edge.smartscreen.microsoft.com.:443',
+                    'nav-edge.smartscreen.microsoft.com:443/','www.deepl.com:443')){
+                    if($classify.Invoke($null,[object[]]@($otherSite,$true,3))){
+                        throw 'Unexpected authority was classified as the observed SmartScreen endpoint'
+                    }
+                }
+                $conn=[Net.Sockets.TcpClient]::new()
+                try{
+                    $conn.Connect('127.0.0.1',([uri]$check.Url).Port)
+                    $bytes=[Text.Encoding]::ASCII.GetBytes("CONNECT $authority HTTP/1.1`r`n")
+                    $conn.GetStream().Write($bytes,0,$bytes.Length)
+                }finally{$conn.Dispose()}
+                $null=Await {
+                    $snap=$check.TranslationSnapshot()
+                    $snap.Completed -eq 7 -and $snap.SmartNav -eq 0 -and
+                    $snap.OtherConnect -eq 2 -and $snap.UnclassifiedData -eq 5
+                } 'a real unarmed SmartScreen CONNECT is still raw unclassified data after freeze'
             }finally{$check.Dispose()}
         }finally{$client.Dispose()}
         'PASS: shared helpers compile, synthetic selection fixture and non-forwarding proxy work. No Windows UI.'
@@ -494,8 +523,8 @@ try{
     # This is observation, not an egress allowance: only same-run exact official
     # first-party authorities, on the private fenced image with proven live
     # disposable SID/session/lineage, may explain a preordinary CONNECT. Every
-    # byte remains at the closed proxy. All ordinary-phase checks use the frozen
-    # raw counters, so the exception cannot classify any later request.
+    # byte remains at the closed proxy. Freeze this broad preordinary catalog
+    # permanently: the ordinary phase has its own one-host, worker-bound class.
     if(!$ordinarySettled -or $drained.Accepted -ne $beforeOrdinary.Accepted -or $beforeOrdinary.Pending -ne 0 -or
        $beforeOrdinary.Providers -ne 0 -or $privateProof.Overflow -or
        ($InstalledDisposableRunner -and (!$fenceAuthorized -or !$privateProof.Armed -or
@@ -504,6 +533,16 @@ try{
         $empty=[ImportTripwire]::EmptyTranslationSnapshot()
         Set-TranslationNativeStage "ordinary-launch-net-$($beforeOrdinary.Delta($empty))"
         throw 'Proxy was unsettled or received unproved data before ordinary fixture launch'
+    }
+    if($InstalledDisposableRunner){
+        Set-TranslationNativeStage 'ordinary-proxy-root'
+        # In hosted qualification this is the disposable SID/session worker
+        # retained and verified by the broker before its egress permit. Arm
+        # before creating the ordinary browser so startup is never reclassified.
+        $ordinaryWorker=[Diagnostics.Process]::GetCurrentProcess()
+        if(!$trip.ArmOrdinaryDiagnostics($ordinaryWorker.Id,$ordinaryWorker.Handle)){
+            throw 'Could not pin the fenced disposable worker for ordinary proxy attribution'
+        }
     }
     Set-TranslationNativeStage 'ordinary-launch'
     if($InstalledDisposableRunner){$env:NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS='1'}
@@ -755,6 +794,7 @@ try{
     }
     foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key],'Process')}
     $s.Dispose();$trip.Dispose()
+    if($ordinaryWorker){$ordinaryWorker.Dispose()}
     if($installedFixture){Remove-PageToolsInstalledFixture $installedFixture}
     if(Test-Path -LiteralPath $root){
         try{Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop}catch{Write-Warning 'Could not remove unique synthetic fixture'}

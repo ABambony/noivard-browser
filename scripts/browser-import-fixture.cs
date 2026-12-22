@@ -19,6 +19,8 @@ public sealed class ImportTripwire : IDisposable {
     bool preOrdinary=true,preOverflow;
     int privatePid,confirmedBackground;
     IntPtr privateHandle;
+    int ordinaryWorkerPid,ordinarySmartNav;
+    IntPtr ordinaryWorkerHandle;
     readonly SortedDictionary<string,int> preDetails=new SortedDictionary<string,int>(StringComparer.Ordinal);
     readonly bool readTranslationProbe;
     volatile bool stopped;
@@ -30,16 +32,19 @@ public sealed class ImportTripwire : IDisposable {
 
     public sealed class ProbeCounts {
         public readonly int Accepted,Completed,Canary,FencedCanary,Google,DeepL,Yandex,
-            Empty,Idle,OtherConnect,OtherRequest,Invalid,RuntimeOwner,OtherOwner,UnseenOwner;
-        internal ProbeCounts(int attempts,int complete,int[] kinds,int runtime,int other,int unseen) {
+            Empty,Idle,OtherConnect,OtherRequest,Invalid,RuntimeOwner,OtherOwner,UnseenOwner,SmartNav;
+        internal ProbeCounts(int attempts,int complete,int[] kinds,int runtime,int other,int unseen,int smartNav) {
             Accepted=attempts;Completed=complete;Canary=kinds[0];FencedCanary=kinds[1];
             Google=kinds[2];DeepL=kinds[3];Yandex=kinds[4];Empty=kinds[5];Idle=kinds[6];
             OtherConnect=kinds[7];OtherRequest=kinds[8];Invalid=kinds[9];
-            RuntimeOwner=runtime;OtherOwner=other;UnseenOwner=unseen;
+            RuntimeOwner=runtime;OtherOwner=other;UnseenOwner=unseen;SmartNav=smartNav;
         }
         public int Pending { get {return Accepted-Completed;} }
         public int Providers { get {return Google+DeepL+Yandex;} }
         public int OtherData { get {return OtherConnect+OtherRequest+Invalid;} }
+        // SmartNav is a tightly proved subset of raw OtherConnect, never of
+        // provider/HTTP/invalid counts. Keep both raw and effective accounting.
+        public int UnclassifiedData { get {return OtherData-SmartNav;} }
         static int N(int n) {return Math.Min(999,Math.Max(0,n));}
         public string Delta(ProbeCounts before) {
             // Only bounded numeric categories, never a raw request, PID, address, or image path.
@@ -49,12 +54,13 @@ public sealed class ImportTripwire : IDisposable {
                 "-e"+N(Empty-before.Empty)+"-i"+N(Idle-before.Idle)+
                 "-x"+N(OtherConnect-before.OtherConnect)+"-h"+N(OtherRequest-before.OtherRequest)+
                 "-v"+N(Invalid-before.Invalid)+"-r"+N(RuntimeOwner-before.RuntimeOwner)+
-                "-o"+N(OtherOwner-before.OtherOwner)+"-u"+N(UnseenOwner-before.UnseenOwner)+"-p"+N(Pending);
+                "-o"+N(OtherOwner-before.OtherOwner)+"-u"+N(UnseenOwner-before.UnseenOwner)+"-p"+N(Pending)+
+                "-s"+N(SmartNav-before.SmartNav);
         }
     }
-    public static ProbeCounts EmptyTranslationSnapshot() {return new ProbeCounts(0,0,new int[10],0,0,0);}
+    public static ProbeCounts EmptyTranslationSnapshot() {return new ProbeCounts(0,0,new int[10],0,0,0,0);}
     public ProbeCounts TranslationSnapshot() {
-        lock(gate) return new ProbeCounts(attempts,completed,categories,runtimeOwners,otherOwners,unseenOwners);
+        lock(gate) return new ProbeCounts(attempts,completed,categories,runtimeOwners,otherOwners,unseenOwners,ordinarySmartNav);
     }
     // Exact Microsoft-published hostnames, never a suffix/wildcard exception:
     // learn.microsoft.com/deployedge/microsoft-edge-security-endpoints
@@ -104,12 +110,27 @@ public sealed class ImportTripwire : IDisposable {
             return true;
         }
     }
+    public bool ArmOrdinaryDiagnostics(int workerPid,IntPtr pinnedWorker) {
+        lock(gate){
+            if(!readTranslationProbe || preOrdinary || ordinaryWorkerPid!=0 ||
+               Environment.OSVersion.Platform!=PlatformID.Win32NT || String.IsNullOrEmpty(attestedRuntimeImage) ||
+               privatePid==0 || privateHandle==IntPtr.Zero || !IsLive(privateHandle) ||
+               workerPid<=0 || pinnedWorker==IntPtr.Zero || (uint)workerPid!=GetCurrentProcessId() ||
+               GetProcessId(pinnedWorker)!=(uint)workerPid || !IsLive(pinnedWorker))return false;
+            ordinaryWorkerPid=workerPid;ordinaryWorkerHandle=pinnedWorker;
+            return true;
+        }
+    }
+    static bool IsAttributedSmartNav(string authority,bool ordinaryArmedAtAccept,int owner) {
+        return ordinaryArmedAtAccept && owner==3 &&
+            String.Equals(authority,"nav-edge.smartscreen.microsoft.com:443",StringComparison.OrdinalIgnoreCase);
+    }
     public PrivateProof FreezePreOrdinaryDiagnostics() {
         lock(gate){
             if(!preOrdinary)throw new InvalidOperationException("Preordinary proxy classification already frozen");
             preOrdinary=false; // Irreversible, before the first ordinary process/selection.
             string details=String.Join(";",preDetails.Select(item=>item.Key+"|"+Math.Min(item.Value,999)));
-            var counts=new ProbeCounts(attempts,completed,categories,runtimeOwners,otherOwners,unseenOwners);
+            var counts=new ProbeCounts(attempts,completed,categories,runtimeOwners,otherOwners,unseenOwners,ordinarySmartNav);
             return new PrivateProof(counts,confirmedBackground,preOverflow,privatePid!=0,details);
         }
     }
@@ -147,7 +168,7 @@ public sealed class ImportTripwire : IDisposable {
         "noivard-translation-proxy.test:443","noivard-translation-fenced-proxy.test:443",
         "translate.google.com:443","www.deepl.com:443","translate.yandex.ru:443",
     };
-    static int ReadCategory(TcpClient client,bool classifyPreOrdinary,out string peer) {
+    static int ReadCategory(TcpClient client,bool retainAuthorityForClassification,out string peer) {
         peer=null;
         var raw=new byte[192];
         int count=0;
@@ -171,7 +192,7 @@ public sealed class ImportTripwire : IDisposable {
                     var authority=line.Substring(8,end-8);
                     for(int i=0;i<ConnectAuthorities.Length;i++)
                         if(authority.Equals(ConnectAuthorities[i],StringComparison.OrdinalIgnoreCase))return i;
-                    if(classifyPreOrdinary)peer=authority;
+                    if(retainAuthorityForClassification)peer=authority;
                     return 7;
                 }
                 if(raw.Length==count+1 || (count>0 && raw[count-1]==13) ||
@@ -195,6 +216,7 @@ public sealed class ImportTripwire : IDisposable {
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr process);
 
     [DllImport("kernel32.dll")] static extern uint GetProcessId(IntPtr process);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process,out uint code);
     [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process,out long created,out long exit,out long kernel,out long user);
     [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(uint pid,out uint session);
@@ -238,7 +260,7 @@ public sealed class ImportTripwire : IDisposable {
             if(bb!=IntPtr.Zero)Marshal.FreeHGlobal(bb);
         }
     }
-    static bool IsPrivateSocket(int pid,IntPtr actual,int rootPid,IntPtr root) {
+    static bool IsFixtureDescendantSocket(int pid,IntPtr actual,int rootPid,IntPtr root) {
         if(rootPid<=0 || root==IntPtr.Zero || GetProcessId(root)!=(uint)rootPid ||
            GetProcessId(actual)!=(uint)pid || !IsLive(root) ||
            !ProcessIdToSessionId((uint)pid,out uint current) ||
@@ -307,7 +329,7 @@ public sealed class ImportTripwire : IDisposable {
                 var image=new StringBuilder(1024);int n=image.Capacity;
                 if(!QueryFullProcessImageName(process,0,image,ref n))return 0;
                 if(!image.ToString().Equals(expectedImage,StringComparison.OrdinalIgnoreCase))return 2;
-                return IsPrivateSocket(pid,process,rootPid,rootHandle) ? 3 : 1;
+                return IsFixtureDescendantSocket(pid,process,rootPid,rootHandle) ? 3 : 1;
             } finally {CloseHandle(process);}
         } finally {Marshal.FreeHGlobal(table);}
     }
@@ -320,15 +342,16 @@ public sealed class ImportTripwire : IDisposable {
                         Interlocked.Increment(ref attempts); // Old import detector remains accept-only.
                         continue;
                     }
-                    bool beforeOrdinary;
+                    bool beforeOrdinary,ordinaryArmedAtAccept;
                     int rootPid;
                     IntPtr rootHandle;
                     string image;
                     lock(gate) {
                         attempts++;
                         beforeOrdinary=preOrdinary;
-                        rootPid=beforeOrdinary ? privatePid : 0;
-                        rootHandle=beforeOrdinary ? privateHandle : IntPtr.Zero;
+                        ordinaryArmedAtAccept=!beforeOrdinary && ordinaryWorkerPid!=0;
+                        rootPid=beforeOrdinary ? privatePid : ordinaryWorkerPid;
+                        rootHandle=beforeOrdinary ? privateHandle : ordinaryWorkerHandle;
                         image=attestedRuntimeImage;
                     }
                     int owner=0, category=9;
@@ -336,7 +359,7 @@ public sealed class ImportTripwire : IDisposable {
                     try {
                         try {owner=ClientOwner(client,image,rootPid,rootHandle);}
                         catch(SocketException) {} catch(EntryPointNotFoundException) {} catch(DllNotFoundException) {}
-                        category=ReadCategory(client,beforeOrdinary,out peer);
+                        category=ReadCategory(client,beforeOrdinary || ordinaryArmedAtAccept,out peer);
                     } catch(IOException) {} catch(SocketException) {}
                     finally {
                         lock(gate){
@@ -344,6 +367,11 @@ public sealed class ImportTripwire : IDisposable {
                             if(owner==1 || owner==3)runtimeOwners++;else if(owner==2)otherOwners++;else unseenOwners++;
                             if(beforeOrdinary && preOrdinary && category==7)
                                 RecordPreOrdinary(peer,owner,rootPid!=0);
+                            // Attribution and authority come from this same
+                            // socket. Do not save the authority or a hash after
+                            // ordinary launch. The proxy never answers/forwards.
+                            if(category==7 && IsAttributedSmartNav(peer,ordinaryArmedAtAccept,owner))
+                                ordinarySmartNav++;
                         }
                     }
                     // No upstream connection or response, ever. Discard local bytes.
