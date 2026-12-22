@@ -205,7 +205,10 @@ try{
             }
             Write-Host "Typed SDK 1.0.2903.40 runtime $($typed.version) sha256 $($typed.imageHash): top=$($typed.top), same-url-iframe=$($typed.same), nested-iframe=$($typed.nested) (m=main,s=selection,e=editable,k=selected-text,u=frame-URI absent/equal/different)"
         }elseif($typed -and $typed.nonce -ceq $nonce -and $typed.status -cin
-            'unavailable','ordinary-image-mismatch','typed-host-failed','typed-record-invalid','typed-cleanup-failed'){
+            'unavailable','typed-runtime-path','typed-runtime-signature','typed-runtime-version','typed-runtime-hash',
+            'ordinary-image-mismatch','typed-environment-override','typed-registry-override','typed-staged-executable',
+            'typed-scratch-directory','typed-local-origin','typed-host-launch','typed-host-identity','typed-host-supervision',
+            'typed-host-failed','typed-record-invalid','typed-cleanup-failed'){
             Write-Warning "Typed WebView2 diagnostic FAIL: $($typed.status)."
         }else{
             Write-Warning 'Typed WebView2 diagnostic FAIL: no verified typed evidence.'

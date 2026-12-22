@@ -27,26 +27,51 @@ function Install-TypedTranslationProbe([string]$Stage,[string]$FixtureSource) {
     if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out -PathType Leaf)){throw 'Could not compile typed WebView2 fixture'}
 }
 
+function New-TypedTranslationScratch([string]$Root) {
+    $temp=Get-Item -LiteralPath ([IO.Path]::GetTempPath()) -Force
+    $full=[IO.Path]::GetFullPath($Root)
+    if(!$temp.PSIsContainer -or ($temp.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       ![StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetDirectoryName($full),$temp.FullName.TrimEnd('\','/')) -or
+       [IO.Path]::GetFileName($full) -cnotmatch '\Anoivard-translation-[0-9a-f]{32}\z'){
+        throw 'Typed diagnostic refused an unexpected worker scratch path'
+    }
+    # Without -Force this fails if a directory or link already exists.
+    $created=New-Item -Path $temp.FullName -Name ([IO.Path]::GetFileName($full)) -ItemType Directory -ErrorAction Stop
+    if(!$created.PSIsContainer -or ($created.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       ![StringComparer]::OrdinalIgnoreCase.Equals($created.FullName,$full)){
+        throw 'Typed diagnostic scratch is not a new regular local directory'
+    }
+    return $created.FullName
+}
+
 function Invoke-TypedTranslationProbe($Broker,[string]$Root,[string]$RuntimeImage,[string]$OrdinaryWeb) {
-    $evidence=@{nonce=$Broker.nonce;status='unavailable'}
+    $evidence=@{nonce=$Broker.nonce;status='typed-runtime-path'}
     $sidecar=$null;$origin=$null;$udf=$null
     try{
         $image=Get-Item -LiteralPath $RuntimeImage -Force
+        $evidence.status='typed-runtime-signature'
         $sig=Get-AuthenticodeSignature -LiteralPath $image.FullName
-        $version=$image.VersionInfo.FileVersion
         if($sig.Status -ne 'Valid' -or !$sig.SignerCertificate -or
-           $sig.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)' -or
-           $version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\z'){throw 'Typed probe runtime was not trusted'}
+           $sig.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)'){
+            throw 'Typed probe runtime signature was not trusted'
+        }
+        $evidence.status='typed-runtime-version'
+        $version=$image.VersionInfo.FileVersion
+        if($version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\z'){throw 'Typed probe runtime version is invalid'}
+        $evidence.status='typed-runtime-hash'
         $hash=(Get-FileHash -LiteralPath $image.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $evidence.status='ordinary-image-mismatch'
         $ordinary=Get-TranslationPrivateRuntime $OrdinaryWeb
         if(!$ordinary -or $ordinary.ExecutablePath -ine $image.FullName){
             $evidence.status='ordinary-image-mismatch'
             throw 'Typed probe cannot compare to the installed ordinary browser'
         }
         # Do not intentionally launch a potentially overridden/unfenced image.
+        $evidence.status='typed-environment-override'
         foreach($v in 'WEBVIEW2_BROWSER_EXECUTABLE_FOLDER','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_RELEASE_CHANNEL_PREFERENCE'){
             if([Environment]::GetEnvironmentVariable($v,'Process')){throw 'Unexpected WebView2 resource override'}
         }
+        $evidence.status='typed-registry-override'
         foreach($hive in 'HKCU:\','HKLM:\'){
             foreach($policyRoot in 'SOFTWARE\Policies','SOFTWARE\WOW6432Node\Policies'){
                 if(Test-Path -LiteralPath ($hive+$policyRoot+'\Microsoft\Edge\WebView2\BrowserExecutableFolder')){
@@ -54,17 +79,26 @@ function Invoke-TypedTranslationProbe($Broker,[string]$Root,[string]$RuntimeImag
                 }
             }
         }
+        $evidence.status='typed-staged-executable'
         $file=Get-Item -LiteralPath (Join-Path $Broker.stage 'NOIVARD.TypedContext.exe') -Force
         if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){
             throw 'Invalid staged typed probe'
         }
+        $evidence.status='typed-scratch-directory'
+        # Installed mode seeds the actual installed profile, not this scratch.
+        # Start-Process opens redirected files before starting the sidecar.
+        $scratch=New-TypedTranslationScratch $Root
+        $evidence.status='typed-local-origin'
         $origin=[PageToolsOrigin]::new()
-        $udf=Join-Path $Root 'TypedContextWeb'
-        $stdout=Join-Path $Root 'typed-context.out'
-        $stderr=Join-Path $Root 'typed-context.err'
+        $udf=Join-Path $scratch 'TypedContextWeb'
+        $stdout=Join-Path $scratch 'typed-context.out'
+        $stderr=Join-Path $scratch 'typed-context.err'
         $argsForProbe=@(($origin.Url+'/'),$image.FullName,$udf,$hash,$version) | ForEach-Object {[SmokeMediumBrowser]::Quote($_)}
+        $evidence.status='typed-host-launch'
         $sidecar=Start-Process -FilePath $file.FullName -ArgumentList $argsForProbe -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $evidence.status='typed-host-identity'
         [SmokeMediumBrowser]::AssertMedium($sidecar)
+        $evidence.status='typed-host-supervision'
         $activation=New-Object -ComObject WScript.Shell
         $until=[Diagnostics.Stopwatch]::StartNew()
         while(!$sidecar.WaitForExit(140) -and $until.Elapsed.TotalSeconds -lt 37){
@@ -78,6 +112,7 @@ function Invoke-TypedTranslationProbe($Broker,[string]$Root,[string]$RuntimeImag
             $evidence.status='typed-host-failed'
             throw 'Typed WebView2 probe did not return evidence'
         }
+        $evidence.status='typed-record-invalid'
         $line=[IO.File]::ReadAllText($stdout).Trim()
         $record=[regex]::Match($line,'\ATYPED_CONTEXT ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{64}) (m[01]s[01]e[01]k[01]u[012]) (m[01]s[01]e[01]k[01]u[012]|failed) (m[01]s[01]e[01]k[01]u[012]|failed)\z')
         if(!$record.Success -or $record.Groups[1].Value -cne $version -or $record.Groups[2].Value -cne $hash){
