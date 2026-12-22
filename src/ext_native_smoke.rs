@@ -214,13 +214,14 @@ unsafe fn phase(e: &mut Engine, a: &App, f: &Fixture, index: u32, expected: &str
     let timer = SetTimer(0, 0, 50, 0);
     assert_ne!(timer, 0);
     let stop = Instant::now() + Duration::from_secs(20);
+    let host = e.h;
     let mut last = String::new();
     while Instant::now() < stop {
         last = strval(e.pages[&id].v, 48);
         if last.starts_with(&format!("phase-{index}-")) {
             break;
         }
-        assert!(win::pump(false));
+        assert!(win::pump_engine_fixture(e, host));
     }
     KillTimer(0, timer);
     assert_eq!(last, title);

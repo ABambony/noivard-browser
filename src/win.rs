@@ -708,6 +708,33 @@ fn composing(edit: H) -> bool { edit != 0 && IME_EDIT.with(Cell::get) == edit }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SuggestWhere { Current, Foreground, Background }
 
+#[cfg(test)]
+pub(crate) unsafe fn pump_engine_fixture(web: &mut Engine, host: H) -> bool {
+    if !pump(false) {
+        return false;
+    }
+    // A headless fixture has no Frame::run. Service the same CDP setup
+    // messages outside the COM callback, and check the same deadline each
+    // time its existing bounded STA timer wakes the message pump.
+    loop {
+        let event = QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            let at = q.iter().position(|event| {
+                matches!(event, Event::TranslateCdp(_, _, 0 | 1 | 4, _))
+            })?;
+            q.remove(at)
+        });
+        let Some(Event::TranslateCdp(tab, controller, phase, result)) = event else {
+            break;
+        };
+        web.translation_setup(tab, controller, phase, result.as_deref());
+    }
+    if !web.expire_translation_navigations() {
+        KillTimer(host, 5);
+    }
+    true
+}
+
 pub unsafe fn pump(keys: bool) -> bool {
     let mut m = Msg::default();
     if GetMessageW(&mut m, 0, 0, 0) <= 0 {
