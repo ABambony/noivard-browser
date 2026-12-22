@@ -188,10 +188,10 @@ try{
        $complete.preOrdinaryConnect.Length -le 2600){
         $items=$complete.preOrdinaryConnect.Split(';')
         $known='(?:config|update|edge|smart-ping|smart-nav|smart-data|smart-app|unknown)\|(?:unarmed|private|image|other|unresolved)\|[0-9]{1,3}'
-        $dns='dns:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]\|private\|[0-9]{1,3}'
+        $digest='sha256:[0-9a-f]{64}\|private\|[0-9]{1,3}'
         if($items.Count -ge 1 -and $items.Count -le 21 -and $items[0] -cmatch '\Averified=[0-9]{1,3}\z' -and
            @($items | Select-Object -Skip 1 | Where-Object {
-               $_.Length -gt 134 -or $_ -cnotmatch ('\A(?:'+$known+'|'+$dns+')\z')
+               $_.Length -gt 134 -or $_ -cnotmatch ('\A(?:'+$known+'|'+$digest+')\z')
            }).Count -eq 0){
             Write-Host "Fenced preordinary CONNECT categories: $($complete.preOrdinaryConnect)"
         }

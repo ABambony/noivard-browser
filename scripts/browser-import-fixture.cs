@@ -113,14 +113,19 @@ public sealed class ImportTripwire : IDisposable {
             return new PrivateProof(counts,confirmedBackground,preOverflow,privatePid!=0,details);
         }
     }
+    static string DiagnosticHostDigest(string host) {
+        using (var hash=System.Security.Cryptography.SHA256.Create()) {
+            return "sha256:"+BitConverter.ToString(hash.ComputeHash(Encoding.ASCII.GetBytes(host)))
+                .Replace("-","").ToLowerInvariant();
+        }
+    }
     void RecordPreOrdinary(string authority,int owner,bool armedAtAccept) {
         var host=authority==null ? null : CanonicalHttpsHost(authority);
         var official=authority==null ? null : DocumentedPreOrdinaryCategory(authority);
         string source=!armedAtAccept ? "unarmed" : owner==3 ? "private" : owner==1 ? "image" : owner==2 ? "other" : "unresolved";
-        // Unknown canonical DNS is diagnostic only, only from the verified
-        // disposable private runtime. Never retain DNS data from other owners,
-        // the ordinary phase, or an arbitrary request line/path/query/header.
-        string tag=official ?? (owner==3 && host!=null ? "dns:"+host : "unknown");
+        // Unknown DNS produces only a digest, only from the verified
+        // disposable private runtime. Never retain a raw unknown authority.
+        string tag=official ?? (armedAtAccept && owner==3 && host!=null ? DiagnosticHostDigest(host) : "unknown");
         string key=tag+"|"+source;
         int n;
         if(!preDetails.TryGetValue(key,out n) && preDetails.Count>=20){preOverflow=true;return;}
