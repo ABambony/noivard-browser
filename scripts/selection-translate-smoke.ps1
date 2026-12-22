@@ -360,6 +360,11 @@ try{
     $shell=New-Object -ComObject WScript.Shell
     Set-TranslationNativeStage 'ordinary-ready'
     $null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'synthetic local article'
+    if($InstalledDisposableRunner -and $TranslationBroker){
+        . (Join-Path $PSScriptRoot 'translation-typed-context.ps1')
+        Invoke-TypedTranslationProbe $TranslationBroker $root $runtimeImage (Join-Path $profile 'Web')
+        Set-TranslationNativeStage 'ordinary-ready'
+    }
     $clip=[PageToolsFixture]::GetClipboardSequenceNumber()
     $base=$trip.Attempts
     $dlg=Preview-Selection 'Google Translate' 'default-consent'

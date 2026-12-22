@@ -29,7 +29,7 @@ $account=$null;$child=$null;$stage=$null;$results=$null;$fence=$null;$knownPriva
 $fencedImage=$null;$fixtureExecutable=$null
 $pinnedDirectories=[Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
 
-function Read-TranslationWorkerEvidence([ValidateSet('arm-request.json','positive-request.json','worker-result.json')][string]$Leaf) {
+function Read-TranslationWorkerEvidence([ValidateSet('arm-request.json','positive-request.json','worker-result.json','typed-context-result.json')][string]$Leaf) {
     # The elevated controller never replays the worker log or opens a path
     # supplied by its records: the common reader uses a single native handle,
     # a stable protected directory, no reparse/link and a strict size limit.
@@ -136,11 +136,18 @@ try{
     }
     $files=@('selection-translation-standard-worker.ps1','selection-translation-broker.ps1','selection-translation-egress.ps1',
         'selection-translate-smoke.ps1','page-tools-profile.ps1','smoke-medium-browser.ps1','smoke-medium-browser.cs',
-        'service-smoke.cs','browser-import-fixture.cs','omnibox-fixture.cs','page-tools-fixture.cs','page-tools-origin.cs')
+        'service-smoke.cs','browser-import-fixture.cs','omnibox-fixture.cs','page-tools-fixture.cs','page-tools-origin.cs',
+        'translation-typed-context.ps1','translation-typed-context.cs')
     foreach($name in $files){
         $file=Get-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Force
         if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Translation source staging refused a redirected file'}
         Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $stage $name)
+    }
+    . (Join-Path $stage 'translation-typed-context.ps1')
+    try{
+        Install-TypedTranslationProbe $stage (Join-Path $stage 'translation-typed-context.cs')
+    }catch{
+        Write-Warning 'Typed WebView2 diagnostic FAIL: preparation or pinned SDK unavailable. Mandatory translation qualification still runs.'
     }
     $stagedSetup=Join-Path $stage 'NOIVARD-Setup.exe'
     Copy-Item -LiteralPath $setup.FullName -Destination $stagedSetup
@@ -181,6 +188,31 @@ try{
     if(!$child.WaitForExit(0)){throw 'Ordinary-user translation smoke exceeded its bounded runtime'}
     $workerExit=$child.ReadExitCode()
     if($null -eq $workerExit){throw 'No verified ordinary-user translation exit code'}
+    # This observation is independent of and cannot grant qualification.
+    # Neither runtime paths nor raw worker output are reported here.
+    try{
+        $typed=Read-TranslationWorkerEvidence 'typed-context-result.json'
+        if($armed -and $typed -and $typed.Count -eq 7 -and $typed.nonce -ceq $nonce -and
+           $typed.status -ceq 'observed' -and $typed.version -cmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\z' -and
+           $typed.imageHash -cmatch '\A[0-9a-f]{64}\z' -and $typed.top -cmatch '\Am[01]s[01]e[01]k[01]u[012]\z' -and
+           $typed.same -cmatch '\A(?:m[01]s[01]e[01]k[01]u[012]|failed)\z' -and
+           $typed.nested -cmatch '\A(?:m[01]s[01]e[01]k[01]u[012]|failed)\z'){
+            $signedImage=Get-Item -LiteralPath $armed.Runtime.ExecutablePath
+            if($signedImage.VersionInfo.FileVersion -cne $typed.version -or
+               ($signedImage.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+               (Get-FileHash -LiteralPath $signedImage.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $typed.imageHash){
+                throw 'Typed runtime identity differs from certified image'
+            }
+            Write-Host "Typed SDK 1.0.2903.40 runtime $($typed.version) sha256 $($typed.imageHash): top=$($typed.top), same-url-iframe=$($typed.same), nested-iframe=$($typed.nested) (m=main,s=selection,e=editable,k=selected-text,u=frame-URI absent/equal/different)"
+        }elseif($typed -and $typed.nonce -ceq $nonce -and $typed.status -cin
+            'unavailable','ordinary-image-mismatch','typed-host-failed','typed-record-invalid','typed-cleanup-failed'){
+            Write-Warning "Typed WebView2 diagnostic FAIL: $($typed.status)."
+        }else{
+            Write-Warning 'Typed WebView2 diagnostic FAIL: no verified typed evidence.'
+        }
+    }catch{
+        Write-Warning 'Typed WebView2 diagnostic FAIL: rejected typed evidence.'
+    }
     $complete=Read-TranslationWorkerEvidence 'worker-result.json'
     if($workerExit -ne 0 -or !$armed -or !$positive -or !$complete -or
        $complete.nonce -cne $nonce -or $complete.status -cne 'passed' -or $complete.checkpoint -cne 'native'){

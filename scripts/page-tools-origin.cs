@@ -48,8 +48,21 @@ public sealed class PageToolsOrigin : IDisposable {
                 c.ReceiveTimeout=4000;c.SendTimeout=4000;
                 var s=c.GetStream();var request=Line(s).Split(' ');
                 if(request.Length!=3||request[0]!="GET")return;
-                for(int i=0;i<=100;i++){if(Line(s)==String.Empty)break;if(i==100)return;}
+                bool iframe=false;
+                for(int i=0;i<=100;i++){
+                    var header=Line(s);
+                    if(header==String.Empty)break;
+                    if(i==100)return;
+                    if(header.Equals("Sec-Fetch-Dest: iframe",StringComparison.OrdinalIgnoreCase))iframe=true;
+                }
                 string path=request[1];
+                string child=path=="/typed-same"&&!iframe?"/typed-same":
+                    path=="/typed-nested"?"/typed-middle":path=="/typed-middle"?"/translate":null;
+                if(child!=null){
+                    Reply(s,"200 OK","<!doctype html><title>Probe-Host</title><style>body{margin:0}iframe{display:block;width:100vw;height:100vh;border:0}</style><iframe src='"+child+"'></iframe>");
+                    return;
+                }
+                if(path=="/typed-same" && iframe)path="/translate";
                 if(path=="/changed"){Interlocked.Increment(ref changed);Reply(s,"204 No Content","");return;}
                 if(System.Text.RegularExpressions.Regex.IsMatch(path,@"\A/translate-context-[1-4]-(ready|hit|range-count|collapsed|mismatch)\z")){
                     lock(gate){int n;docs.TryGetValue(path,out n);docs[path]=n+1;}
