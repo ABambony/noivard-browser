@@ -61,8 +61,13 @@ public sealed class PageToolsOrigin : IDisposable {
                     return;
                 }
                 if(path=="/translate-frame-same" && iframe){
-                    Reply(s,"200 OK","<!doctype html><style>body{margin:0;font:22px Segoe UI}span{position:absolute;left:18%;width:36%;top:20.8333vh;transform:translateY(-50%);text-align:center;user-select:all}</style><span id='child'>Synthetic child fern</span><script>child.onmouseup=()=>requestAnimationFrame(()=>{if(getSelection().toString()===child.textContent)top.document.title='Probe-Child-Selected';});</script>");
+                    Reply(s,"200 OK","<!doctype html><style>body{margin:0;font:22px Segoe UI}span{position:absolute;left:18%;width:36%;top:20.8333vh;transform:translateY(-50%);text-align:center;user-select:all}</style><span id='child'>Synthetic child fern</span><script>child.onmouseup=()=>requestAnimationFrame(()=>{if(getSelection().toString()===child.textContent)top.document.title='Probe-Child-Selected';});addEventListener('keydown',e=>{if(e.isTrusted&&e.code==='KeyY'&&e.ctrlKey&&e.altKey&&!e.repeat&&getSelection().toString()===child.textContent)fetch('/translate-child-chord',{cache:'no-store'});},true);</script>");
                     return;
+                }
+                if(path=="/translate-child-chord" ||
+                   System.Text.RegularExpressions.Regex.IsMatch(path,@"\A/translate-mutation-[1-4]\z")){
+                    lock(gate){int n;docs.TryGetValue(path,out n);docs[path]=n+1;}
+                    Reply(s,"204 No Content","");return;
                 }
                 if(path=="/changed"){Interlocked.Increment(ref changed);Reply(s,"204 No Content","");return;}
                 if(System.Text.RegularExpressions.Regex.IsMatch(path,@"\A/translate-context-[1-4]-(ready|hit|range-count|collapsed|mismatch)\z")){
@@ -85,6 +90,12 @@ public sealed class PageToolsOrigin : IDisposable {
                     case "/b":body="<title>Probe-B</title><p id='stale'>Stale Eucalyptus</p><p id='jump'>Cobble Prism</p><div style='height:900px'></div><script>const e=new EventSource('/flip');e.onmessage=()=>{stale.textContent='Updated document';document.title='Probe-B-Changed';fetch('/changed');e.close();};addEventListener('scroll',()=>{if(scrollY>1000)document.title='Probe-B-Jump';});</script>";break;
                     case "/sleep":body="<title>Probe-Sleep</title><p>Unloaded Citron</p>";break;
                     default:body="<title>Probe-Translate</title><p id='box'><span id='snippet'>Ordinary selected thyme</span><small>Neighbor Cedar</small></p><textarea id='typed'>Editable Amber</textarea><span hidden>Hidden Rowan</span><script>let gestures=0;const selectionState=()=>{const s=getSelection();return !s||s.rangeCount!==1?'range-count':s.isCollapsed?'collapsed':s.toString()!==snippet.textContent?'mismatch':'ready';};snippet.addEventListener('mousedown',e=>{if(e.button===0)++gestures;});snippet.addEventListener('mouseup',e=>{if(e.button!==0||gestures<1||gestures>4)return;const n=gestures;requestAnimationFrame(()=>{if(n===gestures){const state=selectionState();document.title=(state==='ready'?'Probe-Selected-':'Probe-Selection-'+state+'-')+n;}});});typed.onfocus=()=>{typed.select();document.title='Probe-Editable';};addEventListener('contextmenu',e=>{const category=e.target!==snippet?'hit':selectionState();if(gestures>=1&&gestures<=4)fetch('/translate-context-'+gestures+'-'+category,{cache:'no-store'}).catch(()=>{});});</script>";break;
+                }
+                if(path=="/translate"){
+                    // This later page listener actually replaces the range
+                    // during the key dispatch. Only the earlier isolated
+                    // snapshot may appear in the browser-owned preview.
+                    body+="<script>addEventListener('keydown',e=>{if(!e.isTrusted||e.code!=='KeyY'||!e.ctrlKey||!e.altKey||e.repeat||gestures<1||gestures>4||selectionState()!=='ready')return;const n=document.querySelector('#box small');const r=document.createRange();r.selectNodeContents(n);const s=getSelection();s.removeAllRanges();s.addRange(r);if(s.toString()===n.textContent)fetch('/translate-mutation-'+gestures,{cache:'no-store'});},true);</script>";
                 }
                 if(path=="/translate-frame-same" || path=="/translate-frame-nested"){
                     string frame=path=="/translate-frame-same"?"/translate-frame-same":"/translate-frame-shell";

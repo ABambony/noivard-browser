@@ -294,24 +294,6 @@ unsafe extern "system" fn styled(_: H, _: i32, _: *const u16) -> i32 {
     // CSS may be refused by the document's policy. No error fallback or telemetry.
     0
 }
-unsafe extern "system" fn translate_selection_result(
-    handler: *mut Handler,
-    hr: i32,
-    raw: *const u16,
-) -> i32 {
-    let mut result = None;
-    if hr >= 0 && !raw.is_null() {
-        let mut len = 0;
-        while len <= translate::MAX_BRIDGE_RESULT && *raw.add(len) != 0 {
-            len += 1;
-        }
-        if len <= translate::MAX_BRIDGE_RESULT {
-            result = String::from_utf16(std::slice::from_raw_parts(raw, len)).ok();
-        }
-    }
-    signal(Event::TranslateSelection((*handler).env as usize, result));
-    0
-}
 unsafe fn bounded_protocol_json(raw: *const u16, max: usize) -> Option<String> {
     if raw.is_null() { return None; }
     let mut n = 0;
@@ -668,13 +650,16 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
         } else if h.kind == AcceleratorKeyPressedEventHandler {
             if matches!(get(a, 3), 0 | 2) {
                 let key = get(a, 4);
-                if h.env != 0 && win::translate_chord(key) {
-                    // COREWEBVIEW2_PHYSICAL_KEY_STATUS, SDK slot 6.
-                    // Do not handle this key: the renderer must witness the
-                    // same trusted nonrepeat event in its isolated root.
-                    let mut physical = [0i32; 6];
-                    if call!(a,6,*mut i32=>physical.as_mut_ptr()) >= 0
-                        && physical[0] == 1 && physical[4] == 0 && physical[5] == 0 {
+                // SDK physical status, slot 6. Match the same QWERTY
+                // position as DOM KeyY, independent of VK_Y/QWERTZ.
+                let mut physical = [0i32; 6];
+                let translation = h.env != 0 && win::translate_modifiers()
+                    && call!(a,6,*mut i32=>physical.as_mut_ptr()) >= 0
+                    && physical[1] == 0x15 && physical[2] == 0;
+                if translation {
+                    // Leave the chord unhandled so the actual focused root
+                    // can receive it. Never synthesize a DOM key.
+                    if physical[0] == 1 && physical[4] == 0 && physical[5] == 0 {
                         if let (Some(generation), Ok(at)) =
                             (find_document(id), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)) {
                             signal(Event::TranslateChord(id, h.address_owner, generation, at.as_millis() as u64));
@@ -851,6 +836,9 @@ struct Page {
     find_controller: u64,
     translation_events: Option<TranslationEvents>,
     translation_ready: bool,
+    translation_last: Option<(u64, u64)>,
+    translation_until: Cell<Option<Instant>>,
+    translation_navigation: RefCell<Option<String>>,
     host: win::service_host::WebHost,
     c: H,
     v: H,
@@ -1106,10 +1094,8 @@ impl Engine {
         ADDRESS_DOCUMENTS.with(|m| m.borrow_mut().insert(id, (controller, Default::default())));
         listen(c, 15, FocusChangedEventHandler, id, 0);
         let translation_events = if a.private { None } else { translation_listen(v, id, controller) };
-        if translation_events.is_some() {
-            // Runtime.enable reply is processed before installing the script.
-            translation_cdp(v, id, controller, 0, "Runtime.enable", "{}");
-        }
+        let translation_starting = translation_events.is_some()
+            && translation_cdp(v, id, controller, 0, "Runtime.enable", "{}");
         listen(c, 19, AcceleratorKeyPressedEventHandler, id, if translation_events.is_some() { 1 } else { 0 });
         for (idx, kind) in [
             (7, NavigationStartingEventHandler),
@@ -1137,9 +1123,10 @@ impl Engine {
         }
         let menus = qi(v, _11);
         if menus != 0 {
-            // For this callback only, carry whether translation metadata
-            // may be captured; private controllers never inspect the target.
-            listen(menus, 100, ContextMenuRequestedEventHandler, id, if a.private { 0 } else { 1 });
+            // Legacy translation offers no right-click action. Metadata is
+            // observed only for the disposable fixture's native-veto proof.
+            let diagnostic = !a.private && std::env::var_os("NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS").is_some_and(|v| v == "1");
+            listen(menus, 100, ContextMenuRequestedEventHandler, id, if diagnostic { 1 } else { 0 });
             dropref(menus);
         }
         let icons = qi(v, _15);
@@ -1175,6 +1162,9 @@ impl Engine {
                 find_controller: controller,
                 translation_events,
                 translation_ready: false,
+                translation_last: None,
+                translation_until: Cell::new(translation_starting.then(|| Instant::now() + Duration::from_millis(750))),
+                translation_navigation: RefCell::new(None),
                 host,
                 c,
                 v,
@@ -1249,17 +1239,43 @@ impl Engine {
             p.audio != 0 && get(p.audio, 87) != 0
         })
     }
-    pub(crate) unsafe fn translation_setup(&mut self, id: usize, controller: u64, phase: H, raw: &str) {
+    pub(crate) unsafe fn translation_setup(&mut self, id: usize, controller: u64, phase: H, raw: Option<&str>) {
         let Some(p) = self.pages.get_mut(&id).filter(|p| p.find_controller == controller && p.translation_events.is_some()) else { return; };
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else { return; };
-        let empty = parsed.as_object().is_some_and(|m| m.is_empty());
-        if phase == 0 && empty {
-            translation_cdp(p.v, id, controller, 1, "Page.enable", "{}");
-        } else if phase == 1 && empty {
-            translation_cdp(p.v, id, controller, 4, "Page.addScriptToEvaluateOnNewDocument", &translate_owned::install_script().to_string());
-        } else if phase == 4 && parsed.get("identifier").and_then(serde_json::Value::as_str).is_some_and(|t| !t.is_empty() && t.len() <= 128) {
+        let parsed = raw.and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok());
+        let empty = parsed.as_ref().and_then(serde_json::Value::as_object).is_some_and(|m| m.is_empty());
+        if phase == 0 && empty && translation_cdp(p.v, id, controller, 1, "Page.enable", "{}") { return; }
+        if phase == 1 && empty && translation_cdp(p.v, id, controller, 4,
+            "Page.addScriptToEvaluateOnNewDocument", &translate_owned::install_script().to_string()) { return; }
+        if phase == 4 && parsed.as_ref().and_then(|p| p.get("identifier"))
+            .and_then(serde_json::Value::as_str).is_some_and(|t| !t.is_empty() && t.len() <= 128) {
             p.translation_ready = true;
         }
+        Self::finish_translation_navigation(p, id);
+    }
+
+    unsafe fn navigate_now(p: &Page, id: usize, url: &str) -> bool {
+        origin(id, url);
+        call!(p.v,5,*const u16=>wide(url).as_ptr()) >= 0
+    }
+    unsafe fn finish_translation_navigation(p: &Page, id: usize) {
+        p.translation_until.set(None);
+        let pending = p.translation_navigation.borrow_mut().take();
+        if let Some(url) = pending {
+            if !Self::navigate_now(p, id, &url) {
+                signal(Event::Busy(id, false));
+                signal(Event::Note("Не удалось открыть страницу"));
+            }
+        }
+    }
+    pub(crate) unsafe fn expire_translation_navigations(&self) -> bool {
+        let mut pending = false;
+        for (&id,p) in &self.pages {
+            if p.translation_until.get().is_some_and(|until| Instant::now() >= until) {
+                Self::finish_translation_navigation(p, id);
+            }
+            pending |= p.translation_navigation.borrow().is_some();
+        }
+        pending
     }
     pub(crate) unsafe fn translation_root(&self, ticket: &page_find::Ticket, tag: u64, a: &App) -> bool {
         if !self.find_valid(ticket, a) { return false; }
@@ -1274,16 +1290,14 @@ impl Engine {
         let request = translate_owned::evaluate(&world, &ticket.url, at);
         translation_cdp(p.v, ticket.tab, tag, 3, "Runtime.evaluate", &request.to_string())
     }
-    pub(crate) unsafe fn probe_translation_selection(
-        &self, ticket: &page_find::Ticket, sequence: usize, a: &App,
-    ) -> bool {
-        if !self.find_valid(ticket, a) {
+    pub(crate) unsafe fn accept_translation_receipt(&mut self, ticket: &page_find::Ticket, receipt: u64, a: &App) -> bool {
+        if !self.find_valid(ticket, a) { return false; }
+        let Some(page) = self.pages.get_mut(&ticket.tab) else { return false; };
+        if page.translation_last.is_some_and(|(generation, seen)| generation == ticket.generation && seen >= receipt) {
             return false;
         }
-        let Some(page) = self.pages.get(&ticket.tab) else { return false };
-        let callback = cb(ExecuteScriptCompletedHandler, ticket.tab, sequence as H);
-        (*(callback.0 as *mut Handler)).vt[3] = translate_selection_result as *const () as H;
-        call!(page.v,29,*const u16=>wide(include_str!("translate_selection.js")).as_ptr(),H=>callback.0) >= 0
+        page.translation_last = Some((ticket.generation, receipt));
+        true
     }
     pub(crate) unsafe fn owns_context_sender(&self, id: usize, sender: H) -> bool {
         let Some(p) = self.pages.get(&id) else { return false };
@@ -1530,8 +1544,17 @@ impl Engine {
         let Some(p) = self.pages.get(&id) else {
             return false;
         };
-        origin(id, url);
-        call!(p.v,5,*const u16=>wide(url).as_ptr()) >= 0
+        // Keep a single newest first navigation only while the optional
+        // document-start handler is being registered. Failure/timeout never
+        // blocks browsing or installs the listener late on the current page.
+        if p.translation_until.get().is_some_and(|until| Instant::now() < until)
+            && win::translation_nav_timer(self.h) {
+            p.translation_navigation.replace(Some(url.to_owned()));
+            return true;
+        }
+        p.translation_until.set(None);
+        p.translation_navigation.borrow_mut().take();
+        Self::navigate_now(p, id, url)
     }
     pub fn remove(&mut self, id: usize) {
         FIND_DOCUMENTS.with(|m| { m.borrow_mut().remove(&id); });

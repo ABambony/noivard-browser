@@ -217,6 +217,7 @@ try{
             'editable-foreground','editable-select','editable-refusal','private-ready','private-foreground',
             'private-select','private-select-range-count','private-select-collapsed','private-select-mismatch',
             'default-consent-shortcut','provider-consent-shortcut','native-right-click-before',
+            'default-consent-mutation','provider-consent-mutation','frame-context', 'ordinary-reload',
             'editable-shortcut','private-shortcut','frame-navigation','frame-select',
             'frame-select-range-count','frame-select-collapsed','frame-select-mismatch','frame-selection','frame-shortcut',
             'private-refusal','profile-isolation','native-proof'))){

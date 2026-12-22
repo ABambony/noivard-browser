@@ -65,7 +65,6 @@ impl Entry {
         }
         match self.name.as_str() {
             "browser:game-mode" => return SPEED,
-            "browser:translate" => return DOCUMENT,
             "shield:site" => return SHIELD,
             "shield:state" => return CHECK,
             "shield:count" => return INFO,
@@ -980,17 +979,8 @@ unsafe fn run_mode_named(
         dirty: true,
     };
     p.keep_visible();
-    // Give the native window a useful accessible name only when the
-    // browser-owned translation command is its first enabled action.
     let diagnostic_caption = diagnostic.map(|code| format!("NOIVARD — Меню [fixture:{code}]"));
-    let caption = if p.items.first().is_some_and(|row|
-        row.enabled && row.children.is_empty() && row.name == "browser:translate"
-            && row.command == translate_native::COMMAND
-    ) {
-        "NOIVARD — Меню: Перевести выделенное…"
-    } else {
-        diagnostic_caption.as_deref().unwrap_or("NOIVARD — Меню")
-    };
+    let caption = diagnostic_caption.as_deref().unwrap_or("NOIVARD — Меню");
     let h = CreateWindowExW(
         0x08080080,
         name.as_ptr(),

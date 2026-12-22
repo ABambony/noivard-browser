@@ -1,36 +1,49 @@
-// Only in the named, non-universal isolated world. CDP runs installers in
-// every frame; the host can only read the unique context of the proven root.
+// Document-start, named non-universal isolated world. The host only consumes
+// receipts from the unique context of the proven root.
 (() => {
   if (self !== top || Object.hasOwn(globalThis, 'noivardMainSelectionV1')) return;
-  let observed = 0;
+  let receipt = null, serial = 0;
+  const forget = () => { receipt = null; };
   const supportedFocus = () => document.hasFocus() && window.length === 0 &&
     !!document.body && !document.body.isContentEditable &&
     (document.activeElement === document.body || document.activeElement === document.documentElement) &&
     !document.querySelector('iframe,frame,object,embed,portal,fencedframe');
-  addEventListener('blur', () => { observed = 0; }, true);
-  addEventListener('focusin', () => { observed = 0; }, true);
-  addEventListener('pagehide', () => { observed = 0; }, true);
+  const excerpt = () => { return /* SELECTION */; };
+  for (const type of ['blur','focusin','pagehide','popstate','hashchange','visibilitychange',
+                      'pointerdown','wheel','beforeinput','compositionstart']) {
+    addEventListener(type, e => { if (e.isTrusted) forget(); }, true);
+  }
   addEventListener('keydown', e => {
-    if (!e.isTrusted) return; // Synthetic site events cannot arm or cancel a receipt.
-    observed = 0;
+    if (!e.isTrusted) return;
+    forget();
     if (e.repeat || e.isComposing || e.code !== 'KeyY' || !e.ctrlKey || !e.altKey ||
         e.shiftKey || e.metaKey || e.getModifierState('AltGraph') ||
-        (e.target !== document.body && e.target !== document.documentElement) || !supportedFocus()) return;
-    observed = Date.now();
+        (e.target !== document.body && e.target !== document.documentElement) ||
+        !supportedFocus() || serial === Number.MAX_SAFE_INTEGER) return;
+    const wall = Date.now(), monotonic = performance.now(), source = location.href;
+    // Synchronously capture at the trusted chord, not during asynchronous
+    // retrieval, when even this same page may have replaced the selection.
+    const selection = excerpt();
+    if (selection) {
+      receipt = Object.freeze({serial: ++serial, wall, monotonic, source,
+                               selection: Object.freeze(selection)});
+    }
     e.preventDefault();
   }, true);
-  // Never read selected text in the passive listener. Only the explicit
-  // native accelerator can invoke take() over CDP; it consumes one receipt.
   Object.defineProperty(globalThis, 'noivardMainSelectionV1', {value: Object.freeze({
     async take(source, after) {
-      for (let i = 0; !observed && i < 12; i++) {
+      for (let i = 0; !receipt && i < 12; i++) {
         await new Promise(resolve => setTimeout(resolve, 15));
       }
-      const then = observed;
-      observed = 0;
-      if (then < after || then > after + 500 || Date.now() - then > 500 ||
+      const captured = receipt;
+      forget();
+      if (!captured) return null;
+      const age = performance.now() - captured.monotonic;
+      const now = Date.now();
+      if (!(age >= 0 && age <= 500) || captured.wall < after || captured.wall > after + 500 ||
+          now < captured.wall || now - captured.wall > 500 || captured.source !== source ||
           location.href !== source || !supportedFocus()) return null;
-      return /* SELECTION */;
+      return {receipt: captured.serial, selection: captured.selection};
     }
   })});
 })();

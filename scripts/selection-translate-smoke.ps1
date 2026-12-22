@@ -146,7 +146,8 @@ function Context-Witness([int]$sequence) {
 function Preview-Selection([string]$name,[string]$phase) {
     Set-TranslationNativeStage "$phase-foreground"
     Focus-FixtureBrowser
-    $null=Select-FixtureSnippet $phase
+    $serial=Select-FixtureSnippet $phase
+    $beforeMutation=$s.Loads("/translate-mutation-$serial")
     Set-TranslationNativeStage "$phase-shortcut"
     Assert-FixtureForeground
     [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
@@ -155,6 +156,8 @@ function Preview-Selection([string]$name,[string]$phase) {
     Set-TranslationNativeStage "$phase-dialog-foreground"
     $null=Await {[ServiceSmoke]::GetForegroundWindow() -eq $dlg} 'foreground consent only'
     Assert-FixtureConsent $dlg
+    Set-TranslationNativeStage "$phase-mutation"
+    $null=Await {$s.Loads("/translate-mutation-$serial") -eq $beforeMutation+1} 'real page selection mutation after the trusted chord'
     Set-TranslationNativeStage "$phase-text"
     $text=Get-ConsentText $dlg
     if(!$text.Contains('Ordinary selected thyme') -or !$text.Contains($name) -or
@@ -205,6 +208,11 @@ function Assert-FrameShortcut([string]$Route,[uint32]$BeforeClip) {
     $null=Await {$p.MainWindowTitle -like 'Probe-Child-Selected*'} 'child document focus and selection'
     Assert-FixtureForeground
     $beforeProxy=$trip.Attempts
+    $beforeChord=$s.Loads('/translate-child-chord')
+    Set-TranslationNativeStage 'frame-shortcut'
+    [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
+    $null=Await {$s.Loads('/translate-child-chord') -eq $beforeChord+1} 'actual shortcut delivered to the selected child'
+    Assert-NoTranslation 'frame-shortcut' $beforeProxy $BeforeClip
     Click-FixturePage .36 .60 $true
     $popup=Menu
     if([PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup) -cne 'generic'){
@@ -212,9 +220,7 @@ function Assert-FrameShortcut([string]$Route,[uint32]$BeforeClip) {
     }
     [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone
-    Assert-FixtureForeground
-    [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
-    Assert-NoTranslation 'frame-shortcut' $beforeProxy $BeforeClip
+    Assert-NoTranslation 'frame-context' $beforeProxy $BeforeClip
 }
 function Close-Browser {
     if(!$p.CloseMainWindow() -or !$p.WaitForExit(12000) -or $p.ExitCode -ne 0){throw 'Graceful browser close failed'}
@@ -395,7 +401,7 @@ try{
     Click-FixturePage .36 .16 $true
     $popup=Menu
     $nativeIdentity=[PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup,$true)
-    if($nativeIdentity -notin 'native-callback-selected-post-selected-not-main','translation'){
+    if($nativeIdentity -notin 'native-callback-selected-post-selected-not-main','generic'){
         throw 'Known selected native context did not return its expected classified menu'
     }
     [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
@@ -404,6 +410,15 @@ try{
         [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip -or
         [ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero){
         throw 'The verified right-click witness was not isolated'
+    }
+
+    Set-TranslationNativeStage 'ordinary-reload'
+    Focus-FixtureBrowser
+    $expectedReload=$s.Loads('/translate')+1
+    Keys '^r'
+    $null=Await {$s.Loads('/translate') -eq $expectedReload -and $p.MainWindowTitle -like 'Probe-Translate*'} 'fresh document after the real reload'
+    if($trip.Attempts -ne $base -or [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){
+        throw 'Reload changed the provider or clipboard evidence'
     }
 
     # Pick a service in normal Settings; no provider is opened by changing it.
@@ -424,7 +439,7 @@ try{
     if($trip.Attempts -ne $base){throw 'Changing the provider touched the proxy'}
     Set-TranslationNativeStage 'provider-settings-return'
     Focus-FixtureBrowser
-    Keys '^1';$null=Await {$p.MainWindowTitle -like 'Probe-Selected*'} 'same local article after Settings'
+    Keys '^1';$null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'same reloaded local article after Settings'
     $dlg=Preview-Selection 'DeepL' 'provider-consent'
     Set-TranslationNativeStage 'provider-consent-button'
     if([ImportUi]::DefaultButton($dlg) -ne 2){
@@ -501,12 +516,13 @@ try{
     if($plain.Contains('Ordinary selected thyme') -or $plain.Contains($landing)){throw 'Ordinary browser profile retained translation payload/destination'}
     $hash=(Get-FileHash -LiteralPath $file).Hash
     Set-TranslationNativeStage 'private-ready'
+    $expectedPrivateOpen=$s.Loads('/translate')+1
     $p=New-Browser @('--private',"$($s.Url)/translate")
     $owner=Await {
         $h=[PageToolsFixture]::ReadyBrowserFrame($p.Id)
         if($h -ne [IntPtr]::Zero){$h}
     } 'unique private browser frame'
-    $null=Await {$p.MainWindowTitle -like '*Приватно*' -and $s.Loads('/translate') -eq 2} 'private local fixture document'
+    $null=Await {$p.MainWindowTitle -like '*Приватно*' -and $s.Loads('/translate') -eq $expectedPrivateOpen} 'private local fixture document'
     Set-TranslationNativeStage 'private-foreground'
     Focus-FixtureBrowser
     $privateProxy=$trip.Attempts

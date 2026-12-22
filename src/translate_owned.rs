@@ -9,8 +9,7 @@ pub const MAX_RESULT: usize = crate::translate::MAX_BRIDGE_RESULT + 512;
 pub fn install_script() -> Value {
     json!({
         "source": include_str!("translate_witness.js").replace("/* SELECTION */", include_str!("translate_selection.js")),
-        "worldName": WORLD,
-        "runImmediately": true
+        "worldName": WORLD
     })
 }
 
@@ -58,7 +57,7 @@ pub fn evaluate(context: &str, source: &str, after_ms: u64) -> Value {
     })
 }
 
-pub fn reply(raw: &str) -> Result<String, &'static str> {
+pub fn reply(raw: &str) -> Result<(u64, String), &'static str> {
     let no = crate::translate::EMPTY;
     if raw.len() > MAX_RESULT * 3 { return Err(no); }
     let outer: Value = serde_json::from_str(raw).map_err(|_| no)?;
@@ -66,8 +65,12 @@ pub fn reply(raw: &str) -> Result<String, &'static str> {
     let result = outer.get("result").ok_or(no)?;
     if result.get("type").and_then(Value::as_str) != Some("object") ||
         result.get("subtype").is_some() || result.get("objectId").is_some() { return Err(no); }
-    let value = result.get("value").ok_or(no)?;
-    crate::translate::decode_probe(&value.to_string())
+    let value = result.get("value").and_then(Value::as_object).ok_or(no)?;
+    if value.len() != 2 { return Err(no); }
+    let receipt = value.get("receipt").and_then(Value::as_u64)
+        .filter(|n| (1..=9_007_199_254_740_991).contains(n)).ok_or(no)?;
+    let selected = value.get("selection").ok_or(no)?;
+    crate::translate::decode_probe(&selected.to_string()).map(|text| (receipt, text))
 }
 
 #[cfg(test)]
@@ -94,7 +97,11 @@ mod tests {
         assert!(context(&context_json(json!({"isDefault":false,"type":"isolated","frameId":5}))).is_none());
         assert_eq!(evaluate("-123.5","https://a.test/?s=%22",120)["uniqueContextId"],"-123.5");
         assert!(evaluate("-123.5","https://a.test/",0).get("contextId").is_none());
-        assert_eq!(reply(r#"{"result":{"type":"object","value":{"status":"ok","text":"hello"}}}"#),Ok("hello".into()));
+        assert_eq!(reply(r#"{"result":{"type":"object","value":{"receipt":9,"selection":{"status":"ok","text":"hello"}}}}"#),Ok((9,"hello".into())));
+        assert!(reply(r#"{"result":{"type":"object","value":{"receipt":0,"selection":{"status":"ok","text":"hello"}}}}"#).is_err());
+        assert!(reply(r#"{"result":{"type":"object","value":{"receipt":9007199254740992,"selection":{"status":"ok","text":"hello"}}}}"#).is_err());
+        assert!(reply(r#"{"result":{"type":"object","value":{"status":"ok","text":"legacy"}}}"#).is_err());
+        assert!(install_script().get("runImmediately").is_none());
         for invalid in [r#"{"result":{"type":"object","subtype":"null","value":null}}"#,
             r#"{"result":{"type":"object","objectId":"A"}}"#,
             r#"{"exceptionDetails":{},"result":{"type":"object","value":{"status":"ok","text":"bad"}}}"#] {

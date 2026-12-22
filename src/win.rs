@@ -286,7 +286,7 @@ pub enum Event {
     OpenDomainRoot(omnibox_readout::DomainTarget, (u64, u64)),
     EditMenu(H),
     PageMenu(usize, web::context::Request),
-    TranslateSelection(usize, Option<String>),
+    TranslateNavTimeout,
     TranslateChord(usize, u64, u64, u64),
     TranslateCdp(usize, u64, H, Option<String>),
     OpenTypedTab(H),
@@ -608,6 +608,7 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
         0xa5 if w == 2 => signal(Event::TabStripMenu),
         0x113 if w == 3 => signal(Event::Animate),
         0x113 if w == 4 => signal(Event::UtilityPoll),
+        0x113 if w == 5 => signal(Event::TranslateNavTimeout),
         0x113 if w == 2 => signal(Event::ScrollFrame),
         0x113 => signal(Event::Tick),
         0x201 | 0x204 | 0x207 => signal(Event::Click(dp(x), dp(y), m)),
@@ -629,8 +630,11 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
     }
     0
 }
-pub unsafe fn translate_chord(k: i32) -> bool {
-    k == 89 && GetKeyState(17) < 0 && GetKeyState(18) < 0 && GetKeyState(16) >= 0
+pub unsafe fn translation_nav_timer(h: H) -> bool {
+    SetTimer(h, 5, 45, 0) != 0
+}
+pub unsafe fn translate_modifiers() -> bool {
+    GetKeyState(17) < 0 && GetKeyState(18) < 0 && GetKeyState(16) >= 0
         && GetKeyState(0xa5) >= 0 && GetKeyState(0x5b) >= 0 && GetKeyState(0x5c) >= 0
 }
 pub unsafe fn shortcut(k: i32) -> Option<Event> {
@@ -3514,45 +3518,23 @@ impl Frame {
                                 .and_then(|tail| tail.strip_suffix("/translate"))
                                 .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
                                     && port.parse::<u16>().is_ok_and(|p| p > 0));
-                        let checked = (|| {
-                            if a.private { return Err("private"); }
-                            if GetForegroundWindow() != self.h { return Err("foreground"); }
-                            let ticket = self.web.find_ticket_checked(tab.ok_or("tab-missing")?)?;
-                            let requested = request.document.ok_or("request-document")?;
-                            if requested != ticket.generation { return Err("document-mismatch"); }
-                            if !self.web.owns_context_sender(id, request.sender) { return Err("sender-mismatch"); }
-                            if request.translation_origin(compare_deferred)? != ticket.url.as_str() { return Err("uri-mismatch"); }
-                            Ok(ticket)
-                        })();
-                        let diagnostic = checked.as_ref().err().copied().filter(|_| compare_deferred);
-                        let ticket = checked.ok();
-                        let cmd = if ticket.is_some() {
-                            // Keep the browser command distinct from WebView2 IDs
-                            // and reachable via Home/Enter.
-                            let mut row = popup::Entry::new("Перевести выделенное…", translate_native::COMMAND);
-                            row.name = "browser:translate".into();
-                            let mut entries = vec![row, popup::Entry::new("", -1)];
-                            entries.extend(request.entries.iter().cloned());
-                            popup::tree(self.h, &entries, pos)
-                        } else {
-                            popup::context_tree(self.h, &request.entries, pos, diagnostic)
-                        };
-                        if cmd == translate_native::COMMAND {
-                            let selected = ticket.filter(|t| {
-                                GetForegroundWindow() == self.h && self.web.find_valid(t, a)
-                            });
-                            // This completes the engine's deferral; only then
-                            // ask the same live document about its selection.
-                            drop(request);
-                            if let Some(ticket) = selected {
-                                self.request_translation(a, ticket);
-                            } else {
-                                a.note("Страница изменилась. Выделите текст ещё раз.");
-                            }
-                            self.show(a, false);
-                        } else {
-                            request.choose(cmd);
-                        }
+                        let diagnostic = if compare_deferred {
+                            // Keep genuine native main/frame veto telemetry
+                            // confined to the exact synthetic QA document.
+                            // No legacy context command can translate.
+                            let checked = (|| {
+                                if GetForegroundWindow() != self.h { return Err("foreground"); }
+                                let ticket = self.web.find_ticket_checked(tab.ok_or("tab-missing")?)?;
+                                let requested = request.document.ok_or("request-document")?;
+                                if requested != ticket.generation { return Err("document-mismatch"); }
+                                if !self.web.owns_context_sender(id, request.sender) { return Err("sender-mismatch"); }
+                                if request.translation_origin(true)? != ticket.url.as_str() { return Err("uri-mismatch"); }
+                                Ok(())
+                            })();
+                            checked.err()
+                        } else { None };
+                        let cmd = popup::context_tree(self.h, &request.entries, pos, diagnostic);
+                        request.choose(cmd);
                     }
                     continue;
                 }
@@ -3561,17 +3543,14 @@ impl Frame {
                 }
                 Event::TranslateCdp(tab, tag, phase, result) => {
                     if matches!(phase, 0 | 1 | 4) {
-                        if let Some(raw) = result {
-                            self.web.translation_setup(tab, tag, phase, &raw);
-                        }
+                        self.web.translation_setup(tab, tag, phase, result.as_deref());
                         continue;
                     }
                     if !self.finish_owned_translation(a, tab, tag, phase, result.as_deref()) { continue; }
                 }
-                Event::TranslateSelection(sequence, result) => {
-                    if !self.finish_translation(a, sequence, result) {
-                        continue;
-                    }
+                Event::TranslateNavTimeout => {
+                    if !self.web.expire_translation_navigations() { KillTimer(self.h, 5); }
+                    continue;
                 }
                 Event::EditMenu(e) => {
                     a.suggestions = Default::default();

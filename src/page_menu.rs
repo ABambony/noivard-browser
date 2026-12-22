@@ -75,7 +75,7 @@ pub(crate) fn rows(a: &App, committed: bool) -> Vec<Row> {
         item("Сохранить снимок", "Ctrl+Shift+S", DOCUMENT, Act::Do(7)),
     ];
     if committed && !a.private && Target::current(a).is_some() {
-        rows.push(Row::header("Перевод выделенного: Ctrl+Alt+Y"));
+        rows.push(Row::header("Перевод: Ctrl+Alt+Y (QWERTY)"));
         let pinned = already_on_tableau(&a.prefs, &a.tab().link.url);
         let full = a.prefs.pins.len() >= crate::MAX_PINS;
         let safe = tableau_url(&a.tab().link.url);

@@ -3,7 +3,6 @@
 use super::*;
 use crate::translate::Provider;
 
-pub(super) const COMMAND: i32 = -2; // Reserved browser-owned context menu command.
 const COPY_OPEN: i32 = 100;
 const OPEN_ONLY: i32 = 101;
 const CANCEL: i32 = 2;
@@ -189,13 +188,7 @@ unsafe fn copy_local(h: H, text: &str) -> bool {
 #[derive(Default)]
 pub(super) struct State {
     sequence: usize,
-    pending: Option<Pending>,
     owned: Option<OwnedPending>,
-}
-struct Pending {
-    sequence: usize,
-    deadline: Instant,
-    ticket: page_find::Ticket,
 }
 struct OwnedPending {
     sequence: u64,
@@ -206,7 +199,6 @@ struct OwnedPending {
 }
 impl State {
     pub(super) fn cancel(&mut self) {
-        self.pending = None;
         self.owned = None;
     }
 }
@@ -232,7 +224,7 @@ impl Frame {
             self.translation.owned = Some(OwnedPending { sequence: sequence as u64,
                 deadline: Instant::now() + Duration::from_secs(2), ticket, pressed, sent_read: false });
         } else {
-            a.note("Перевод недоступен для этой страницы или версии WebView2");
+            a.note("Перевод не готов. Попробуйте обновить страницу");
         }
     }
 
@@ -257,7 +249,9 @@ impl Frame {
             a.note("Перевод недоступен для встроенного содержимого");
         } else if phase == 3 && pending.sent_read {
             match result.ok_or(translate::EMPTY).and_then(translate_owned::reply) {
-                Ok(text) => self.translate_selected(a, text, &pending.ticket),
+                Ok((receipt, text)) if self.web.accept_translation_receipt(&pending.ticket, receipt, a) =>
+                    self.translate_selected(a, text, &pending.ticket),
+                Ok(_) => return false,
                 Err(message) => a.note(message),
             }
         } else {
@@ -266,67 +260,8 @@ impl Frame {
         true
     }
 
-    pub(super) unsafe fn request_translation(&mut self, a: &mut App, ticket: page_find::Ticket) {
-        let Some(sequence) = self.translation.sequence.checked_add(1) else {
-            return;
-        };
-        self.translation.cancel();
-        self.translation.sequence = sequence;
-        self.translation.pending = Some(Pending {
-            sequence,
-            deadline: Instant::now() + Duration::from_secs(2),
-            ticket,
-        });
-        let pending = self.translation.pending.as_ref().unwrap();
-        if !self
-            .web
-            .probe_translation_selection(&pending.ticket, sequence, a)
-        {
-            self.translation.cancel();
-            a.note(translate::EMPTY);
-        }
-    }
-    pub(super) unsafe fn finish_translation(
-        &mut self,
-        a: &mut App,
-        sequence: usize,
-        result: Option<String>,
-    ) -> bool {
-        if !self
-            .translation
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.sequence == sequence)
-        {
-            return false;
-        }
-        let pending = self.translation.pending.take().unwrap();
-        if Instant::now() >= pending.deadline
-            || GetForegroundWindow() != self.h
-            || a.page.is_some()
-            || a.pane(pending.ticket.tab).is_none()
-            || !self.web.find_valid(&pending.ticket, a)
-        {
-            return false;
-        }
-        match result
-            .as_deref()
-            .ok_or(translate::EMPTY)
-            .and_then(translate::decode_probe)
-        {
-            Ok(text) => self.translate_selected(a, text, &pending.ticket),
-            Err(message) => a.note(message),
-        }
-        true
-    }
     pub(super) unsafe fn tick_translate(&mut self, a: &mut App) -> bool {
-        if !self
-            .translation
-            .pending
-            .as_ref()
-            .is_some_and(|p| Instant::now() >= p.deadline)
-            && !self.translation.owned.as_ref().is_some_and(|p| Instant::now() >= p.deadline)
-        {
+        if !self.translation.owned.as_ref().is_some_and(|p| Instant::now() >= p.deadline) {
             return false;
         }
         self.translation.cancel();
