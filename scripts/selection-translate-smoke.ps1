@@ -362,7 +362,7 @@ try{
     $null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'synthetic local article'
     if($InstalledDisposableRunner -and $TranslationBroker){
         . (Join-Path $PSScriptRoot 'translation-typed-context.ps1')
-        Invoke-TypedTranslationProbe $TranslationBroker $root $runtimeImage (Join-Path $profile 'Web')
+        Invoke-TypedTranslationProbe $TranslationBroker $root $runtimeImage (Join-Path $profile 'Web') $trip.Url
         Set-TranslationNativeStage 'ordinary-ready'
     }
     $clip=[PageToolsFixture]::GetClipboardSequenceNumber()

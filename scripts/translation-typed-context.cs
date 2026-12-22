@@ -62,7 +62,8 @@ static class TypedContext {
         throw new TimeoutException();
     }
 
-    static async Task<string> Probe(Form form,WebView2 view,string address,int depth) {
+    static async Task<string> Probe(Form form,WebView2 view,string address,int depth,Action<string> phase) {
+        phase("navigation");
         var engine=view.CoreWebView2;
         var ready=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         EventHandler<CoreWebView2NavigationCompletedEventArgs> nav=(s,e)=>ready.TrySetResult(e.IsSuccess);
@@ -71,15 +72,20 @@ static class TypedContext {
             engine.Navigate(address);
             if(!await Within(ready.Task))throw new InvalidOperationException();
         } finally{engine.NavigationCompleted-=nav;}
+        phase("document");
         await AwaitTitle(engine,depth,"Probe-Translate");
+        phase("focus");
         for(int i=0;i<30 && GetForegroundWindow()!=form.Handle;i++) {
             form.Activate();
             await Task.Delay(70);
         }
+        phase("input");
         await Click(form,view,.80,.16,false);
         await Task.Delay(50);
         await Click(form,view,.36,.16,false);
+        phase("selection");
         await AwaitTitle(engine,depth,AtomicTitle);
+        phase("menu");
 
         var result=new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         EventHandler<CoreWebView2ContextMenuRequestedEventArgs> menu=(s,e)=>{
@@ -102,8 +108,9 @@ static class TypedContext {
     }
 
     static async Task<string> ProbeChild(Form form,WebView2 view,string address,int depth) {
-        try{return await Probe(form,view,address,depth);}
-        catch{return "failed";}
+        string phase="navigation";
+        try{return await Probe(form,view,address,depth,s=>phase=s);}
+        catch{return "failed-"+phase;}
     }
 
     [STAThread]
@@ -135,14 +142,14 @@ static class TypedContext {
                     if(!String.Equals(env.BrowserVersionString,args[4],StringComparison.Ordinal))throw new InvalidOperationException();
                     engine.Settings.AreDevToolsEnabled=false;
                     engine.NavigationStarting+=(a,b)=>{if(!b.Uri.StartsWith(args[0],StringComparison.Ordinal))b.Cancel=true;};
-                    engine.FrameNavigationStarting+=(a,b)=>{if(!b.Uri.StartsWith(args[0],StringComparison.Ordinal))b.Cancel=true;};
+                    engine.FrameNavigationStarting+=(a,b)=>{if(b.Uri!="about:blank" && !b.Uri.StartsWith(args[0],StringComparison.Ordinal))b.Cancel=true;};
                     engine.NewWindowRequested+=(a,b)=>b.Handled=true;
                     engine.AddWebResourceRequestedFilter("*",CoreWebView2WebResourceContext.All);
                     engine.WebResourceRequested+=(a,b)=>{
                         if(!b.Request.Uri.StartsWith(args[0],StringComparison.Ordinal))
                             b.Response=env.CreateWebResourceResponse(null,403,"Blocked","");
                     };
-                    string top=await Probe(form,view,args[0]+"translate",0);
+                    string top=await Probe(form,view,args[0]+"translate",0,unusedPhase=>{});
                     string same=await ProbeChild(form,view,args[0]+"typed-same",1);
                     string nested=await ProbeChild(form,view,args[0]+"typed-nested",2);
                     VerifyImage(engine,image,args[3],args[4]);

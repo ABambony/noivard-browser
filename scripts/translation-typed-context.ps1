@@ -44,7 +44,37 @@ function New-TypedTranslationScratch([string]$Root) {
     return $created.FullName
 }
 
-function Invoke-TypedTranslationProbe($Broker,[string]$Root,[string]$RuntimeImage,[string]$OrdinaryWeb) {
+function Assert-TypedTranslationEnvironment([string]$ProxyOrigin) {
+    # The ordinary worker supplies this exact, live non-forwarding proxy.
+    # Keep its existing closed-network flags; reject injected arguments and overrides.
+    $loopback=[regex]::Match($ProxyOrigin,'\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})\z')
+    if(!$loopback.Success -or [int]$loopback.Groups[1].Value -gt 65535){
+        throw 'Typed diagnostic requires the exact IPv4 loopback fixture proxy'
+    }
+    $expected='--disable-background-networking --disable-component-update --proxy-server='+$ProxyOrigin+
+        ' --proxy-bypass-list=127.0.0.1;localhost --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"'
+    if([Environment]::GetEnvironmentVariable('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','Process') -cne $expected){
+        throw 'Unexpected WebView2 additional browser arguments'
+    }
+    foreach($v in 'WEBVIEW2_BROWSER_EXECUTABLE_FOLDER','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_RELEASE_CHANNEL_PREFERENCE',
+        'WEBVIEW2_CHANNEL_SEARCH_KIND','WEBVIEW2_RELEASE_CHANNELS','WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER',
+        'WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER'){
+        if([Environment]::GetEnvironmentVariable($v,'Process')){throw 'Unexpected WebView2 resource override'}
+    }
+}
+
+function Invoke-TypedTranslationProbe($Broker,[string]$Root,[string]$RuntimeImage,[string]$OrdinaryWeb,[string]$ProxyOrigin) {
+    Invoke-TypedTranslationImage $Broker $Root $RuntimeImage $OrdinaryWeb 'typed-context-result.json' $ProxyOrigin
+    $fixed=Read-TranslationBrokerRecord (Join-Path $Broker.stage 'fixed-context-permit.json')
+    if($fixed){
+        # A second fresh UDF in worker temp; never alter installed Evergreen.
+        $scratch=Join-Path ([IO.Path]::GetTempPath()) ('noivard-translation-'+[guid]::NewGuid().ToString('N'))
+        Invoke-TypedTranslationImage $Broker $scratch $fixed.image $OrdinaryWeb 'fixed-context-result.json' $ProxyOrigin $fixed
+    }
+}
+
+function Invoke-TypedTranslationImage($Broker,[string]$Root,[string]$RuntimeImage,[string]$OrdinaryWeb,
+    [ValidateSet('typed-context-result.json','fixed-context-result.json')][string]$EvidenceLeaf,[string]$ProxyOrigin,$Fixed) {
     $evidence=@{nonce=$Broker.nonce;status='typed-runtime-path'}
     $sidecar=$null;$origin=$null;$udf=$null
     try{
@@ -60,22 +90,34 @@ function Invoke-TypedTranslationProbe($Broker,[string]$Root,[string]$RuntimeImag
         if($version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\z'){throw 'Typed probe runtime version is invalid'}
         $evidence.status='typed-runtime-hash'
         $hash=(Get-FileHash -LiteralPath $image.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        $evidence.status='ordinary-image-mismatch'
-        $ordinary=Get-TranslationPrivateRuntime $OrdinaryWeb
-        if(!$ordinary -or $ordinary.ExecutablePath -ine $image.FullName){
+        if($Fixed){
+            $evidence.status='fixed-permit-mismatch'
+            $rootPath=[IO.Path]::GetDirectoryName($Broker.stage)
+            $expectedImage=Join-Path $rootPath 'fixed-runtime/Microsoft.WebView2.FixedVersionRuntime.159.0.4402.78.x64/msedgewebview2.exe'
+            if($Fixed.Count -ne 4 -or $Fixed.nonce -cne $Broker.nonce -or $Fixed.version -cne '159.0.4402.78' -or
+               $Fixed.version -cne $version -or $Fixed.sha256 -cne $hash -or
+               $image.FullName -ine $expectedImage.Replace('/','\') -or $image.FullName -ine $Fixed.image -or
+               ($image.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+                throw 'Typed Fixed Version probe lacks its controller-attested runtime permit'
+            }
+        }else{
             $evidence.status='ordinary-image-mismatch'
-            throw 'Typed probe cannot compare to the installed ordinary browser'
+            $ordinary=Get-TranslationPrivateRuntime $OrdinaryWeb
+            if(!$ordinary -or $ordinary.ExecutablePath -ine $image.FullName){
+                throw 'Typed probe cannot compare to the installed ordinary browser'
+            }
         }
         # Do not intentionally launch a potentially overridden/unfenced image.
         $evidence.status='typed-environment-override'
-        foreach($v in 'WEBVIEW2_BROWSER_EXECUTABLE_FOLDER','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_RELEASE_CHANNEL_PREFERENCE'){
-            if([Environment]::GetEnvironmentVariable($v,'Process')){throw 'Unexpected WebView2 resource override'}
-        }
+        Assert-TypedTranslationEnvironment $ProxyOrigin
         $evidence.status='typed-registry-override'
         foreach($hive in 'HKCU:\','HKLM:\'){
             foreach($policyRoot in 'SOFTWARE\Policies','SOFTWARE\WOW6432Node\Policies'){
-                if(Test-Path -LiteralPath ($hive+$policyRoot+'\Microsoft\Edge\WebView2\BrowserExecutableFolder')){
-                    throw 'Unexpected WebView2 browser executable policy'
+                foreach($key in 'BrowserExecutableFolder','UserDataFolder','ReleaseChannelPreference','ChannelSearchKind',
+                    'ReleaseChannels','AdditionalBrowserArguments'){
+                    if(Test-Path -LiteralPath ($hive+$policyRoot+'\Microsoft\Edge\WebView2\'+$key)){
+                        throw 'Unexpected WebView2 environment policy'
+                    }
                 }
             }
         }
@@ -114,7 +156,7 @@ function Invoke-TypedTranslationProbe($Broker,[string]$Root,[string]$RuntimeImag
         }
         $evidence.status='typed-record-invalid'
         $line=[IO.File]::ReadAllText($stdout).Trim()
-        $record=[regex]::Match($line,'\ATYPED_CONTEXT ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{64}) (m[01]s[01]e[01]k[01]u[012]) (m[01]s[01]e[01]k[01]u[012]|failed) (m[01]s[01]e[01]k[01]u[012]|failed)\z')
+        $record=[regex]::Match($line,'\ATYPED_CONTEXT ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{64}) (m[01]s[01]e[01]k[01]u[012]) (m[01]s[01]e[01]k[01]u[012]|failed-(?:navigation|document|focus|input|selection|menu)) (m[01]s[01]e[01]k[01]u[012]|failed-(?:navigation|document|focus|input|selection|menu))\z')
         if(!$record.Success -or $record.Groups[1].Value -cne $version -or $record.Groups[2].Value -cne $hash){
             $evidence.status='typed-record-invalid'
             throw 'Typed context evidence is not attested'
@@ -143,7 +185,7 @@ function Invoke-TypedTranslationProbe($Broker,[string]$Root,[string]$RuntimeImag
             }
         }finally{
             if($origin){$origin.Dispose()}
-            Write-TranslationBrokerRecord (Join-Path $Broker.result 'typed-context-result.json') $evidence
+            Write-TranslationBrokerRecord (Join-Path $Broker.result $EvidenceLeaf) $evidence
         }
     }
 }
