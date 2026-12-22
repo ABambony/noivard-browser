@@ -23,7 +23,10 @@ Import-SmokeMediumBrowser
 $installedFixture=$null
 Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs'),(Join-Path $PSScriptRoot 'browser-import-fixture.cs'),
     (Join-Path $PSScriptRoot 'omnibox-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-origin.cs')
-$s=[PageToolsOrigin]::new();$trip=[ImportTripwire]::new($true)
+$guardNonce=if($TranslationBroker){[string]$TranslationBroker.nonce}else{[guid]::NewGuid().ToString('N')}
+$guardPath="/translation-guard-$guardNonce"
+$guardProofPath="/translation-guard-proof-$guardNonce"
+$s=[PageToolsOrigin]::new($guardNonce);$trip=[ImportTripwire]::new($true)
 $p=$null;$provider=$null;$guard=$null;$loopbackProbe=$null;$runtimeProcess=$null;$ordinaryRuntimeProcess=$null;$firewallName=$null;$fenceAuthorized=$false;$saved=@{}
 $positiveParentId=0;$positiveStart=$null
 $t=[char]9;$n=[char]10;$utf8=[Text.UTF8Encoding]::new($false)
@@ -84,6 +87,40 @@ function Assert-ArmedLoopbackLive {
 function New-Browser([string[]]$options) {
     Start-VerifiedMediumBrowser -Executable $exe -Arguments $options -Installed:$InstalledDisposableRunner `
         -ExpectedExeSha256 $ExpectedExeSha256
+}
+function Invoke-TranslationFencedCanary([switch]$Fenced) {
+    if(!$fenceAuthorized){throw 'Reserved HTTPS canary cannot launch before the egress fence'}
+    $url=if($Fenced){'https://noivard-translation-fenced-proxy.test/'}else{'https://noivard-translation-proxy.test/'}
+    $counter=if($Fenced){{ $trip.TranslationFencedCanaries }}else{{ $trip.TranslationCanaries }}
+    Set-TranslationNativeStage 'armed-loopback-launch'
+    if((& $counter) -ne 0){throw 'Unexpected reserved CONNECT before its own fenced launch'}
+    # Script scope allows the outer finally to close this exact child even on exception.
+    $script:loopbackProbe=New-Browser @('--private','--new-window',$url)
+    Set-TranslationNativeStage 'armed-loopback-frame'
+    $probeFrame=Await {
+        Assert-ArmedLoopbackLive
+        $h=[PageToolsFixture]::ReadyBrowserFrame($loopbackProbe.Id)
+        if($h -ne [IntPtr]::Zero){$h}
+    } 'visible enabled frame of the exact fenced loopback process'
+    Set-TranslationNativeStage 'armed-loopback-connect'
+    $null=Await {
+        Assert-ArmedLoopbackLive
+        (& $counter) -gt 0
+    } 'fresh distinct reserved loopback CONNECT under the active egress block'
+    Set-TranslationNativeStage 'armed-loopback-runtime'
+    $armedRuntime=Get-TranslationPrivateRuntime $privateWeb
+    if(!$armedRuntime -or $armedRuntime.ProcessId -ne $runtimeProcess.Id -or
+       $armedRuntime.CreationDate -ne $runtime.CreationDate -or $armedRuntime.ExecutablePath -cne $runtimeImage){
+        throw 'The attested private runtime changed during the fenced loopback check'
+    }
+    Assert-ArmedLoopbackLive
+    Set-TranslationNativeStage 'armed-loopback-close-post'
+    [PageToolsFixture]::CloseBrowserFrame($loopbackProbe.Id,$probeFrame)
+    Set-TranslationNativeStage 'armed-loopback-close-wait'
+    if(!$loopbackProbe.WaitForExit(12000)){throw 'Synthetic fenced loopback browser did not close'}
+    Set-TranslationNativeStage 'armed-loopback-close-exit-code'
+    if($loopbackProbe.ExitCode -ne 0){throw 'Synthetic fenced loopback browser did not close cleanly'}
+    $loopbackProbe.Dispose();$script:loopbackProbe=$null
 }
 function Modal {
     Await {
@@ -297,6 +334,18 @@ try{
         }
         $client=[Net.WebClient]::new();$client.Proxy=$null
         try{
+            try{
+                $null=$client.DownloadString($s.Url+$guardProofPath)
+                throw 'Local guard was falsely witnessed before the page load'
+            }catch [Net.WebException]{
+                if(!$_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404){throw}
+            }
+            $guardHtml=$client.DownloadString($s.Url+$guardPath)
+            if(!$guardHtml.Contains('<title>Probe-Translation-Guard</title>') -or
+               $guardHtml -match '(?i)(?:<script|<iframe|https?://)' -or $s.Loads($guardPath) -ne 1 -or
+               $client.DownloadString($s.Url+$guardProofPath) -cne "NOIVARD-translation-guard-ready-$guardNonce"){
+                throw 'Local-only nonce guard proof was not exact'
+            }
             $fixture=$client.DownloadString("$($s.Url)/translate")
             foreach($term in 'Ordinary selected thyme','Neighbor Cedar','Editable Amber','Hidden Rowan'){
                 if(!$fixture.Contains($term)){throw 'Missing a synthetic selection control'}
@@ -391,16 +440,19 @@ try{
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--disable-background-networking --disable-component-update --proxy-server='+$trip.Url+
         ' --proxy-bypass-list=127.0.0.1;localhost --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"'
     if($InstalledDisposableRunner){
-        # This is a reserved test name, not a service. Keep this verified private
-        # browser alive so the later child uses the same PrivateWeb runtime.
+        # Bootstrap the persistent private runtime on literal loopback only.
+        # Its exact one-time nonce document is witnessed before asking for the
+        # program-only rule. Neither reserved HTTPS navigation starts yet.
         $privateWeb=Join-Path $profile 'PrivateWeb'
-        Set-TranslationNativeStage 'canary-launch'
-        $guard=New-Browser @('--private','--new-window','https://noivard-translation-proxy.test/')
-        Set-TranslationNativeStage 'canary-connect'
-        $null=Await {
-            if($guard.HasExited){Set-TranslationNativeStage 'guard-exited';throw 'Private canary exited before CONNECT'}
-            $trip.TranslationCanaries -gt 0
-        } 'reserved private HTTPS CONNECT through the closed local proxy'
+        Set-TranslationNativeStage 'guard-local-launch'
+        $guard=New-Browser @('--private','--new-window',($s.Url+$guardPath))
+        Set-TranslationNativeStage 'guard-local-load'
+        $guardFrame=Await {
+            if($guard.HasExited){Set-TranslationNativeStage 'guard-exited';throw 'Local private guard exited before load'}
+            $frame=[PageToolsFixture]::ReadyBrowserFrame($guard.Id)
+            if($frame -ne [IntPtr]::Zero -and [ServiceSmoke]::Title($frame) -ceq 'NOIVARD • Приватно' -and
+               $s.Loads($guardPath) -eq 1){$frame}
+        } 'exact private guard frame and single nonce loopback document'
         Set-TranslationNativeStage 'runtime-discovery'
         $runtime=Await {
             if($guard.HasExited){Set-TranslationNativeStage 'guard-exited';throw 'Private canary exited before runtime discovery'}
@@ -409,7 +461,10 @@ try{
         $runtimeProcess=Get-Process -Id $runtime.ProcessId -ErrorAction Stop
         $null=$runtimeProcess.Handle # retain this specific process, not a later recycled PID
         $runtimeImage=$runtime.ExecutablePath
-        if(!$runtimeImage -or $guard.HasExited -or $runtimeProcess.HasExited){throw 'Private proxy guard exited before egress certification'}
+        if(!$runtimeImage -or $guard.HasExited -or $runtimeProcess.HasExited -or
+           [PageToolsFixture]::ReadyBrowserFrame($guard.Id) -ne $guardFrame -or $s.Loads($guardPath) -ne 1){
+            throw 'Local private guard or runtime changed before egress certification'
+        }
         Set-TranslationNativeStage 'arm-permit'
         if($TranslationBroker){
             Request-TranslationFence $TranslationBroker arm $guard $runtime $runtimeProcess $privateWeb
@@ -421,37 +476,11 @@ try{
         if(!$trip.ArmPreOrdinaryDiagnostics($runtimeImage,$runtimeProcess.Id,$runtimeProcess.Handle)){
             throw 'Could not pin private runtime identity for preordinary proxy attribution'
         }
-        # The post-arm probe has a distinct reserved hostname and counter:
-        # a delayed CONNECT from the original guard cannot satisfy it.
-        Set-TranslationNativeStage 'armed-loopback-launch'
-        if($trip.TranslationFencedCanaries -ne 0){throw 'Unexpected fenced canary before launch'}
-        $loopbackProbe=New-Browser @('--private','--new-window','https://noivard-translation-fenced-proxy.test/')
-        Set-TranslationNativeStage 'armed-loopback-frame'
-        $probeFrame=Await {
-            Assert-ArmedLoopbackLive
-            $h=[PageToolsFixture]::ReadyBrowserFrame($loopbackProbe.Id)
-            if($h -ne [IntPtr]::Zero){$h}
-        } 'visible enabled frame of the exact fenced loopback process'
-        Set-TranslationNativeStage 'armed-loopback-connect'
-        $null=Await {
-            Assert-ArmedLoopbackLive
-            $trip.TranslationFencedCanaries -gt 0
-        } 'fresh distinct reserved loopback CONNECT under the active egress block'
-        Set-TranslationNativeStage 'armed-loopback-runtime'
-        $armedRuntime=Get-TranslationPrivateRuntime $privateWeb
-        if(!$armedRuntime -or $armedRuntime.ProcessId -ne $runtimeProcess.Id -or
-           $armedRuntime.CreationDate -ne $runtime.CreationDate -or $armedRuntime.ExecutablePath -cne $runtimeImage){
-            throw 'The attested private runtime changed during the fenced loopback check'
-        }
-        Assert-ArmedLoopbackLive
-        Set-TranslationNativeStage 'armed-loopback-close-post'
-        [PageToolsFixture]::CloseBrowserFrame($loopbackProbe.Id,$probeFrame)
-        Set-TranslationNativeStage 'armed-loopback-close-wait'
-        if(!$loopbackProbe.WaitForExit(12000)){throw 'Synthetic fenced loopback browser did not close'}
-        Set-TranslationNativeStage 'armed-loopback-close-exit-code'
-        if($loopbackProbe.ExitCode -ne 0){throw 'Synthetic fenced loopback browser did not close cleanly'}
-        $loopbackProbe.Dispose();$loopbackProbe=$null
-        Write-Host 'Verified Medium private fixture, fresh reserved loopback CONNECT and active program-only WebView2 egress block'
+        # Both reserved names retain different counters and fresh window proof.
+        # Only this independently armed stage may navigate either HTTPS canary.
+        Invoke-TranslationFencedCanary
+        Invoke-TranslationFencedCanary -Fenced
+        Write-Host 'Verified nonce loopback guard and two fresh reserved CONNECTs under the active WebView2 image fence'
     }
     $ordinarySettled=$false
     $drained=Read-TranslationProbe ([ref]$ordinarySettled)

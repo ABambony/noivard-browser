@@ -45,6 +45,26 @@ function Assert-TranslationProcessOwner($Record,[string]$Sid) {
     if($owner.ReturnValue -ne 0 -or $owner.Sid -cne $Sid){throw 'Translation broker process is not owned by the disposable standard SID'}
 }
 
+function Read-TranslationGuardLocalProof([int]$Port,[string]$Nonce) {
+    # Numeric loopback, once-nonce server receipt only; no redirects, proxy,
+    # default credentials, cookies, or potentially unbounded response body.
+    $handler=[Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect=$false
+    $handler.UseProxy=$false
+    $handler.UseCookies=$false
+    $handler.UseDefaultCredentials=$false
+    $client=[Net.Http.HttpClient]::new($handler)
+    try{
+        $client.Timeout=[TimeSpan]::FromSeconds(3)
+        $client.MaxResponseContentBufferSize=512
+        $url="http://127.0.0.1:${Port}/translation-guard-proof-$Nonce"
+        return $client.GetStringAsync($url).GetAwaiter().GetResult() -ceq "NOIVARD-translation-guard-ready-$Nonce"
+    }catch{
+        return $false
+    }finally{
+        $client.Dispose()
+    }
+}
 function Inspect-TranslationRequest($Request,[string]$Phase) {
     if(!$Request -or $Request.Count -ne 7 -or $Request.nonce -isnot [string] -or $Request.nonce -cne $nonce -or
        $Request.phase -isnot [string] -or $Request.phase -cne $Phase -or $Request.privateWeb -isnot [string] -or
@@ -85,10 +105,16 @@ function Inspect-TranslationRequest($Request,[string]$Phase) {
     }
     $guard=Get-CimInstance Win32_Process -Filter "ProcessId=$($Request.guardPid)"
     Assert-TranslationProcessOwner $guard $sid
+    # StartStandard quotes every argv token. Match the entire command rather
+    # than accepting a localhost-looking substring or extra URL/flags.
+    $guardArgv='\A"(?i:'+ [regex]::Escape($installed) +')" "--private" "--new-window" "http://127\.0\.0\.1:(?<port>[1-9][0-9]{0,4})/translation-guard-'+$nonce+'"\z'
+    $localGuard=[regex]::Match([string]$guard.CommandLine,$guardArgv)
     if($guard.ParentProcessId -ne $child.Id -or $guard.ExecutablePath -ine $installed -or
-       $guard.CommandLine -notmatch '(?:^|\s)"?--private"?(?:\s|$)' -or
-       $guard.CommandLine -notmatch '(?:^|\s)"?https://noivard-translation-proxy\.test/"?(?:\s|$)'){
-        throw 'Translation broker did not find the exact live private canary launched by its worker'
+       !$localGuard.Success -or [int]$localGuard.Groups['port'].Value -gt 65535){
+        throw 'Translation broker did not find the exact live private loopback guard launched by its worker'
+    }
+    if(!(Read-TranslationGuardLocalProof ([int]$localGuard.Groups['port'].Value) $nonce)){
+        throw 'Translation broker could not independently witness the one-time inert loopback guard load'
     }
     $runtime=Get-TranslationPrivateRuntime $privateWeb
     Assert-TranslationProcessOwner $runtime $sid
@@ -209,7 +235,7 @@ try{
         $defaultPattern='\A(?:default|provider)-consent-button-(?:modal|layout-cancel|layout-copy|layout-open|layout-preview|layout-heading|layout-warning|dm-positive|dm-other|focus-unavailable|focus-positive|focus-other|dm-unknown-no-style|modifiers)\z'
         if($where -ceq 'native' -and $complete.detail -is [string] -and ($complete.detail -cmatch $vetoPattern -or $complete.detail -cmatch $defaultPattern -or
             $complete.detail -cmatch ('\A(?:'+$proxyStages+')-net-'+$proxyCounters+'\z') -or $complete.detail -cin @(
-            'bootstrap','installed-profile','fixture-seed','canary-launch','canary-connect','runtime-discovery',
+            'bootstrap','installed-profile','fixture-seed','guard-local-launch','guard-local-load','runtime-discovery',
             'guard-exited','arm-permit','armed-loopback-launch','armed-loopback-frame','armed-loopback-connect',
             'armed-loopback-probe-exit','armed-loopback-guard-exit','armed-loopback-runtime',
             'armed-loopback-close-post','armed-loopback-close-wait','armed-loopback-close-exit-code',

@@ -12,12 +12,21 @@ public sealed class PageToolsOrigin : IDisposable {
     readonly ManualResetEventSlim flip=new ManualResetEventSlim(false);
     readonly object gate=new object();
     readonly Dictionary<string,int> docs=new Dictionary<string,int>();
+    readonly string guardPath,guardProofPath,guardProofBody;
     volatile bool ending;
     int changed, duplex;
     public string Url {get; private set;}
     public bool Changed {get{return Volatile.Read(ref changed)>0;}}
     public bool ListeningForFlip {get{return Volatile.Read(ref duplex)>0;}}
-    public PageToolsOrigin() {
+    public PageToolsOrigin() : this(null) {}
+    public PageToolsOrigin(string guardNonce) {
+        if(guardNonce!=null){
+            if(!System.Text.RegularExpressions.Regex.IsMatch(guardNonce,@"\A[0-9a-f]{32}\z"))
+                throw new ArgumentException("Invalid synthetic translation guard nonce");
+            guardPath="/translation-guard-"+guardNonce;
+            guardProofPath="/translation-guard-proof-"+guardNonce;
+            guardProofBody="NOIVARD-translation-guard-ready-"+guardNonce;
+        }
         listener.Start();
         Url="http://127.0.0.1:"+((IPEndPoint)listener.LocalEndpoint).Port;
         accept=new Thread(Loop);accept.IsBackground=true;accept.Start();
@@ -56,6 +65,18 @@ public sealed class PageToolsOrigin : IDisposable {
                     if(header.Equals("Sec-Fetch-Dest: iframe",StringComparison.OrdinalIgnoreCase))iframe=true;
                 }
                 string path=request[1];
+                if(guardPath!=null && path==guardPath){
+                    // The pre-fence browser has exactly one inert local document:
+                    // no redirects, network subresources, scripts or user text.
+                    Reply(s,"200 OK","<!doctype html><meta charset=utf-8><title>Probe-Translation-Guard</title><link rel=icon href='data:,'><p>Local test fixture.</p>");
+                    lock(gate){int n;docs.TryGetValue(path,out n);docs[path]=n+1;}
+                    return;
+                }
+                if(guardProofPath!=null && path==guardProofPath){
+                    bool ready=Loads(guardPath)==1;
+                    Reply(s,ready ? "200 OK" : "404 Not Found",ready ? guardProofBody : "");
+                    return;
+                }
                 if(path=="/translate-frame-shell"){
                     Reply(s,"200 OK","<!doctype html><style>body{margin:0}iframe{display:block;border:0;width:100vw;height:100vh}</style><iframe src='/translate-frame-same'></iframe>");
                     return;
