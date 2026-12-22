@@ -69,7 +69,7 @@ public static class PageToolsFixture {
     static bool VerifiedPopup(IntPtr owner,int pid,IntPtr popup) {
         return PopupWindowIdentity(owner,pid,popup)=="verified";
     }
-    public static string PagePopupIdentity(IntPtr owner,int pid,IntPtr popup) {
+    public static string PagePopupIdentity(IntPtr owner,int pid,IntPtr popup,bool reportDiagnostic=false) {
         var identity=PopupWindowIdentity(owner,pid,popup);
         if(identity!="verified")return identity;
         // Read only this top-level native caption, never remote controls or item text.
@@ -81,7 +81,12 @@ public static class PageToolsFixture {
         switch(caption.ToString()) {
             case "NOIVARD — Меню: Перевести выделенное…": return "translation";
             case "NOIVARD — Меню": return "generic";
-            default: return "caption-other";
+            default:
+                // Captions with one of these exact fixture-only veto codes
+                // are still generic menus and never activate any command.
+                var veto=System.Text.RegularExpressions.Regex.Match(caption.ToString(),
+                    @"\ANOIVARD — Меню \[fixture:(foreground|tab-missing|ticket-not-live|ticket-busy|ticket-crashed|ticket-controller|ticket-suspend-pending|ticket-suspend-interface|ticket-suspend-query|ticket-asleep|ticket-document|ticket-source|ticket-source-mismatch|ticket-url|request-document|document-mismatch|sender-mismatch|target-query|target-missing|kind-query|editable-query|main-query|selection-query|kind-page|kind-image|kind-audio|kind-video|kind-unknown|editable|not-main|no-native-selection|uri-query|uri-invalid|uri-mismatch)\]\z");
+                return veto.Success ? (reportDiagnostic ? "native-"+veto.Groups[1].Value : "generic") : "caption-other";
         }
     }
     public static bool IsTranslationMenu(IntPtr owner,int pid,IntPtr popup) {

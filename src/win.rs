@@ -3499,15 +3499,28 @@ impl Frame {
                             y: area.t + request.location[1],
                         };
                         ClientToScreen(self.h, &mut pos);
-                        let ticket = if !a.private && GetForegroundWindow() == self.h {
-                            a.tabs.iter().find(|t| t.id == id)
-                                .and_then(|t| self.web.find_ticket(t))
-                                .filter(|ticket| request.document == Some(ticket.generation)
-                                    && self.web.owns_context_sender(id, request.sender)
-                                    && request.translation_origin().as_ref() == Some(&ticket.url))
-                        } else {
-                            None
-                        };
+                        let tab = a.tabs.iter().find(|t| t.id == id);
+                        let checked = (|| {
+                            if a.private { return Err("private"); }
+                            if GetForegroundWindow() != self.h { return Err("foreground"); }
+                            let ticket = self.web.find_ticket_checked(tab.ok_or("tab-missing")?)?;
+                            let requested = request.document.ok_or("request-document")?;
+                            if requested != ticket.generation { return Err("document-mismatch"); }
+                            if !self.web.owns_context_sender(id, request.sender) { return Err("sender-mismatch"); }
+                            if request.translation_origin()? != ticket.url { return Err("uri-mismatch"); }
+                            Ok(ticket)
+                        })();
+                        // Expose only a fixed first-veto code, in the disposable
+                        // native fixture and for its exact non-private document.
+                        let diagnostic = checked.as_ref().err().copied().filter(|_| {
+                            !a.private
+                                && std::env::var_os("NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS").is_some_and(|v| v == "1")
+                                && tab.and_then(|t| t.link.url.strip_prefix("http://127.0.0.1:"))
+                                    .and_then(|tail| tail.strip_suffix("/translate"))
+                                    .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                                        && port.parse::<u16>().is_ok_and(|p| p > 0))
+                        });
+                        let ticket = checked.ok();
                         let cmd = if ticket.is_some() {
                             // Keep the browser command distinct from WebView2 IDs
                             // and reachable via Home/Enter.
@@ -3517,7 +3530,7 @@ impl Frame {
                             entries.extend(request.entries.iter().cloned());
                             popup::tree(self.h, &entries, pos)
                         } else {
-                            popup::tree(self.h, &request.entries, pos)
+                            popup::context_tree(self.h, &request.entries, pos, diagnostic)
                         };
                         if cmd == translate_native::COMMAND {
                             let selected = ticket.filter(|t| {

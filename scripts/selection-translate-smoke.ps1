@@ -154,8 +154,10 @@ function Preview-Selection([string]$name,[string]$phase) {
         }
         Click-FixturePage .36 .16 $true
         $popup=Menu
-        $identity=[PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup)
+        $identity=[PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup,$true)
         if($identity -ceq 'translation'){break}
+        $veto=$null
+        if($identity.StartsWith('native-')){$veto=$identity;$identity='generic'}
         if($identity -cne 'generic'){
             Set-TranslationNativeStage "$phase-menu-$identity"
             throw 'Could not verify the native fixture popup and its exact caption'
@@ -168,7 +170,8 @@ function Preview-Selection([string]$name,[string]$phase) {
         Menu-Gone
         $witness=Context-Witness $sequence
         if($attempt -eq 1){
-            if($witness -ceq 'ready'){Set-TranslationNativeStage "$phase-context-native-ineligible"}
+            if($witness -ceq 'ready' -and $veto){Set-TranslationNativeStage "$phase-context-$veto"}
+            elseif($witness -ceq 'ready'){Set-TranslationNativeStage "$phase-context-native-ineligible"}
             else{Set-TranslationNativeStage "$phase-context-$witness"}
             throw 'The native context did not offer the first translation command'
         }
@@ -279,7 +282,9 @@ try{
     foreach($key in 11,12,27,29,39,49,50){$seed+="O$t$key$t"+'0'}
     $seed+="T$($t)Local article$t$($s.Url)/translate"
     [IO.File]::WriteAllText($file,($seed -join $n)+$n,$utf8)
-    foreach($k in 'LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'){$saved[$k]=[Environment]::GetEnvironmentVariable($k,'Process')}
+    foreach($k in 'LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS',
+        'NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS'){$saved[$k]=[Environment]::GetEnvironmentVariable($k,'Process')}
+    $env:NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS=$null
     if(!$InstalledDisposableRunner){$env:LOCALAPPDATA=$root}
     $env:WEBVIEW2_USER_DATA_FOLDER=$null
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--disable-background-networking --disable-component-update --proxy-server='+$trip.Url+
@@ -345,7 +350,9 @@ try{
         Write-Host 'Verified Medium private fixture, fresh reserved loopback CONNECT and active program-only WebView2 egress block'
     }
     Set-TranslationNativeStage 'ordinary-launch'
+    if($InstalledDisposableRunner){$env:NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS='1'}
     $p=New-Browser @()
+    $env:NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS=$null
     $owner=Await {
         $h=[PageToolsFixture]::ReadyBrowserFrame($p.Id)
         if($h -ne [IntPtr]::Zero){$h}

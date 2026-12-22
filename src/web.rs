@@ -1118,19 +1118,25 @@ impl Engine {
         self.pages.get(&ticket.tab).is_some_and(|p|p.find_controller==ticket.controller)
     }
     pub(crate) unsafe fn find_ticket(&self,t:&Tab) -> Option<page_find::Ticket> {
-        if !t.live || t.busy || t.crashed {return None}
-        let p=self.pages.get(&t.id)?;
+        self.find_ticket_checked(t).ok()
+    }
+    pub(crate) unsafe fn find_ticket_checked(&self,t:&Tab) -> Result<page_find::Ticket, &'static str> {
+        if !t.live { return Err("ticket-not-live"); }
+        if t.busy { return Err("ticket-busy"); }
+        if t.crashed { return Err("ticket-crashed"); }
+        let p=self.pages.get(&t.id).ok_or("ticket-controller")?;
         let mut asleep = 1i32;
         // Without a positive IsSuspended query, never execute against this
         // controller: ExecuteScript should not wake a sleeping tab.
-        if p.suspend_pending.get() || p.suspend==0
-            || call!(p.suspend,70,*mut i32=>&mut asleep)<0 || asleep!=0 {
-            return None;
-        }
-        let generation=find_document(t.id)?;
-        let url=self.current_source(t.id)?;
-        if url!=t.link.url || tab_migration::checked_url(&url).is_none() {return None}
-        Some(page_find::Ticket{tab:t.id,controller:p.find_controller,generation,url})
+        if p.suspend_pending.get() { return Err("ticket-suspend-pending"); }
+        if p.suspend==0 { return Err("ticket-suspend-interface"); }
+        if call!(p.suspend,70,*mut i32=>&mut asleep)<0 { return Err("ticket-suspend-query"); }
+        if asleep!=0 { return Err("ticket-asleep"); }
+        let generation=find_document(t.id).ok_or("ticket-document")?;
+        let url=self.current_source(t.id).ok_or("ticket-source")?;
+        if url!=t.link.url { return Err("ticket-source-mismatch"); }
+        if tab_migration::checked_url(&url).is_none() { return Err("ticket-url"); }
+        Ok(page_find::Ticket{tab:t.id,controller:p.find_controller,generation,url})
     }
     pub(crate) unsafe fn find_valid(&self,ticket:&page_find::Ticket,a:&App)->bool {
         !a.private && a.tabs.iter().find(|t|t.id==ticket.tab)

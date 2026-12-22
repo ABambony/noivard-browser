@@ -182,6 +182,9 @@ public static class SmokeMediumBrowser {
             string value=Environment.GetEnvironmentVariable(name);
             if(!String.IsNullOrEmpty(value))items.Add(name,value);
         }
+        // Forward only this literal switch, never an arbitrary diagnostics value.
+        if(Environment.GetEnvironmentVariable("NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS")=="1")
+            items.Add("NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS","1");
         var b=new StringBuilder();
         foreach(var item in items)b.Append(item.Key).Append('=').Append(item.Value).Append('\0');
         return b.Append('\0').ToString();

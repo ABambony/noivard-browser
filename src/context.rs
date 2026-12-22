@@ -27,32 +27,52 @@ impl Request {
             call!(self.args,6,i32=>id);
         }
     }
-    // Only the browser's real native context-menu target, not DOM injection.
-    // The untouched menu can be opened repeatedly with no plaintext read.
-    pub unsafe fn translation_origin(&self) -> Option<String> {
-        let target = obj(self.args, 4);
-        if target == 0 {
-            return None;
+    // The native target is read synchronously on its owner STA. No selected
+    // text is read; errors are fixed categories, not COM values or site data.
+    pub unsafe fn translation_origin(&self) -> Result<String, &'static str> {
+        let mut target = 0;
+        if call!(self.args,4,*mut H=>&mut target) < 0 {
+            dropref(target);
+            return Err("target-query");
         }
-        let origin = if translation_allowed(target) {
-            let url = strval(target, 6); // ICoreWebView2ContextMenuTarget::PageUri
-            web(&url).then_some(url)
-        } else {
-            None
-        };
+        if target == 0 {
+            return Err("target-missing");
+        }
+        let origin = (|| {
+            translation_allowed(target)?;
+            let mut value = 0;
+            let hr = call!(target,6,*mut H=>&mut value); // PageUri
+            let url = if hr >= 0 { readw(value as _) } else { String::new() };
+            if value != 0 {
+                CoTaskMemFree(value);
+            }
+            if hr < 0 { return Err("uri-query"); }
+            web(&url).then_some(url).ok_or("uri-invalid")
+        })();
         dropref(target);
         origin
     }
-
 }
-// Check each HRESULT; a failed IsEditable getter must not look like false.
-unsafe fn translation_allowed(target: H) -> bool {
+// A failed getter must never look like a safe false/true value.
+unsafe fn translation_allowed(target: H) -> Result<(), &'static str> {
     let (mut kind, mut editable, mut main, mut selected) = (-1i32, 1i32, 0i32, 0i32);
-    call!(target,3,*mut i32=>&mut kind) >= 0
-        && call!(target,4,*mut i32=>&mut editable) >= 0
-        && call!(target,5,*mut i32=>&mut main) >= 0
-        && call!(target,14,*mut i32=>&mut selected) >= 0
-        && crate::translate::allow_context(kind, editable != 0, main != 0, selected != 0)
+    if call!(target,3,*mut i32=>&mut kind) < 0 { return Err("kind-query"); }
+    if call!(target,4,*mut i32=>&mut editable) < 0 { return Err("editable-query"); }
+    if call!(target,5,*mut i32=>&mut main) < 0 { return Err("main-query"); }
+    if call!(target,14,*mut i32=>&mut selected) < 0 { return Err("selection-query"); }
+    if crate::translate::allow_context(kind, editable != 0, main != 0, selected != 0) {
+        return Ok(());
+    }
+    Err(match kind {
+        0 => "kind-page",
+        1 => "kind-image",
+        3 => "kind-audio",
+        4 => "kind-video",
+        2 if editable != 0 => "editable",
+        2 if main == 0 => "not-main",
+        2 => "no-native-selection",
+        _ => "kind-unknown",
+    })
 }
 // Keep the shell language consistent on an English Windows installation.
 // Dynamic labels and commands we don't recognise retain the engine's text.

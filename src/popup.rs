@@ -695,6 +695,9 @@ pub(super) unsafe fn show(owner: H, items: &[&str], selected: Option<usize>, at:
     run(owner, entries, selected, at)
 }
 pub(super) unsafe fn tree(owner: H, items: &[Entry], at: Point) -> i32 {
+    context_tree(owner, items, at, None)
+}
+pub(super) unsafe fn context_tree(owner: H, items: &[Entry], at: Point, diagnostic: Option<&str>) -> i32 {
     let mut stack = vec![items];
     while let Some(&items) = stack.last() {
         let offset = usize::from(stack.len() > 1);
@@ -703,7 +706,7 @@ pub(super) unsafe fn tree(owner: H, items: &[Entry], at: Point) -> i32 {
             rows.push(Entry::new("Назад", -1));
         }
         rows.extend_from_slice(items);
-        let i = run(owner, rows, None, at);
+        let i = run_mode_named(owner, rows, None, at, None, false, diagnostic.filter(|_| offset == 0));
         if i < 0 {
             break;
         }
@@ -844,6 +847,17 @@ unsafe fn run_mode(
     file_anchor: Option<Rect>,
     centered: bool,
 ) -> i32 {
+    run_mode_named(owner, items, selected, at, file_anchor, centered, None)
+}
+unsafe fn run_mode_named(
+    owner: H,
+    items: Vec<Entry>,
+    selected: Option<usize>,
+    at: Point,
+    file_anchor: Option<Rect>,
+    centered: bool,
+    diagnostic: Option<&str>,
+) -> i32 {
     if !items.iter().any(|v| v.enabled) {
         return -1;
     }
@@ -968,13 +982,14 @@ unsafe fn run_mode(
     p.keep_visible();
     // Give the native window a useful accessible name only when the
     // browser-owned translation command is its first enabled action.
+    let diagnostic_caption = diagnostic.map(|code| format!("NOIVARD — Меню [fixture:{code}]"));
     let caption = if p.items.first().is_some_and(|row|
         row.enabled && row.children.is_empty() && row.name == "browser:translate"
             && row.command == translate_native::COMMAND
     ) {
         "NOIVARD — Меню: Перевести выделенное…"
     } else {
-        "NOIVARD — Меню"
+        diagnostic_caption.as_deref().unwrap_or("NOIVARD — Меню")
     };
     let h = CreateWindowExW(
         0x08080080,

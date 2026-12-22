@@ -406,6 +406,55 @@ public static class ServiceSmoke {
             throw new Exception("No exposed area of the intended WebView");
         } finally {if(before!=IntPtr.Zero)SetThreadDpiAwarenessContext(before);}
     }
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
+    static IntPtr InitialWebProbe(IntPtr owner,int pid) {
+        if(!IsFixtureBrowserFrame(owner,pid) || GetForegroundWindow()!=owner)return IntPtr.Zero;
+        var live=Child(owner,"Static","NOIVARD Web");
+        return live!=IntPtr.Zero && IsWindowEnabled(live) ? live : IntPtr.Zero;
+    }
+    public static void ClickInitialWebProbe(IntPtr owner,int pid) {
+        var dpi=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var live=InitialWebProbe(owner,pid); Rect r;
+            if(live==IntPtr.Zero || !GetWindowRect(live,out r) || r.R<=r.L || r.B<=r.T)
+                throw new Exception("No exact visible interactive initial WebView");
+            foreach(int eighth in new int[]{4,2,6,1,7}) {
+                var p=new Point{X=r.L+((r.R-r.L)*eighth)/8,Y=(r.T+r.B)/2};
+                var hit=WindowFromPoint(p);
+                // The bare STATIC wrapper is not the actual WebView input target.
+                if(hit==IntPtr.Zero || hit==live || !IsChild(live,hit))continue;
+                Point cursor;
+                if(!SetCursorPos(p.X,p.Y) || !GetCursorPos(out cursor) || cursor.X!=p.X || cursor.Y!=p.Y ||
+                   InitialWebProbe(owner,pid)!=live || WindowFromPoint(p)!=hit)
+                    throw new Exception("Initial WebView click target changed before input");
+                mouse_event(2,0,0,0,UIntPtr.Zero);
+                try { System.Threading.Thread.Sleep(35); }
+                finally { mouse_event(4,0,0,0,UIntPtr.Zero); }
+                return;
+            }
+            throw new Exception("No exposed renderer child for initial WebView click");
+        } finally { if(dpi!=IntPtr.Zero)SetThreadDpiAwarenessContext(dpi); }
+    }
+    public static bool InitialWebProbeHasInput(IntPtr owner,int pid) {
+        var live=InitialWebProbe(owner,pid);
+        var queue=new GuiThreadInfo{size=Marshal.SizeOf(typeof(GuiThreadInfo))};
+        return live!=IntPtr.Zero && GetGUIThreadInfo(0,ref queue) && queue.focus!=IntPtr.Zero &&
+            (queue.focus==live || IsChild(live,queue.focus));
+    }
+    public static void TypeInitialWebProbe(IntPtr owner,int pid,string value) {
+        if(value!="alpha" && value!="live") throw new ArgumentException("Unknown initial WebView fixture word");
+        foreach(char letter in value) {
+            if(!InitialWebProbeHasInput(owner,pid) || GetAsyncKeyState(0x10)<0 ||
+               GetAsyncKeyState(0x11)<0 || GetAsyncKeyState(0x12)<0 ||
+               GetAsyncKeyState(0x5b)<0 || GetAsyncKeyState(0x5c)<0)
+                throw new Exception("Refusing initial letters outside the verified WebView input");
+            var vk=(byte)(letter-'a'+'A');
+            keybd_event(vk,0,0,UIntPtr.Zero);
+            try { System.Threading.Thread.Sleep(32); }
+            finally { keybd_event(vk,0,2,UIntPtr.Zero); }
+            System.Threading.Thread.Sleep(22);
+        }
+    }
     [StructLayout(LayoutKind.Sequential)]
     struct GuiThreadInfo {
         public int size,flags;

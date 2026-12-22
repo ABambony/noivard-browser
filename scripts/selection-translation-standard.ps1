@@ -187,7 +187,8 @@ try{
         $where=if($complete -and $complete.nonce -ceq $nonce -and $complete.checkpoint -cin 'setup','native'){$complete.checkpoint}else{'unknown'}
         # Only fixed, synthetic checkpoints may cross from the worker into CI.
         $detail='unknown'
-        if($where -ceq 'native' -and $complete.detail -is [string] -and $complete.detail -cin @(
+        $vetoPattern='\A(?:default|provider)-consent-context-native-(?:foreground|tab-missing|ticket-not-live|ticket-busy|ticket-crashed|ticket-controller|ticket-suspend-pending|ticket-suspend-interface|ticket-suspend-query|ticket-asleep|ticket-document|ticket-source|ticket-source-mismatch|ticket-url|request-document|document-mismatch|sender-mismatch|target-query|target-missing|kind-query|editable-query|main-query|selection-query|kind-page|kind-image|kind-audio|kind-video|kind-unknown|editable|not-main|no-native-selection|uri-query|uri-invalid|uri-mismatch)\z'
+        if($where -ceq 'native' -and $complete.detail -is [string] -and ($complete.detail -cmatch $vetoPattern -or $complete.detail -cin @(
             'bootstrap','installed-profile','fixture-seed','canary-launch','canary-connect','runtime-discovery',
             'guard-exited','arm-permit','armed-loopback-launch','armed-loopback-frame','armed-loopback-connect',
             'armed-loopback-probe-exit','armed-loopback-guard-exit','armed-loopback-runtime',
@@ -215,7 +216,7 @@ try{
             'provider-handoff-connect','provider-handoff-clipboard','provider-handoff-close',
             'editable-foreground','editable-select','editable-refusal','private-ready','private-foreground',
             'private-select','private-select-range-count','private-select-collapsed','private-select-mismatch',
-            'private-refusal','profile-isolation','native-proof')){
+            'private-refusal','profile-isolation','native-proof'))){
             $detail=$complete.detail
         }
         throw "Ordinary-user translation did not pass its complete native assertions (exit $workerExit; phase $where; stage $detail)"

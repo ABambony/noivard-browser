@@ -98,11 +98,36 @@ function Invoke-ServiceSmoke([string]$executable,[string]$prefsFile,[string]$www
         'initial-optin-search','initial-optin-save','initial-overlay-page',
         'initial-overlay-input','initial-overlay-open','initial-overlay-search',
         'initial-overlay-escape','initial-overlay-dom',
+        'initial-default-focus','initial-default-click','initial-default-caret',
+        'initial-default-type','initial-default-title','initial-overlay-focus',
+        'initial-overlay-click','initial-overlay-caret','initial-overlay-type',
+        'initial-overlay-title',
         'overlay-input','overlay-click','overlay-open','overlay-layout','overlay-return','overlay-dom',
         'optout-settings','optout-settings-title','optout-settings-card','optout-settings-search','optout-save','optout-promote','optout-return',
         'tab-input','tab-click','tab-open','tab-session','cleanup'
     )][string]$phase) {
         if($env:NOIVARD_SMOKE_DIAGNOSTICS){$env:NOIVARD_SMOKE_PHASE='service-full-'+$phase}
+    }
+    function Type-InitialServicePage([IntPtr]$owner, [ValidateSet('initial-default','initial-overlay')][string]$phase,
+                                     [ValidateSet('alpha','live')][string]$value) {
+        Set-FullDownloadsStage "$phase-focus"
+        Focus-InitialServiceFrame $owner
+        $empty=WaitOwnerTitle $owner 'Surface-*- — NOIVARD'
+        $pageId=[regex]::Match($empty,'\ASurface-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})- — NOIVARD\z')
+        if(!$pageId.Success){throw 'Initial synthetic page did not publish its exact nonce'}
+        $nonce=$pageId.Groups[1].Value
+        Set-FullDownloadsStage "$phase-click"
+        [ServiceSmoke]::ClickInitialWebProbe($owner,$page.Id)
+        Set-FullDownloadsStage "$phase-caret"
+        $ready="Surface-$nonce-pointer-ready — NOIVARD"
+        $null=Wait-ServiceState {
+            [ServiceSmoke]::InitialWebProbeHasInput($owner,$page.Id) -and
+                [ServiceSmoke]::Title($owner) -ceq $ready
+        } 'actual trusted click and native input focus in the same live document'
+        Set-FullDownloadsStage "$phase-type"
+        [ServiceSmoke]::TypeInitialWebProbe($owner,$page.Id,$value)
+        Set-FullDownloadsStage "$phase-title"
+        WaitOwnerTitle $owner "Surface-$nonce-$value — NOIVARD"
     }
     $cardClass='NOIVARDServiceWindow'
     try {
@@ -114,6 +139,11 @@ function Invoke-ServiceSmoke([string]$executable,[string]$prefsFile,[string]$www
 <!doctype html><meta charset="utf-8"><style>html,body,input{box-sizing:border-box;width:100%;height:100%;margin:0;background:#dfaa74}input{border:0;outline:none;color:#141414}</style>
 <input id="q" aria-label="probe"><script>
 const input=document.querySelector('#q'), id=crypto.randomUUID();
+// Observe the real pointer event and actual DOM focus; never set either.
+input.addEventListener('click', event => {
+    if (event.isTrusted && document.activeElement === input && input.value === '')
+        document.title='Surface-'+id+'-pointer-ready';
+});
 function show(){document.title='Surface-'+id+'-'+input.value}
 input.addEventListener('input',show); show()
 </script>
@@ -122,11 +152,7 @@ input.addEventListener('input',show); show()
         $page=Start-Process $executable -ArgumentList '--new-window',$url -PassThru
         Wait-Title $page 'Surface-*'
         $owner=CurrentOwner
-        Set-FullDownloadsStage 'initial-default-input'
-        Focus-InitialServiceFrame $owner
-        [ServiceSmoke]::ClickLivePage($owner)
-        SendToInitialServiceFrame $owner 'alpha'
-        $null=WaitOwnerTitle $owner 'Surface-*-alpha — NOIVARD'
+        $null=Type-InitialServicePage $owner 'initial-default' 'alpha'
         Set-FullDownloadsStage 'initial-default-settings'
         [ServiceSmoke]::PressSettingsShortcut($owner,$page.Id)
         $null=WaitOwnerTitle $owner 'Основные — NOIVARD'
@@ -159,11 +185,7 @@ input.addEventListener('input',show); show()
         $page=Start-Process $executable -PassThru
         Wait-Title $page 'Surface-*- — NOIVARD' $prior
         $owner=CurrentOwner
-        Set-FullDownloadsStage 'initial-overlay-input'
-        Focus-InitialServiceFrame $owner
-        [ServiceSmoke]::ClickLivePage($owner)
-        SendToInitialServiceFrame $owner 'live'
-        $before=WaitOwnerTitle $owner 'Surface-*-live — NOIVARD'
+        $before=Type-InitialServicePage $owner 'initial-overlay' 'live'
         Set-FullDownloadsStage 'initial-overlay-open'
         [ServiceSmoke]::PressSettingsShortcut($owner,$page.Id)
         $card=Wait-ServiceState {
