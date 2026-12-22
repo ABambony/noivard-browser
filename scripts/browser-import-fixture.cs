@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -14,6 +16,10 @@ public sealed class ImportTripwire : IDisposable {
     readonly int[] categories=new int[10];
     int runtimeOwners,otherOwners,unseenOwners;
     string attestedRuntimeImage;
+    bool preOrdinary=true,preOverflow;
+    int privatePid,confirmedBackground;
+    IntPtr privateHandle;
+    readonly SortedDictionary<string,int> preDetails=new SortedDictionary<string,int>(StringComparer.Ordinal);
     readonly bool readTranslationProbe;
     volatile bool stopped;
     public string Url { get; private set; }
@@ -50,10 +56,76 @@ public sealed class ImportTripwire : IDisposable {
     public ProbeCounts TranslationSnapshot() {
         lock(gate) return new ProbeCounts(attempts,completed,categories,runtimeOwners,otherOwners,unseenOwners);
     }
-    public void IdentifyRuntimeImage(string independentlyAttestedImage) {
-        if(Environment.OSVersion.Platform==PlatformID.Win32NT && readTranslationProbe &&
-           !String.IsNullOrEmpty(independentlyAttestedImage))
-            Volatile.Write(ref attestedRuntimeImage,independentlyAttestedImage);
+    // Exact Microsoft-published hostnames, never a suffix/wildcard exception:
+    // learn.microsoft.com/deployedge/microsoft-edge-security-endpoints
+    // learn.microsoft.com/windows/privacy/manage-windows-11-endpoints
+    static readonly string[] DocumentedHosts={
+        "config.edge.skype.com","msedge.api.cdp.microsoft.com","edge.microsoft.com",
+        "ping-edge.smartscreen.microsoft.com","nav-edge.smartscreen.microsoft.com",
+        "data-edge.smartscreen.microsoft.com","checkappexec.microsoft.com"
+    };
+    static readonly string[] HostTags={"config","update","edge","smart-ping","smart-nav","smart-data","smart-app"};
+
+    static string CanonicalHttpsHost(string authority) {
+        if(authority.Length<7 || authority.Length>124 || !authority.EndsWith(":443",StringComparison.Ordinal))return null;
+        var host=authority.Substring(0,authority.Length-4).ToLowerInvariant();
+        string[] labels=host.Split('.');
+        if(labels.Length<2 || labels[labels.Length-1].Length<2 ||
+           labels[labels.Length-1][0]<'a' || labels[labels.Length-1][0]>'z')return null;
+        foreach(string part in labels){
+            if(part.Length<1 || part.Length>63 || part[0]=='-' || part[part.Length-1]=='-')return null;
+            foreach(char ch in part)
+                if(!(ch>='a' && ch<='z') && !(ch>='0' && ch<='9') && ch!='-')return null;
+        }
+        return host;
+    }
+    public static string DocumentedPreOrdinaryCategory(string authority) {
+        if(String.IsNullOrEmpty(authority))return null;
+        int index=Array.IndexOf(DocumentedHosts,CanonicalHttpsHost(authority));
+        return index<0 ? null : HostTags[index];
+    }
+    public sealed class PrivateProof {
+        public readonly ProbeCounts Counts;
+        public readonly int Confirmed;
+        public readonly bool Overflow,Armed;
+        public readonly string Details;
+        internal PrivateProof(ProbeCounts counts,int confirmed,bool overflow,bool armed,string details) {
+            Counts=counts;Confirmed=confirmed;Overflow=overflow;Armed=armed;Details=details;
+        }
+    }
+    public bool ArmPreOrdinaryDiagnostics(string independentlyAttestedImage,int browserPid,IntPtr pinnedBrowser) {
+        lock(gate){
+            if(!readTranslationProbe || !preOrdinary || privatePid!=0 ||
+               Environment.OSVersion.Platform!=PlatformID.Win32NT || browserPid<=0 ||
+               String.IsNullOrEmpty(independentlyAttestedImage) || pinnedBrowser==IntPtr.Zero ||
+               GetProcessId(pinnedBrowser)!=(uint)browserPid || !IsLive(pinnedBrowser))return false;
+            attestedRuntimeImage=independentlyAttestedImage;
+            privatePid=browserPid; privateHandle=pinnedBrowser;
+            return true;
+        }
+    }
+    public PrivateProof FreezePreOrdinaryDiagnostics() {
+        lock(gate){
+            if(!preOrdinary)throw new InvalidOperationException("Preordinary proxy classification already frozen");
+            preOrdinary=false; // Irreversible, before the first ordinary process/selection.
+            string details=String.Join(";",preDetails.Select(item=>item.Key+"|"+Math.Min(item.Value,999)));
+            var counts=new ProbeCounts(attempts,completed,categories,runtimeOwners,otherOwners,unseenOwners);
+            return new PrivateProof(counts,confirmedBackground,preOverflow,privatePid!=0,details);
+        }
+    }
+    void RecordPreOrdinary(string authority,int owner,bool armedAtAccept) {
+        var host=authority==null ? null : CanonicalHttpsHost(authority);
+        var official=authority==null ? null : DocumentedPreOrdinaryCategory(authority);
+        string source=!armedAtAccept ? "unarmed" : owner==3 ? "private" : owner==1 ? "image" : owner==2 ? "other" : "unresolved";
+        // Unknown canonical DNS is diagnostic only, only from the verified
+        // disposable private runtime. Never retain DNS data from other owners,
+        // the ordinary phase, or an arbitrary request line/path/query/header.
+        string tag=official ?? (owner==3 && host!=null ? "dns:"+host : "unknown");
+        string key=tag+"|"+source;
+        int n;
+        if(!preDetails.TryGetValue(key,out n) && preDetails.Count>=20){preOverflow=true;return;}
+        preDetails[key]=n+1;
+        if(armedAtAccept && owner==3 && official!=null)confirmedBackground++;
     }
 
     public ImportTripwire() : this(false) {}
@@ -70,7 +142,8 @@ public sealed class ImportTripwire : IDisposable {
         "noivard-translation-proxy.test:443","noivard-translation-fenced-proxy.test:443",
         "translate.google.com:443","www.deepl.com:443","translate.yandex.ru:443",
     };
-    static int ReadCategory(TcpClient client) {
+    static int ReadCategory(TcpClient client,bool classifyPreOrdinary,out string peer) {
+        peer=null;
         var raw=new byte[192];
         int count=0;
         var clock=System.Diagnostics.Stopwatch.StartNew();
@@ -93,6 +166,7 @@ public sealed class ImportTripwire : IDisposable {
                     var authority=line.Substring(8,end-8);
                     for(int i=0;i<ConnectAuthorities.Length;i++)
                         if(authority.Equals(ConnectAuthorities[i],StringComparison.OrdinalIgnoreCase))return i;
+                    if(classifyPreOrdinary)peer=authority;
                     return 7;
                 }
                 if(raw.Length==count+1 || (count>0 && raw[count-1]==13) ||
@@ -115,8 +189,86 @@ public sealed class ImportTripwire : IDisposable {
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder path,ref int size);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr process);
 
+    [DllImport("kernel32.dll")] static extern uint GetProcessId(IntPtr process);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process,out uint code);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process,out long created,out long exit,out long kernel,out long user);
+    [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(uint pid,out uint session);
+    [DllImport("kernel32.dll")] static extern IntPtr CreateToolhelp32Snapshot(uint flags,uint pid);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern bool Process32First(IntPtr snapshot,ref ProcessEntry entry);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern bool Process32Next(IntPtr snapshot,ref ProcessEntry entry);
+    [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
+    [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr data,int size,out int needed);
+    [DllImport("advapi32.dll")] static extern bool EqualSid(IntPtr one,IntPtr two);
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    struct ProcessEntry {
+        public uint Size,Use,Pid;
+        public UIntPtr Heap;
+        public uint Module,Threads,Parent;
+        public int Priority;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)] public string Name;
+    }
+    static bool IsLive(IntPtr process) {return GetExitCodeProcess(process,out uint code) && code==259;}
+    static bool CreatedAt(IntPtr process,out long at) {return GetProcessTimes(process,out at,out _,out _,out _) && at>0;}
+    static IntPtr ReadUserSid(IntPtr process,out IntPtr buffer) {
+        buffer=IntPtr.Zero;
+        if(!OpenProcessToken(process,8,out IntPtr token))return IntPtr.Zero; // TOKEN_QUERY
+        try {
+            GetTokenInformation(token,1,IntPtr.Zero,0,out int size); // TokenUser only.
+            if(size<IntPtr.Size || size>2048)return IntPtr.Zero;
+            buffer=Marshal.AllocHGlobal(size);
+            if(!GetTokenInformation(token,1,buffer,size,out _))return IntPtr.Zero;
+            IntPtr sid=Marshal.ReadIntPtr(buffer);
+            long offset=sid.ToInt64()-buffer.ToInt64();
+            return offset>=IntPtr.Size && offset<=size-8 ? sid : IntPtr.Zero;
+        } finally {CloseHandle(token);}
+    }
+    static bool SameUser(IntPtr a,IntPtr b) {
+        IntPtr ab=IntPtr.Zero,bb=IntPtr.Zero;
+        try {
+            var one=ReadUserSid(a,out ab);var two=ReadUserSid(b,out bb);
+            return one!=IntPtr.Zero && two!=IntPtr.Zero && EqualSid(one,two);
+        } finally {
+            if(ab!=IntPtr.Zero)Marshal.FreeHGlobal(ab);
+            if(bb!=IntPtr.Zero)Marshal.FreeHGlobal(bb);
+        }
+    }
+    static bool IsPrivateSocket(int pid,IntPtr actual,int rootPid,IntPtr root) {
+        if(rootPid<=0 || root==IntPtr.Zero || GetProcessId(root)!=(uint)rootPid ||
+           GetProcessId(actual)!=(uint)pid || !IsLive(root) ||
+           !ProcessIdToSessionId((uint)pid,out uint current) ||
+           !ProcessIdToSessionId((uint)rootPid,out uint session) || current!=session ||
+           !SameUser(actual,root) || !CreatedAt(actual,out long childTime) ||
+           !CreatedAt(root,out long rootTime) || childTime<rootTime)return false;
+        if(pid==rootPid)return childTime==rootTime;
+        var snapshot=CreateToolhelp32Snapshot(2,0); // TH32CS_SNAPPROCESS
+        if(snapshot==IntPtr.Zero || snapshot==(IntPtr)(-1))return false;
+        try {
+            var entry=new ProcessEntry{Size=(uint)Marshal.SizeOf(typeof(ProcessEntry))};
+            if(!Process32First(snapshot,ref entry))return false;
+            var parents=new Dictionary<uint,uint>();
+            do {
+                if(parents.Count>=4096)return false;
+                parents[entry.Pid]=entry.Parent;
+            } while(Process32Next(snapshot,ref entry));
+            uint child=(uint)pid;
+            for(int depth=0;depth<8;depth++){
+                if(!parents.TryGetValue(child,out uint parent) || parent==child || parent==0)return false;
+                if(parent==(uint)rootPid)return rootTime<=childTime && IsLive(root);
+                var parentProcess=OpenProcess(0x1000,false,unchecked((int)parent));
+                if(parentProcess==IntPtr.Zero)return false;
+                try {
+                    if(!CreatedAt(parentProcess,out long born) || born>childTime || born<rootTime)return false;
+                    childTime=born;
+                } finally {CloseHandle(parentProcess);}
+                child=parent;
+            }
+            return false;
+        } finally {CloseHandle(snapshot);}
+    }
+
     static int NetworkPort(int port) {return (ushort)IPAddress.HostToNetworkOrder(unchecked((short)port));}
-    static int ClientOwner(TcpClient client,string expectedImage) {
+    static int ClientOwner(TcpClient client,string expectedImage,int rootPid,IntPtr rootHandle) {
         // Diagnostic only. Match the exact reversed loopback TCP 4-tuple in
         // the OS-owned table; never save identifiers or use them to permit data.
         if(String.IsNullOrEmpty(expectedImage))return 0;
@@ -149,7 +301,8 @@ public sealed class ImportTripwire : IDisposable {
             try {
                 var image=new StringBuilder(1024);int n=image.Capacity;
                 if(!QueryFullProcessImageName(process,0,image,ref n))return 0;
-                return image.ToString().Equals(expectedImage,StringComparison.OrdinalIgnoreCase) ? 1 : 2;
+                if(!image.ToString().Equals(expectedImage,StringComparison.OrdinalIgnoreCase))return 2;
+                return IsPrivateSocket(pid,process,rootPid,rootHandle) ? 3 : 1;
             } finally {CloseHandle(process);}
         } finally {Marshal.FreeHGlobal(table);}
     }
@@ -162,17 +315,30 @@ public sealed class ImportTripwire : IDisposable {
                         Interlocked.Increment(ref attempts); // Old import detector remains accept-only.
                         continue;
                     }
-                    lock(gate) attempts++;
+                    bool beforeOrdinary;
+                    int rootPid;
+                    IntPtr rootHandle;
+                    string image;
+                    lock(gate) {
+                        attempts++;
+                        beforeOrdinary=preOrdinary;
+                        rootPid=beforeOrdinary ? privatePid : 0;
+                        rootHandle=beforeOrdinary ? privateHandle : IntPtr.Zero;
+                        image=attestedRuntimeImage;
+                    }
                     int owner=0, category=9;
+                    string peer=null;
                     try {
-                        try {owner=ClientOwner(client,Volatile.Read(ref attestedRuntimeImage));}
+                        try {owner=ClientOwner(client,image,rootPid,rootHandle);}
                         catch(SocketException) {} catch(EntryPointNotFoundException) {} catch(DllNotFoundException) {}
-                        category=ReadCategory(client);
+                        category=ReadCategory(client,beforeOrdinary,out peer);
                     } catch(IOException) {} catch(SocketException) {}
                     finally {
                         lock(gate){
                             categories[category]++;completed++;
-                            if(owner==1)runtimeOwners++;else if(owner==2)otherOwners++;else unseenOwners++;
+                            if(owner==1 || owner==3)runtimeOwners++;else if(owner==2)otherOwners++;else unseenOwners++;
+                            if(beforeOrdinary && preOrdinary && category==7)
+                                RecordPreOrdinary(peer,owner,rootPid!=0);
                         }
                     }
                     // No upstream connection or response, ever. Discard local bytes.

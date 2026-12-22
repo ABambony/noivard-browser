@@ -7,7 +7,8 @@
     [string]$ExpectedExeSha256,
     [hashtable]$TranslationBroker,
     [ref]$NativeStage,
-    [ref]$CancellationProxyEvidence
+    [ref]$CancellationProxyEvidence,
+    [ref]$PreOrdinaryConnectEvidence
 )
 $ErrorActionPreference='Stop'
 function Set-TranslationNativeStage([string]$Stage) {
@@ -350,6 +351,19 @@ try{
                     $snap.DeepL -eq 0 -and $snap.OtherConnect -eq 1 -and
                     $snap.OtherRequest -eq 1 -and $snap.Invalid -eq 2
                 } 'bounded provider union, HTTP and malformed first-line classification'
+                if([ImportTripwire]::DocumentedPreOrdinaryCategory('CONFIG.EDGE.SKYPE.COM:443') -cne 'config' -or
+                   [ImportTripwire]::DocumentedPreOrdinaryCategory('nav-edge.smartscreen.microsoft.com:443') -cne 'smart-nav' -or
+                   [ImportTripwire]::DocumentedPreOrdinaryCategory('nav-edge.smartscreen.microsoft.com:80') -or
+                   [ImportTripwire]::DocumentedPreOrdinaryCategory('edge.microsoft.com:443/path') -or
+                   [ImportTripwire]::DocumentedPreOrdinaryCategory('edge.microsoft.com.invalid:443') -or
+                   [ImportTripwire]::DocumentedPreOrdinaryCategory('arbitrary.smartscreen.microsoft.com:443')){
+                    throw 'Preordinary catalog must accept only exact documented HTTPS authorities'
+                }
+                $offline=$check.FreezePreOrdinaryDiagnostics()
+                if($offline.Armed -or $offline.Confirmed -ne 0 -or $offline.Details -match 'dns:' -or
+                   $offline.Details -cne 'unknown|unarmed|1'){
+                    throw 'Unarmed proxy may not disclose raw authorities or approve background'
+                }
             }finally{$check.Dispose()}
         }finally{$client.Dispose()}
         'PASS: shared helpers compile, synthetic selection fixture and non-forwarding proxy work. No Windows UI.'
@@ -404,7 +418,9 @@ try{
             Install-TranslationEgressFence $firewallName $runtimeImage
         }
         $fenceAuthorized=$true
-        $trip.IdentifyRuntimeImage($runtimeImage)
+        if(!$trip.ArmPreOrdinaryDiagnostics($runtimeImage,$runtimeProcess.Id,$runtimeProcess.Handle)){
+            throw 'Could not pin private runtime identity for preordinary proxy attribution'
+        }
         # The post-arm probe has a distinct reserved hostname and counter:
         # a delayed CONNECT from the original guard cannot satisfy it.
         Set-TranslationNativeStage 'armed-loopback-launch'
@@ -438,11 +454,27 @@ try{
         Write-Host 'Verified Medium private fixture, fresh reserved loopback CONNECT and active program-only WebView2 egress block'
     }
     $ordinarySettled=$false
-    $beforeOrdinary=Read-TranslationProbe ([ref]$ordinarySettled)
-    if(!$ordinarySettled -or $beforeOrdinary.Providers -ne 0 -or $beforeOrdinary.OtherData -ne 0){
+    $drained=Read-TranslationProbe ([ref]$ordinarySettled)
+    $privateProof=$trip.FreezePreOrdinaryDiagnostics()
+    $beforeOrdinary=$privateProof.Counts
+    if($PreOrdinaryConnectEvidence){
+        $summary="verified=$([Math]::Min(999,$privateProof.Confirmed))"
+        if($privateProof.Details){$summary+=";$($privateProof.Details)"}
+        $PreOrdinaryConnectEvidence.Value=$summary
+    }
+    # This is observation, not an egress allowance: only same-run exact official
+    # first-party authorities, on the private fenced image with proven live
+    # disposable SID/session/lineage, may explain a preordinary CONNECT. Every
+    # byte remains at the closed proxy. All ordinary-phase checks use the frozen
+    # raw counters, so the exception cannot classify any later request.
+    if(!$ordinarySettled -or $drained.Accepted -ne $beforeOrdinary.Accepted -or $beforeOrdinary.Pending -ne 0 -or
+       $beforeOrdinary.Providers -ne 0 -or $privateProof.Overflow -or
+       ($InstalledDisposableRunner -and (!$fenceAuthorized -or !$privateProof.Armed -or
+          $runtimeProcess.HasExited -or $guard.HasExited)) -or
+       $beforeOrdinary.OtherData -ne $privateProof.Confirmed){
         $empty=[ImportTripwire]::EmptyTranslationSnapshot()
         Set-TranslationNativeStage "ordinary-launch-net-$($beforeOrdinary.Delta($empty))"
-        throw 'Proxy was unsettled or received forbidden data before ordinary fixture launch'
+        throw 'Proxy was unsettled or received unproved data before ordinary fixture launch'
     }
     Set-TranslationNativeStage 'ordinary-launch'
     if($InstalledDisposableRunner){$env:NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS='1'}

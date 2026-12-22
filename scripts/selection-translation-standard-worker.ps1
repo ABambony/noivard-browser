@@ -29,7 +29,7 @@ if(!$result.PSIsContainer -or ($result.Attributes -band [IO.FileAttributes]::Rep
     throw 'Translation worker output directory must not be redirected'
 }
 $log=Join-Path $result.FullName 'worker.log'
-$checkpoint='setup';$nativeStage='bootstrap';$cancelProxy=''
+$checkpoint='setup';$nativeStage='bootstrap';$cancelProxy='';$preOrdinaryConnect=''
 try{
     $local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
     if(!$local -or ![string]::Equals($env:LOCALAPPDATA,$local,[StringComparison]::OrdinalIgnoreCase)){
@@ -65,19 +65,19 @@ try{
     $broker=@{nonce=$settings.nonce;stage=$PSScriptRoot;result=$result.FullName}
     $checkpoint='native'
     & (Join-Path $PSScriptRoot 'selection-translate-smoke.ps1') -PreviewExe $exe -InstalledDisposableRunner `
-        -ExpectedExeSha256 $settings.payload -TranslationBroker $broker -NativeStage ([ref]$nativeStage) -CancellationProxyEvidence ([ref]$cancelProxy) *>&1 | Out-File -LiteralPath $log -Encoding utf8 -Width 4096
+        -ExpectedExeSha256 $settings.payload -TranslationBroker $broker -NativeStage ([ref]$nativeStage) -CancellationProxyEvidence ([ref]$cancelProxy) -PreOrdinaryConnectEvidence ([ref]$preOrdinaryConnect) *>&1 | Out-File -LiteralPath $log -Encoding utf8 -Width 4096
     $nativeStage='native-proof'
     if((Get-Content -LiteralPath $log -Tail 1) -cne 'PASS: selected text only, provider choice, default cancel, non-copy empty private handoff intercepted locally, no automatic action in editable/private context.'){
         throw 'Missing exact native translation success proof'
     }
     Write-TranslationBrokerRecord (Join-Path $result.FullName 'worker-result.json') @{
-        nonce=$settings.nonce;status='passed';checkpoint='native';cancelProxy=$cancelProxy
+        nonce=$settings.nonce;status='passed';checkpoint='native';cancelProxy=$cancelProxy;preOrdinaryConnect=$preOrdinaryConnect
     }
     exit 0
 }catch{
     [IO.File]::AppendAllText($log,($_|Out-String)+[Environment]::NewLine)
     Write-TranslationBrokerRecord (Join-Path $result.FullName 'worker-result.json') @{
-        nonce=$settings.nonce;status='failed';checkpoint=$checkpoint;detail=$nativeStage;cancelProxy=$cancelProxy
+        nonce=$settings.nonce;status='failed';checkpoint=$checkpoint;detail=$nativeStage;cancelProxy=$cancelProxy;preOrdinaryConnect=$preOrdinaryConnect
     }
     exit 1
 }

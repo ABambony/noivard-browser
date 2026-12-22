@@ -184,6 +184,18 @@ try{
     $complete=Read-TranslationWorkerEvidence 'worker-result.json'
     $proxyCounters='a[0-9]{1,3}-g[0-9]{1,3}-d[0-9]{1,3}-y[0-9]{1,3}-c[0-9]{1,3}-f[0-9]{1,3}-e[0-9]{1,3}-i[0-9]{1,3}-x[0-9]{1,3}-h[0-9]{1,3}-v[0-9]{1,3}-r[0-9]{1,3}-o[0-9]{1,3}-u[0-9]{1,3}-p[0-9]{1,3}'
     $proxyStages='ordinary-launch|ordinary-ready|default-consent-proxy|default-cancel-proxy|native-right-click-before|ordinary-reload|provider-settings-proxy|provider-handoff-click|provider-handoff-connect|provider-handoff-close|editable-shortcut|frame-shortcut|frame-context|private-shortcut'
+    if($complete -and $complete.nonce -ceq $nonce -and $complete.preOrdinaryConnect -is [string] -and
+       $complete.preOrdinaryConnect.Length -le 2600){
+        $items=$complete.preOrdinaryConnect.Split(';')
+        $known='(?:config|update|edge|smart-ping|smart-nav|smart-data|smart-app|unknown)\|(?:unarmed|private|image|other|unresolved)\|[0-9]{1,3}'
+        $dns='dns:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]\|private\|[0-9]{1,3}'
+        if($items.Count -ge 1 -and $items.Count -le 21 -and $items[0] -cmatch '\Averified=[0-9]{1,3}\z' -and
+           @($items | Select-Object -Skip 1 | Where-Object {
+               $_.Length -gt 134 -or $_ -cnotmatch ('\A(?:'+$known+'|'+$dns+')\z')
+           }).Count -eq 0){
+            Write-Host "Fenced preordinary CONNECT categories: $($complete.preOrdinaryConnect)"
+        }
+    }
     if($complete -and $complete.nonce -ceq $nonce -and $complete.cancelProxy -is [string] -and
        $complete.cancelProxy -cmatch ('\A'+$proxyCounters+'\z')){
         Write-Host "Fenced Cancel proxy deltas: $($complete.cancelProxy) (accepted, Google, DeepL, Yandex, canaries, empty/idle, unknown data, owner image, pending)"
