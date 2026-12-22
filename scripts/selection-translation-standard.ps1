@@ -57,14 +57,14 @@ function Inspect-TranslationRequest($Request,[string]$Phase) {
     $profile=@(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
     if($profile.Count -ne 1 -or !$profile[0].Loaded -or $profile[0].Special -or !$profile[0].LocalPath -or
        $profile[0].SID -cne $sid){throw 'Cannot bind translation broker to the actual ordinary account profile'}
-    $home=Get-Item -LiteralPath $profile[0].LocalPath -Force
+    $workerHome=Get-Item -LiteralPath $profile[0].LocalPath -Force
     $profileRoot=[IO.Path]::GetFullPath((Join-Path $env:SystemDrive 'Users'))
-    if(!$home.PSIsContainer -or ($home.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-       !$home.Name.StartsWith($account.User.Name,[StringComparison]::OrdinalIgnoreCase) -or
-       ![string]::Equals($home.Parent.FullName,$profileRoot,[StringComparison]::OrdinalIgnoreCase)){
+    if(!$workerHome.PSIsContainer -or ($workerHome.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       !$workerHome.Name.StartsWith($account.User.Name,[StringComparison]::OrdinalIgnoreCase) -or
+       ![string]::Equals($workerHome.Parent.FullName,$profileRoot,[StringComparison]::OrdinalIgnoreCase)){
         throw 'Refusing an unexpected translation worker profile path'
     }
-    $local=Join-Path $home.FullName 'AppData/Local'
+    $local=Join-Path $workerHome.FullName 'AppData/Local'
     $privateWeb=Join-Path $local 'NOIVARD Studio/Browser/PrivateWeb'
     $installed=Join-Path $local 'Programs/NOIVARD Browser/NOIVARD.exe'
     if(![string]::Equals([string]$Request.privateWeb,$privateWeb,[StringComparison]::OrdinalIgnoreCase)){
@@ -73,7 +73,7 @@ function Inspect-TranslationRequest($Request,[string]$Phase) {
     foreach($relative in 'AppData','AppData/Local','AppData/Local/Programs','AppData/Local/Programs/NOIVARD Browser',
         'AppData/Local/NOIVARD Studio','AppData/Local/NOIVARD Studio/Browser','AppData/Local/NOIVARD Studio/Browser/PrivateWeb',
         'AppData/Local/NOIVARD Studio/Browser/PrivateWeb/EBWebView'){
-        $dir=Get-Item -LiteralPath (Join-Path $home.FullName $relative) -Force
+        $dir=Get-Item -LiteralPath (Join-Path $workerHome.FullName $relative) -Force
         if(!$dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){
             throw 'Refusing redirected translation fixture paths'
         }
