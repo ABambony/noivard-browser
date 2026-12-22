@@ -27,6 +27,8 @@
     if (selection) {
       receipt = Object.freeze({serial: ++serial, wall, monotonic, source,
                                selection: Object.freeze(selection)});
+      const expires = serial; // Timer retains only an integer, never text.
+      setTimeout(() => { if (receipt?.serial === expires) forget(); }, 500);
     }
     e.preventDefault();
   }, true);

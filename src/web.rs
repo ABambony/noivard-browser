@@ -837,8 +837,7 @@ struct Page {
     translation_events: Option<TranslationEvents>,
     translation_ready: bool,
     translation_last: Option<(u64, u64)>,
-    translation_until: Cell<Option<Instant>>,
-    translation_navigation: RefCell<Option<String>>,
+    translation_navigation: translate_owned::FirstNavigation,
     host: win::service_host::WebHost,
     c: H,
     v: H,
@@ -1163,8 +1162,7 @@ impl Engine {
                 translation_events,
                 translation_ready: false,
                 translation_last: None,
-                translation_until: Cell::new(translation_starting.then(|| Instant::now() + Duration::from_millis(750))),
-                translation_navigation: RefCell::new(None),
+                translation_navigation: translate_owned::FirstNavigation::new(translation_starting.then(Instant::now)),
                 host,
                 c,
                 v,
@@ -1258,9 +1256,7 @@ impl Engine {
         call!(p.v,5,*const u16=>wide(url).as_ptr()) >= 0
     }
     unsafe fn finish_translation_navigation(p: &Page, id: usize) {
-        p.translation_until.set(None);
-        let pending = p.translation_navigation.borrow_mut().take();
-        if let Some(url) = pending {
+        if let Some(url) = p.translation_navigation.finish() {
             if !Self::navigate_now(p, id, &url) {
                 signal(Event::Busy(id, false));
                 signal(Event::Note("Не удалось открыть страницу"));
@@ -1270,10 +1266,10 @@ impl Engine {
     pub(crate) unsafe fn expire_translation_navigations(&self) -> bool {
         let mut pending = false;
         for (&id,p) in &self.pages {
-            if p.translation_until.get().is_some_and(|until| Instant::now() >= until) {
+            if p.translation_navigation.expired(Instant::now()) {
                 Self::finish_translation_navigation(p, id);
             }
-            pending |= p.translation_navigation.borrow().is_some();
+            pending |= p.translation_navigation.waiting();
         }
         pending
     }
@@ -1547,14 +1543,14 @@ impl Engine {
         // Keep a single newest first navigation only while the optional
         // document-start handler is being registered. Failure/timeout never
         // blocks browsing or installs the listener late on the current page.
-        if p.translation_until.get().is_some_and(|until| Instant::now() < until)
-            && win::translation_nav_timer(self.h) {
-            p.translation_navigation.replace(Some(url.to_owned()));
+        if p.translation_navigation.stage(url, Instant::now(), || win::translation_nav_timer(self.h)) {
             return true;
         }
-        p.translation_until.set(None);
-        p.translation_navigation.borrow_mut().take();
+        p.translation_navigation.finish();
         Self::navigate_now(p, id, url)
+    }
+    pub(crate) fn stop_pending_navigation(&self, id: usize) -> bool {
+        self.pages.get(&id).is_some_and(|p| p.translation_navigation.stop())
     }
     pub fn remove(&mut self, id: usize) {
         FIND_DOCUMENTS.with(|m| { m.borrow_mut().remove(&id); });

@@ -1,6 +1,34 @@
 //! Fixed browser-driven CDP messages for the ordinary-document shortcut.
 //! Never accept a page message, arbitrary expression, or numeric context ID.
 use serde_json::{json, Value};
+use std::{cell::{Cell, RefCell}, time::{Duration, Instant}};
+
+// During document-start registration keep at most one ordinary navigation.
+// Stop discards its URL without leaving the optional setup state stuck.
+pub struct FirstNavigation {
+    until: Cell<Option<Instant>>,
+    url: RefCell<Option<String>>,
+}
+impl FirstNavigation {
+    pub fn new(started: Option<Instant>) -> Self {
+        Self { until: Cell::new(started.map(|t| t + Duration::from_millis(750))), url: RefCell::new(None) }
+    }
+    pub fn stage(&self, url: &str, now: Instant, start_timer: impl FnOnce() -> bool) -> bool {
+        if !self.until.get().is_some_and(|until| now < until) || !start_timer() { return false; }
+        self.url.replace(Some(url.to_owned()));
+        true
+    }
+    pub fn expired(&self, now: Instant) -> bool {
+        self.until.get().is_some_and(|until| now >= until)
+    }
+    pub fn waiting(&self) -> bool { self.url.borrow().is_some() }
+    pub fn stop(&self) -> bool { self.url.borrow_mut().take().is_some() }
+    pub fn finish(&self) -> Option<String> {
+        self.until.set(None);
+        self.url.borrow_mut().take()
+    }
+}
+
 
 pub const WORLD: &str = "NOIVARD.main.selection.v1";
 pub const MAX_FRAME: usize = 16 * 1024;
@@ -76,6 +104,30 @@ pub fn reply(raw: &str) -> Result<(u64, String), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stop_prevents_registration_or_timeout_from_reissuing_the_first_url() {
+        let now = Instant::now();
+        let nav = FirstNavigation::new(Some(now));
+        assert!(nav.stage("https://a.test/", now, || true));
+        assert!(nav.waiting() && nav.stop());
+        assert!(!nav.waiting() && !nav.stop());
+        assert_eq!(nav.finish(), None);
+        assert!(!nav.stage("https://a.test/", now, || panic!("timer must not restart after setup")));
+    }
+    #[test]
+    fn a_new_request_after_stop_uses_only_the_latest_url_until_timeout() {
+        let now = Instant::now();
+        let nav = FirstNavigation::new(Some(now));
+        assert!(nav.stage("https://old.test/", now, || true));
+        assert!(nav.stop());
+        assert!(nav.stage("https://new.test/", now, || true));
+        assert!(nav.stage("https://last.test/", now, || true));
+        let timeout = now + Duration::from_millis(750);
+        assert!(nav.expired(timeout) && !nav.stage("https://late.test/", timeout, || true));
+        assert_eq!(nav.finish().as_deref(), Some("https://last.test/"));
+        assert_eq!(nav.finish(), None);
+        assert!(!FirstNavigation::new(None).stage("https://private.test/", now, || panic!("no setup")));
+    }
     #[test]
     fn root_matches_exact_document_never_child_or_same_url_frame() {
         const SOURCE: &str = "https://a.test/";

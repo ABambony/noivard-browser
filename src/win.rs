@@ -3004,15 +3004,26 @@ impl Frame {
             Act::Back | Act::Forward | Act::Reload => {
                 if a.tab().live {
                     a.page = None;
-                    self.web.action(
-                        id,
-                        match act {
-                            Act::Back => 40,
-                            Act::Forward => 41,
-                            _ if a.tab().busy => 43,
-                            _ => 31,
-                        },
-                    );
+                    if act == Act::Reload && a.tab().busy && self.web.stop_pending_navigation(id) {
+                        // No native request was sent yet. Return the just-
+                        // created blank controller to the genuine Start page;
+                        // neither a stale URL nor a "live about:blank" remains.
+                        self.web.remove(id);
+                        let tab = &mut a.tabs[a.at];
+                        tab.link = Link::new("Новая вкладка", "");
+                        tab.live = false;
+                        tab.busy = false;
+                    } else {
+                        self.web.action(
+                            id,
+                            match act {
+                                Act::Back => 40,
+                                Act::Forward => 41,
+                                _ if a.tab().busy => 43,
+                                _ => 31,
+                            },
+                        );
+                    }
                 }
             }
             Act::Star => {

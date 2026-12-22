@@ -245,8 +245,10 @@ impl Frame {
                     self.translation.owned = Some(pending);
                     return false;
                 }
+                a.note("Перевод не готов. Попробуйте обновить страницу");
+            } else {
+                a.note("Перевод недоступен для встроенного содержимого");
             }
-            a.note("Перевод недоступен для встроенного содержимого");
         } else if phase == 3 && pending.sent_read {
             match result.ok_or(translate::EMPTY).and_then(translate_owned::reply) {
                 Ok((receipt, text)) if self.web.accept_translation_receipt(&pending.ticket, receipt, a) =>
