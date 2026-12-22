@@ -71,7 +71,8 @@ function Inspect-TranslationRequest($Request,[string]$Phase) {
         throw 'Translation request does not name the exact private profile of the disposable account'
     }
     foreach($relative in 'AppData','AppData/Local','AppData/Local/Programs','AppData/Local/Programs/NOIVARD Browser',
-        'AppData/Local/NOIVARD Studio','AppData/Local/NOIVARD Studio/Browser','AppData/Local/NOIVARD Studio/Browser/PrivateWeb'){
+        'AppData/Local/NOIVARD Studio','AppData/Local/NOIVARD Studio/Browser','AppData/Local/NOIVARD Studio/Browser/PrivateWeb',
+        'AppData/Local/NOIVARD Studio/Browser/PrivateWeb/EBWebView'){
         $dir=Get-Item -LiteralPath (Join-Path $home.FullName $relative) -Force
         if(!$dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){
             throw 'Refusing redirected translation fixture paths'
@@ -184,7 +185,15 @@ try{
     if($workerExit -ne 0 -or !$armed -or !$positive -or !$complete -or
        $complete.nonce -cne $nonce -or $complete.status -cne 'passed' -or $complete.checkpoint -cne 'native'){
         $where=if($complete -and $complete.nonce -ceq $nonce -and $complete.checkpoint -cin 'setup','native'){$complete.checkpoint}else{'unknown'}
-        throw "Ordinary-user translation did not pass its complete native assertions (exit $workerExit; phase $where)"
+        # Only fixed, synthetic checkpoints may cross from the worker into CI.
+        $detail='unknown'
+        if($where -ceq 'native' -and $complete.detail -is [string] -and $complete.detail -cin @(
+            'bootstrap','installed-profile','fixture-seed','canary-launch','canary-connect','runtime-discovery',
+            'guard-exited','arm-permit','ordinary-launch','ordinary-ready','default-consent','provider-settings','provider-consent',
+            'positive-permit','provider-handoff','editable-refusal','private-refusal','profile-isolation','native-proof')){
+            $detail=$complete.detail
+        }
+        throw "Ordinary-user translation did not pass its complete native assertions (exit $workerExit; phase $where; stage $detail)"
     }
     foreach($path in $setup.FullName,$stagedSetup){
         if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:EXPECTED_DIGEST){

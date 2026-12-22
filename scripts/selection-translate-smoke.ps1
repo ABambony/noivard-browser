@@ -5,9 +5,14 @@
     [switch]$FixtureOnly,
     [switch]$InstalledDisposableRunner,
     [string]$ExpectedExeSha256,
-    [hashtable]$TranslationBroker
+    [hashtable]$TranslationBroker,
+    [ref]$NativeStage
 )
 $ErrorActionPreference='Stop'
+function Set-TranslationNativeStage([string]$Stage) {
+    if($NativeStage){$NativeStage.Value=$Stage}
+}
+Set-TranslationNativeStage 'bootstrap'
 . (Join-Path $PSScriptRoot 'page-tools-profile.ps1')
 . (Join-Path $PSScriptRoot 'smoke-medium-browser.ps1')
 . (Join-Path $PSScriptRoot 'selection-translation-egress.ps1')
@@ -91,6 +96,24 @@ function Close-Browser {
 }
 try{
     if($FixtureOnly){
+        # Only the exact EBWebView child is valid; paths are synthetic and no
+        # actual running process is queried on fixture-only platforms.
+        $parent='C:\noivard synthetic\PrivateWeb'
+        $data=$parent+'\EBWebView'
+        $launch=('msedgewebview2.exe --user-data-dir="{0}"' -f $data)
+        $literal=('msedgewebview2.exe "--user-data-dir={0}"' -f $data)
+        if(!(Test-TranslationRuntimeCommand $launch $data) -or !(Test-TranslationRuntimeCommand $literal $data)){
+            throw 'Exact browser data directory was not recognized'
+        }
+        foreach($wrong in @(
+            ('msedgewebview2.exe --user-data-dir="{0}"' -f $parent),
+            ($launch+' --type=renderer'),
+            ($launch+' --user-data-dir=C:\elsewhere'),
+            ('msedgewebview2.exe --user-data-dir="{0}\nested"' -f $data),
+            ('msedgewebview2.exe --user-data-dir="{0}-sibling"' -f $data),
+            ('msedgewebview2.exe --user-data-dir={0}' -f $data))){
+            if(Test-TranslationRuntimeCommand $wrong $data){throw 'Accepted a non-exact browser data argument'}
+        }
         $client=[Net.WebClient]::new();$client.Proxy=$null
         try{
             $fixture=$client.DownloadString("$($s.Url)/translate")
@@ -114,12 +137,14 @@ try{
         return
     }
     if($env:OS -ne 'Windows_NT' -or !$PreviewExe){throw 'Supply -PreviewExe on an interactive disposable Windows desktop'}
+    Set-TranslationNativeStage 'installed-profile'
     Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
     $exe=(Resolve-Path -LiteralPath $PreviewExe).Path
     if($InstalledDisposableRunner){
         $installedFixture=New-PageToolsInstalledFixture $exe $ExpectedExeSha256
         $profile=$installedFixture.Profile
     }
+    Set-TranslationNativeStage 'fixture-seed'
     $null=[IO.Directory]::CreateDirectory($profile)
     $file=Join-Path $profile 'profile.txt'
     $seed=@('NOIVARD4',("S$t"+'1'),("A$t"+'0'))
@@ -135,13 +160,23 @@ try{
         # This is a reserved test name, not a service. Keep this verified private
         # browser alive so the later child uses the same PrivateWeb runtime.
         $privateWeb=Join-Path $profile 'PrivateWeb'
+        Set-TranslationNativeStage 'canary-launch'
         $guard=New-Browser @('--private','--new-window','https://noivard-translation-proxy.test/')
-        $null=Await {$trip.TranslationCanaries -gt 0} 'reserved private HTTPS CONNECT through the closed local proxy'
-        $runtime=Await {Get-TranslationPrivateRuntime $privateWeb} 'one WebView2 browser process owning the exact private fixture directory'
+        Set-TranslationNativeStage 'canary-connect'
+        $null=Await {
+            if($guard.HasExited){Set-TranslationNativeStage 'guard-exited';throw 'Private canary exited before CONNECT'}
+            $trip.TranslationCanaries -gt 0
+        } 'reserved private HTTPS CONNECT through the closed local proxy'
+        Set-TranslationNativeStage 'runtime-discovery'
+        $runtime=Await {
+            if($guard.HasExited){Set-TranslationNativeStage 'guard-exited';throw 'Private canary exited before runtime discovery'}
+            Get-TranslationPrivateRuntime $privateWeb
+        } 'one WebView2 browser process owning the exact private fixture directory'
         $runtimeProcess=Get-Process -Id $runtime.ProcessId -ErrorAction Stop
         $null=$runtimeProcess.Handle # retain this specific process, not a later recycled PID
         $runtimeImage=$runtime.ExecutablePath
         if(!$runtimeImage -or $guard.HasExited -or $runtimeProcess.HasExited){throw 'Private proxy guard exited before egress certification'}
+        Set-TranslationNativeStage 'arm-permit'
         if($TranslationBroker){
             Request-TranslationFence $TranslationBroker arm $guard $runtime $runtimeProcess $privateWeb
         }else{
@@ -151,12 +186,15 @@ try{
         $fenceAuthorized=$true
         Write-Host 'Verified Medium private fixture, exact reserved CONNECT, and active program-only WebView2 egress fence'
     }
+    Set-TranslationNativeStage 'ordinary-launch'
     $p=New-Browser @()
     $owner=Await {if($p.MainWindowHandle){$p.MainWindowHandle}} 'ordinary browser frame'
     $shell=New-Object -ComObject WScript.Shell;$null=$shell.AppActivate($p.Id)
+    Set-TranslationNativeStage 'ordinary-ready'
     $null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'synthetic local article'
     $clip=[PageToolsFixture]::GetClipboardSequenceNumber()
     $base=$trip.Attempts
+    Set-TranslationNativeStage 'default-consent'
     $dlg=Preview-Selection 'Google Translate'
     $default=[ImportUi]::DefaultButton($dlg)
     if($default -notin 2,7){throw "Consent did not default to Cancel/No ($default)"}
@@ -171,6 +209,7 @@ try{
     }
 
     # Pick a service in normal Settings; no provider is opened by changing it.
+    Set-TranslationNativeStage 'provider-settings'
     Keys '^,'
     $null=Await {$p.MainWindowTitle -like 'Основные*'} 'normal Settings'
     [ImportUi]::Search($owner,'Сервис перевода');Start-Sleep -Milliseconds 350
@@ -180,10 +219,12 @@ try{
     $null=Await {(Get-Content -Raw -LiteralPath $file).Contains("O$($t)50$($t)1")} 'DeepL chosen in Settings'
     if($trip.Attempts -ne $base){throw 'Changing the provider touched the proxy'}
     Keys '^1';$null=Await {$p.MainWindowTitle -like 'Probe-Selected*'} 'same local article after Settings'
+    Set-TranslationNativeStage 'provider-consent'
     $dlg=Preview-Selection 'DeepL'
     if([ImportUi]::DefaultButton($dlg) -ne 2){
         throw 'This runtime only offers the MessageBox fallback; do not exercise positive copy in the automated fixture'
     }
+    Set-TranslationNativeStage 'positive-permit'
     # No actual provider URL may be triggered unless the same private runtime
     # is still pinned under the active, independently verified OS egress block.
     if(!$fenceAuthorized -or !$guard -or $guard.HasExited -or !$runtimeProcess -or $runtimeProcess.HasExited){
@@ -199,6 +240,7 @@ try{
     }else{
         Test-TranslationEgressPolicy $firewallName $runtimeImage
     }
+    Set-TranslationNativeStage 'provider-handoff'
     $beforeOpen=$trip.TranslationProviders
     if($beforeOpen -ne 0){throw 'Provider was contacted before explicit positive fixture action'}
     $positiveParentId=$p.Id
@@ -222,6 +264,7 @@ try{
     if(!$provider.CloseMainWindow() -or !$provider.WaitForExit(12000)){throw 'Synthetic provider window did not close'}
     $provider.Dispose();$provider=$null
 
+    Set-TranslationNativeStage 'editable-refusal'
     # Native negative cases do not trigger arbitrary existing context commands.
     $null=$shell.AppActivate($p.Id)
     [PageToolsFixture]::ClickPage($owner,.4,.64,$false)
@@ -232,6 +275,7 @@ try{
     $plain=[IO.File]::ReadAllText($file)
     if($plain.Contains('Ordinary selected thyme') -or $plain.Contains($landing)){throw 'Ordinary browser profile retained translation payload/destination'}
     $hash=(Get-FileHash -LiteralPath $file).Hash
+    Set-TranslationNativeStage 'private-refusal'
     $p=New-Browser @('--private',"$($s.Url)/translate")
     $owner=Await {if($p.MainWindowHandle){$p.MainWindowHandle}} 'private browser frame'
     $null=$shell.AppActivate($p.Id)
@@ -243,6 +287,7 @@ try{
        @(Provider-Children).Count -ne 0 -or $trip.Attempts -ne $privateProxy -or
        [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Private selection caused a handoff'}
     Close-Browser;$p=$null
+    Set-TranslationNativeStage 'profile-isolation'
     if((Get-FileHash -LiteralPath $file).Hash -cne $hash){throw 'Private attempt changed the ordinary profile'}
     'PASS: selected text only, provider choice, default cancel, non-copy empty private handoff intercepted locally, no automatic action in editable/private context.'
 }finally{

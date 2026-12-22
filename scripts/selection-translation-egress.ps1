@@ -1,10 +1,21 @@
 # Positive provider interaction requires an independent OS egress fence.
 # It is unique, program-scoped, tests-only, and removed by the parent fixture.
+function Test-TranslationRuntimeCommand([string]$CommandLine,[string]$RuntimeDirectory) {
+    $path=[regex]::Escape($RuntimeDirectory)
+    $forms='"--user-data-dir='+$path+'"|--user-data-dir="'+$path+'"'
+    if($RuntimeDirectory -notmatch '\s'){$forms+='|--user-data-dir='+$path}
+    return $CommandLine -match ('(?:^|\s)(?:'+$forms+')(?=\s|$)') -and
+        [regex]::Matches($CommandLine,'(?i)(?:^|\s)"?--user-data-dir=').Count -eq 1 -and
+        $CommandLine -notmatch '(?:^|\s)"?--type='
+}
+
 function Get-TranslationPrivateRuntime([string]$PrivateWeb) {
-    $path=[regex]::Escape([IO.Path]::GetFullPath($PrivateWeb))
-    $switch='(?:^|\s)(?:"--user-data-dir='+$path+'"|--user-data-dir="'+$path+'"|--user-data-dir='+$path+')(?=\s|$)'
+    # The host supplies PrivateWeb, but WebView2 launches Chromium with its
+    # exact EBWebView child as --user-data-dir. This match also serves cleanup
+    # after the disposable user's profile directory may already be removed.
+    $dataDirectory=Join-Path ([IO.Path]::GetFullPath($PrivateWeb)) 'EBWebView'
     $runtimes=@(Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" |
-        Where-Object {$_.CommandLine -match $switch -and $_.CommandLine -notmatch '(?:^|\s)--type='})
+        Where-Object {Test-TranslationRuntimeCommand $_.CommandLine $dataDirectory})
     if($runtimes.Count -eq 1){return $runtimes[0]}
     if($runtimes.Count -gt 1){throw 'Private WebView fixture has more than one candidate runtime'}
 }
