@@ -182,6 +182,12 @@ try{
     $workerExit=$child.ReadExitCode()
     if($null -eq $workerExit){throw 'No verified ordinary-user translation exit code'}
     $complete=Read-TranslationWorkerEvidence 'worker-result.json'
+    $proxyCounters='a[0-9]{1,3}-g[0-9]{1,3}-d[0-9]{1,3}-y[0-9]{1,3}-c[0-9]{1,3}-f[0-9]{1,3}-e[0-9]{1,3}-i[0-9]{1,3}-x[0-9]{1,3}-h[0-9]{1,3}-v[0-9]{1,3}-r[0-9]{1,3}-o[0-9]{1,3}-u[0-9]{1,3}-p[0-9]{1,3}'
+    $proxyStages='ordinary-launch|ordinary-ready|default-consent-proxy|default-cancel-proxy|native-right-click-before|ordinary-reload|provider-settings-proxy|provider-handoff-click|provider-handoff-connect|provider-handoff-close|editable-shortcut|frame-shortcut|frame-context|private-shortcut'
+    if($complete -and $complete.nonce -ceq $nonce -and $complete.cancelProxy -is [string] -and
+       $complete.cancelProxy -cmatch ('\A'+$proxyCounters+'\z')){
+        Write-Host "Fenced Cancel proxy deltas: $($complete.cancelProxy) (accepted, Google, DeepL, Yandex, canaries, empty/idle, unknown data, owner image, pending)"
+    }
     if($workerExit -ne 0 -or !$armed -or !$positive -or !$complete -or
        $complete.nonce -cne $nonce -or $complete.status -cne 'passed' -or $complete.checkpoint -cne 'native'){
         $where=if($complete -and $complete.nonce -ceq $nonce -and $complete.checkpoint -cin 'setup','native'){$complete.checkpoint}else{'unknown'}
@@ -189,12 +195,13 @@ try{
         $detail='unknown'
         $vetoPattern='\A(?:default|provider)-consent-context-native-(?:foreground|tab-missing|ticket-not-live|ticket-busy|ticket-crashed|ticket-controller|ticket-suspend-pending|ticket-suspend-interface|ticket-suspend-query|ticket-asleep|ticket-document|ticket-source|ticket-source-mismatch|ticket-url|request-document|document-mismatch|sender-mismatch|target-query|target-missing|kind-query|editable-query|main-query|selection-query|kind-page|kind-image|kind-audio|kind-video|kind-unknown|editable|not-main|no-native-selection|uri-query|uri-invalid|uri-mismatch|callback-not-main-selected|callback-not-main-no-selection|callback-selected-post-selected-not-main|callback-selected-post-empty-not-main|callback-empty-post-selected-not-main|callback-empty-post-empty-not-main|callback-not-main-post-qualified-main|callback-not-main-post-main-no-selection|callback-not-main-post-unavailable)\z'
         $defaultPattern='\A(?:default|provider)-consent-button-(?:modal|layout-cancel|layout-copy|layout-open|layout-preview|layout-heading|layout-warning|dm-positive|dm-other|focus-unavailable|focus-positive|focus-other|dm-unknown-no-style|modifiers)\z'
-        if($where -ceq 'native' -and $complete.detail -is [string] -and ($complete.detail -cmatch $vetoPattern -or $complete.detail -cmatch $defaultPattern -or $complete.detail -cin @(
+        if($where -ceq 'native' -and $complete.detail -is [string] -and ($complete.detail -cmatch $vetoPattern -or $complete.detail -cmatch $defaultPattern -or
+            $complete.detail -cmatch ('\A(?:'+$proxyStages+')-net-'+$proxyCounters+'\z') -or $complete.detail -cin @(
             'bootstrap','installed-profile','fixture-seed','canary-launch','canary-connect','runtime-discovery',
             'guard-exited','arm-permit','armed-loopback-launch','armed-loopback-frame','armed-loopback-connect',
             'armed-loopback-probe-exit','armed-loopback-guard-exit','armed-loopback-runtime',
             'armed-loopback-close-post','armed-loopback-close-wait','armed-loopback-close-exit-code',
-            'ordinary-launch','ordinary-ready','default-consent-foreground','default-consent-select',
+            'ordinary-launch','ordinary-ready','ordinary-runtime-fence','default-consent-foreground','default-consent-select',
             'default-consent-popup','default-consent-dispatch','default-consent-menu-owner','default-consent-menu-popup',
             'default-consent-menu-pid','default-consent-menu-foreground','default-consent-menu-caption-unreadable',
             'default-consent-menu-caption-other','default-consent-context-native-ineligible','default-consent-context-no-witness',
@@ -203,7 +210,7 @@ try{
             'default-consent-context-mismatch','default-consent-context-witness-ambiguous',
             'default-consent-menu-dismiss','default-consent-dialog-discovery','default-consent-dialog-foreground','default-consent-text',
             'default-consent-button','default-consent-proxy','default-consent-clipboard','default-consent-cancel',
-            'default-cancel-child','default-cancel-proxy','default-cancel-clipboard',
+            'default-cancel-child','default-cancel-proxy','default-cancel-clipboard','default-cancel-source',
             'provider-settings-open','provider-settings-search','provider-settings-choice','provider-settings-proxy',
             'provider-settings-return','provider-consent-foreground','provider-consent-select','provider-consent-popup',
             'provider-consent-dispatch','provider-consent-menu-dismiss','provider-consent-menu-owner','provider-consent-menu-popup',

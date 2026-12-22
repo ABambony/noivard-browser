@@ -9,14 +9,52 @@ using System.Threading;
 public sealed class ImportTripwire : IDisposable {
     readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
     readonly Thread thread;
-    int attempts,translationCanaries,translationFencedCanaries,translationProviders;
+    readonly object gate = new object();
+    int attempts,completed;
+    readonly int[] categories=new int[10];
+    int runtimeOwners,otherOwners,unseenOwners;
+    string attestedRuntimeImage;
     readonly bool readTranslationProbe;
     volatile bool stopped;
     public string Url { get; private set; }
     public int Attempts { get { return Volatile.Read(ref attempts); } }
-    public int TranslationCanaries { get { return Volatile.Read(ref translationCanaries); } }
-    public int TranslationFencedCanaries { get { return Volatile.Read(ref translationFencedCanaries); } }
-    public int TranslationProviders { get { return Volatile.Read(ref translationProviders); } }
+    public int TranslationCanaries { get { lock(gate) return categories[0]; } }
+    public int TranslationFencedCanaries { get { lock(gate) return categories[1]; } }
+    public int TranslationProviders { get { lock(gate) return categories[3]; } } // Existing exact DeepL positive counter.
+
+    public sealed class ProbeCounts {
+        public readonly int Accepted,Completed,Canary,FencedCanary,Google,DeepL,Yandex,
+            Empty,Idle,OtherConnect,OtherRequest,Invalid,RuntimeOwner,OtherOwner,UnseenOwner;
+        internal ProbeCounts(int attempts,int complete,int[] kinds,int runtime,int other,int unseen) {
+            Accepted=attempts;Completed=complete;Canary=kinds[0];FencedCanary=kinds[1];
+            Google=kinds[2];DeepL=kinds[3];Yandex=kinds[4];Empty=kinds[5];Idle=kinds[6];
+            OtherConnect=kinds[7];OtherRequest=kinds[8];Invalid=kinds[9];
+            RuntimeOwner=runtime;OtherOwner=other;UnseenOwner=unseen;
+        }
+        public int Pending { get {return Accepted-Completed;} }
+        public int Providers { get {return Google+DeepL+Yandex;} }
+        public int OtherData { get {return OtherConnect+OtherRequest+Invalid;} }
+        static int N(int n) {return Math.Min(999,Math.Max(0,n));}
+        public string Delta(ProbeCounts before) {
+            // Only bounded numeric categories, never a raw request, PID, address, or image path.
+            return "a"+N(Accepted-before.Accepted)+"-g"+N(Google-before.Google)+
+                "-d"+N(DeepL-before.DeepL)+"-y"+N(Yandex-before.Yandex)+
+                "-c"+N(Canary-before.Canary)+"-f"+N(FencedCanary-before.FencedCanary)+
+                "-e"+N(Empty-before.Empty)+"-i"+N(Idle-before.Idle)+
+                "-x"+N(OtherConnect-before.OtherConnect)+"-h"+N(OtherRequest-before.OtherRequest)+
+                "-v"+N(Invalid-before.Invalid)+"-r"+N(RuntimeOwner-before.RuntimeOwner)+
+                "-o"+N(OtherOwner-before.OtherOwner)+"-u"+N(UnseenOwner-before.UnseenOwner)+"-p"+N(Pending);
+        }
+    }
+    public static ProbeCounts EmptyTranslationSnapshot() {return new ProbeCounts(0,0,new int[10],0,0,0);}
+    public ProbeCounts TranslationSnapshot() {
+        lock(gate) return new ProbeCounts(attempts,completed,categories,runtimeOwners,otherOwners,unseenOwners);
+    }
+    public void IdentifyRuntimeImage(string independentlyAttestedImage) {
+        if(Environment.OSVersion.Platform==PlatformID.Win32NT && readTranslationProbe &&
+           !String.IsNullOrEmpty(independentlyAttestedImage))
+            Volatile.Write(ref attestedRuntimeImage,independentlyAttestedImage);
+    }
 
     public ImportTripwire() : this(false) {}
     public ImportTripwire(bool readTranslationProbe) {
@@ -25,31 +63,119 @@ public sealed class ImportTripwire : IDisposable {
         Url = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port;
         thread = new Thread(Run); thread.IsBackground = true; thread.Start();
     }
+
+    // Exact synthetic authorities and exact provider landing authorities. A
+    // longer hostname, absolute URI, unexpected port or malformed line is not a match.
+    static readonly string[] ConnectAuthorities={
+        "noivard-translation-proxy.test:443","noivard-translation-fenced-proxy.test:443",
+        "translate.google.com:443","www.deepl.com:443","translate.yandex.ru:443",
+    };
+    static int ReadCategory(TcpClient client) {
+        var raw=new byte[192];
+        int count=0;
+        var clock=System.Diagnostics.Stopwatch.StartNew();
+        var stream=client.GetStream();
+        try {
+            while(count<raw.Length) {
+                int remaining=350-(int)clock.ElapsedMilliseconds;
+                if(remaining<=0)return count==0 ? 6 : 9;
+                client.ReceiveTimeout=remaining;
+                int b=stream.ReadByte();
+                if(b<0)return count==0 ? 5 : 9;
+                if(b==10) {
+                    if(count<2 || raw[count-1]!=13)return 9;
+                    var line=Encoding.ASCII.GetString(raw,0,count-1);
+                    if(!line.StartsWith("CONNECT ",StringComparison.Ordinal))return 8;
+                    int end=line.IndexOf(' ',8);
+                    if(end<=8)return 9;
+                    var suffix=line.Substring(end);
+                    if(suffix!=" HTTP/1.1" && suffix!=" HTTP/1.0")return 9;
+                    var authority=line.Substring(8,end-8);
+                    for(int i=0;i<ConnectAuthorities.Length;i++)
+                        if(authority.Equals(ConnectAuthorities[i],StringComparison.OrdinalIgnoreCase))return i;
+                    return 7;
+                }
+                if(raw.Length==count+1 || (count>0 && raw[count-1]==13) ||
+                   (b!=13 && (b<32 || b>126)))return 9;
+                raw[count++]=(byte)b;
+            }
+        } catch(IOException ex) {
+            var socket=ex.InnerException as SocketException;
+            return count==0 && socket!=null && (socket.SocketErrorCode==SocketError.TimedOut ||
+                socket.SocketErrorCode==SocketError.WouldBlock) ? 6 : 9;
+        } catch(SocketException ex) {
+            return count==0 && (ex.SocketErrorCode==SocketError.TimedOut ||
+                ex.SocketErrorCode==SocketError.WouldBlock) ? 6 : 9;
+        }
+        return 9;
+    }
+
+    [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr table,ref int size,bool order,uint family,int tableClass,uint reserved);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder path,ref int size);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr process);
+
+    static int NetworkPort(int port) {return (ushort)IPAddress.HostToNetworkOrder(unchecked((short)port));}
+    static int ClientOwner(TcpClient client,string expectedImage) {
+        // Diagnostic only. Match the exact reversed loopback TCP 4-tuple in
+        // the OS-owned table; never save identifiers or use them to permit data.
+        if(String.IsNullOrEmpty(expectedImage))return 0;
+        var remote=client.Client.RemoteEndPoint as IPEndPoint;
+        var local=client.Client.LocalEndPoint as IPEndPoint;
+        if(remote==null || local==null || !IPAddress.Loopback.Equals(remote.Address) ||
+           !IPAddress.Loopback.Equals(local.Address))return 0;
+        int size=0;
+        if(GetExtendedTcpTable(IntPtr.Zero,ref size,false,2,4,0)!=122 || size<4 || size>1048576)return 0;
+        IntPtr table=Marshal.AllocHGlobal(size);
+        try {
+            int allocation=size;
+            if(GetExtendedTcpTable(table,ref size,false,2,4,0)!=0)return 0;
+            int rows=Marshal.ReadInt32(table);
+            if(rows<0 || rows>(allocation-4)/24)return 0;
+            int portA=NetworkPort(remote.Port),portB=NetworkPort(local.Port);
+            int loopback=BitConverter.ToInt32(IPAddress.Loopback.GetAddressBytes(),0), pid=0;
+            for(int i=0;i<rows;i++){
+                int at=4+i*24;
+                if(Marshal.ReadInt32(table,at+4)!=loopback || Marshal.ReadInt32(table,at+12)!=loopback ||
+                   (Marshal.ReadInt32(table,at+8)&0xffff)!=portA ||
+                   (Marshal.ReadInt32(table,at+16)&0xffff)!=portB)continue;
+                int candidate=Marshal.ReadInt32(table,at+20);
+                if(candidate<=0 || (pid!=0 && candidate!=pid))return 0;
+                pid=candidate;
+            }
+            if(pid<=0)return 0;
+            var process=OpenProcess(0x1000,false,pid); // PROCESS_QUERY_LIMITED_INFORMATION.
+            if(process==IntPtr.Zero)return 0;
+            try {
+                var image=new StringBuilder(1024);int n=image.Capacity;
+                if(!QueryFullProcessImageName(process,0,image,ref n))return 0;
+                return image.ToString().Equals(expectedImage,StringComparison.OrdinalIgnoreCase) ? 1 : 2;
+            } finally {CloseHandle(process);}
+        } finally {Marshal.FreeHGlobal(table);}
+    }
+
     void Run() {
         while (!stopped) {
             try {
                 using (var client = listener.AcceptTcpClient()) {
-                    Interlocked.Increment(ref attempts);
-                    // No upstream connection or response, ever. For the
-                    // translation smoke only, recognize exact synthetic CONNECT
-                    // control lines without saving headers or arbitrary bytes.
-                    if(readTranslationProbe) {
-                        client.ReceiveTimeout=300;
-                        try {
-                            var raw=new byte[128];int count=0;var stream=client.GetStream();
-                            while(count<raw.Length) {
-                                int b=stream.ReadByte();if(b<0 || b==10)break;
-                                raw[count++]=(byte)b;
-                            }
-                            string line=Encoding.ASCII.GetString(raw,0,count).TrimEnd('\r');
-                            if(line=="CONNECT noivard-translation-proxy.test:443 HTTP/1.1")
-                                Interlocked.Increment(ref translationCanaries);
-                            if(line=="CONNECT noivard-translation-fenced-proxy.test:443 HTTP/1.1")
-                                Interlocked.Increment(ref translationFencedCanaries);
-                            if(line=="CONNECT www.deepl.com:443 HTTP/1.1")
-                                Interlocked.Increment(ref translationProviders);
-                        } catch(IOException) {} catch(SocketException) {}
+                    if(!readTranslationProbe) {
+                        Interlocked.Increment(ref attempts); // Old import detector remains accept-only.
+                        continue;
                     }
+                    lock(gate) attempts++;
+                    int owner=0, category=9;
+                    try {
+                        try {owner=ClientOwner(client,Volatile.Read(ref attestedRuntimeImage));}
+                        catch(SocketException) {} catch(EntryPointNotFoundException) {} catch(DllNotFoundException) {}
+                        category=ReadCategory(client);
+                    } catch(IOException) {} catch(SocketException) {}
+                    finally {
+                        lock(gate){
+                            categories[category]++;completed++;
+                            if(owner==1)runtimeOwners++;else if(owner==2)otherOwners++;else unseenOwners++;
+                        }
+                    }
+                    // No upstream connection or response, ever. Discard local bytes.
                 }
             } catch (SocketException) { if (!stopped) throw; }
               catch (ObjectDisposedException) { if (!stopped) throw; }

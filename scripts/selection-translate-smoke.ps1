@@ -6,7 +6,8 @@
     [switch]$InstalledDisposableRunner,
     [string]$ExpectedExeSha256,
     [hashtable]$TranslationBroker,
-    [ref]$NativeStage
+    [ref]$NativeStage,
+    [ref]$CancellationProxyEvidence
 )
 $ErrorActionPreference='Stop'
 function Set-TranslationNativeStage([string]$Stage) {
@@ -22,7 +23,7 @@ $installedFixture=$null
 Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs'),(Join-Path $PSScriptRoot 'browser-import-fixture.cs'),
     (Join-Path $PSScriptRoot 'omnibox-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-origin.cs')
 $s=[PageToolsOrigin]::new();$trip=[ImportTripwire]::new($true)
-$p=$null;$provider=$null;$guard=$null;$loopbackProbe=$null;$runtimeProcess=$null;$firewallName=$null;$fenceAuthorized=$false;$saved=@{}
+$p=$null;$provider=$null;$guard=$null;$loopbackProbe=$null;$runtimeProcess=$null;$ordinaryRuntimeProcess=$null;$firewallName=$null;$fenceAuthorized=$false;$saved=@{}
 $positiveParentId=0;$positiveStart=$null
 $t=[char]9;$n=[char]10;$utf8=[Text.UTF8Encoding]::new($false)
 $root=Join-Path ([IO.Path]::GetTempPath()) ('noivard-translation-'+[guid]::NewGuid().ToString('N'))
@@ -187,18 +188,61 @@ function Provider-Children {
     @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$($p.Id)" |
         Where-Object {$_.ExecutablePath -eq $exe})
 }
-function Assert-NoTranslation([string]$Stage,[int]$BeforeProxy,[uint32]$BeforeClip) {
+# The non-forwarding proxy can receive an accepted TCP socket without any
+# request. Wait briefly for classification before interpreting a boundary;
+# the raw total remains available in categorical evidence.
+function Read-TranslationProbe([ref]$Settled) {
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $changed=0L;$last=-1
+    do{
+        $snap=$trip.TranslationSnapshot()
+        if($snap.Accepted -ne $last){$last=$snap.Accepted;$changed=$watch.ElapsedMilliseconds}
+        if($snap.Pending -eq 0 -and $watch.ElapsedMilliseconds-$changed -ge 105){
+            $Settled.Value=$true
+            return $snap
+        }
+        Start-Sleep -Milliseconds 25
+    }while($watch.ElapsedMilliseconds -lt 1400)
+    $Settled.Value=$false
+    return $snap
+}
+function Assert-TranslationProxy([string]$Stage,$Before,[switch]$PrePermit,[switch]$AllowFencedDeepL) {
+    if($ordinaryRuntimeProcess -and $ordinaryRuntimeProcess.HasExited){
+        Set-TranslationNativeStage 'ordinary-runtime-fence'
+        throw 'Ordinary fixture runtime exited while testing translation'
+    }
+    $settled=$false
+    $now=Read-TranslationProbe ([ref]$settled)
+    # Only empty/no-byte sockets and exact reserved fixture canaries can be
+    # ambient. Every unknown CONNECT, real non-provider request, or invalid
+    # partial request remains a failure, irrespective of process attribution.
+    $wrongProvider=if($PrePermit){$now.Providers -ne 0}
+        elseif($AllowFencedDeepL){$now.Google -ne 0 -or $now.Yandex -ne 0 -or $now.DeepL -lt $Before.DeepL}
+        else{$now.Providers -ne $Before.Providers}
+    if(!$settled -or $wrongProvider -or $now.OtherData -ne $Before.OtherData){
+        Set-TranslationNativeStage "$Stage-net-$($now.Delta($Before))"
+        throw 'Forbidden or unclassified data reached the strictly non-forwarding fixture proxy'
+    }
+    return $now
+}
+function Assert-NoTranslation([string]$Stage,$BeforeProxy,[uint32]$BeforeClip) {
     Set-TranslationNativeStage $Stage
     $wait=[Diagnostics.Stopwatch]::StartNew()
     do{
         if([ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero -or
-            @(Provider-Children).Count -ne 0 -or $trip.Attempts -ne $BeforeProxy -or
+            @(Provider-Children).Count -ne 0 -or
             [PageToolsFixture]::GetClipboardSequenceNumber() -ne $BeforeClip){
             throw 'A prohibited shortcut produced a consent or handoff'
         }
+        $fast=$trip.TranslationSnapshot()
+        if($fast.Providers -ne $BeforeProxy.Providers -or $fast.OtherData -ne $BeforeProxy.OtherData){
+            $null=Assert-TranslationProxy $Stage $BeforeProxy
+        }
         Start-Sleep -Milliseconds 80
     }while($wait.ElapsedMilliseconds -lt 2200)
+    $null=Assert-TranslationProxy $Stage $BeforeProxy
 }
+
 function Assert-FrameShortcut([string]$Route,[uint32]$BeforeClip) {
     Set-TranslationNativeStage 'frame-navigation'
     Focus-FixtureBrowser
@@ -211,7 +255,7 @@ function Assert-FrameShortcut([string]$Route,[uint32]$BeforeClip) {
     Click-FixturePage .36 .60 $false
     $null=Await {$p.MainWindowTitle -like 'Probe-Child-Selected*'} 'child document focus and selection'
     Assert-FixtureForeground
-    $beforeProxy=$trip.Attempts
+    $beforeProxy=Assert-TranslationProxy 'frame-shortcut' $postPositive
     $beforeChord=$s.Loads('/translate-child-chord')
     Set-TranslationNativeStage 'frame-shortcut'
     [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
@@ -279,6 +323,34 @@ try{
                 $trip.Attempts -eq 6 -and $trip.TranslationCanaries -eq 1 -and
                     $trip.TranslationFencedCanaries -eq 1 -and $trip.TranslationProviders -eq 1
             } 'exact and separate fixture CONNECT classifiers'
+            $classified=$trip.TranslationSnapshot()
+            if($classified.Empty -ne 1 -or $classified.Providers -ne 1 -or $classified.OtherConnect -ne 2 -or
+               $classified.OtherData -ne 2 -or $classified.Pending -ne 0){
+                throw 'Fixture baseline did not classify empty and unrelated sockets independently'
+            }
+            $check=[ImportTripwire]::new($true)
+            try{
+                foreach($line in @(
+                    "CONNECT TRANSLATE.GOOGLE.COM:443 HTTP/1.1`r`n",
+                    "CONNECT translate.yandex.ru:443 HTTP/1.0`r`n",
+                    "GET http://unrelated.test/ HTTP/1.1`r`n",
+                    "CONNECT translate.google.com.invalid:443 HTTP/1.1`r`n",
+                    "CONNECT www.deepl.com:443 HTTP/1.1`n",
+                    "CONNECT translate.yandex.ru:443 HTTP/1.1")){
+                    $conn=[Net.Sockets.TcpClient]::new()
+                    try{
+                        $conn.Connect('127.0.0.1',([uri]$check.Url).Port)
+                        $bytes=[Text.Encoding]::ASCII.GetBytes($line)
+                        $conn.GetStream().Write($bytes,0,$bytes.Length)
+                    }finally{$conn.Dispose()}
+                }
+                $null=Await {
+                    $snap=$check.TranslationSnapshot()
+                    $snap.Completed -eq 6 -and $snap.Google -eq 1 -and $snap.Yandex -eq 1 -and
+                    $snap.DeepL -eq 0 -and $snap.OtherConnect -eq 1 -and
+                    $snap.OtherRequest -eq 1 -and $snap.Invalid -eq 2
+                } 'bounded provider union, HTTP and malformed first-line classification'
+            }finally{$check.Dispose()}
         }finally{$client.Dispose()}
         'PASS: shared helpers compile, synthetic selection fixture and non-forwarding proxy work. No Windows UI.'
         return
@@ -332,6 +404,7 @@ try{
             Install-TranslationEgressFence $firewallName $runtimeImage
         }
         $fenceAuthorized=$true
+        $trip.IdentifyRuntimeImage($runtimeImage)
         # The post-arm probe has a distinct reserved hostname and counter:
         # a delayed CONNECT from the original guard cannot satisfy it.
         Set-TranslationNativeStage 'armed-loopback-launch'
@@ -364,6 +437,13 @@ try{
         $loopbackProbe.Dispose();$loopbackProbe=$null
         Write-Host 'Verified Medium private fixture, fresh reserved loopback CONNECT and active program-only WebView2 egress block'
     }
+    $ordinarySettled=$false
+    $beforeOrdinary=Read-TranslationProbe ([ref]$ordinarySettled)
+    if(!$ordinarySettled -or $beforeOrdinary.Providers -ne 0 -or $beforeOrdinary.OtherData -ne 0){
+        $empty=[ImportTripwire]::EmptyTranslationSnapshot()
+        Set-TranslationNativeStage "ordinary-launch-net-$($beforeOrdinary.Delta($empty))"
+        throw 'Proxy was unsettled or received forbidden data before ordinary fixture launch'
+    }
     Set-TranslationNativeStage 'ordinary-launch'
     if($InstalledDisposableRunner){$env:NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS='1'}
     $p=New-Browser @()
@@ -375,14 +455,36 @@ try{
     $shell=New-Object -ComObject WScript.Shell
     Set-TranslationNativeStage 'ordinary-ready'
     $null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'synthetic local article'
+    if($InstalledDisposableRunner){
+        Set-TranslationNativeStage 'ordinary-runtime-fence'
+        $ordinaryWeb=Join-Path $profile 'Web'
+        $ordinaryRuntime=Await {Get-TranslationPrivateRuntime $ordinaryWeb} 'exact ordinary WebView2 fixture runtime'
+        if($ordinaryRuntime.ExecutablePath -ine $runtimeImage -or
+           $ordinaryRuntime.ProcessId -eq $runtimeProcess.Id -or !$fenceAuthorized -or
+           $runtimeProcess.HasExited -or $guard.HasExited){
+            throw 'Ordinary WebView2 is not under the same independently fenced executable'
+        }
+        $runtimeOwner=Invoke-CimMethod -InputObject $ordinaryRuntime -MethodName GetOwnerSid -ErrorAction Stop
+        if($runtimeOwner.ReturnValue -ne 0 -or
+           $runtimeOwner.Sid -cne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
+           $ordinaryRuntime.SessionId -ne $p.SessionId){
+            throw 'Ordinary WebView2 is not owned by the disposable fixture session'
+        }
+        $ordinaryRuntimeProcess=Get-Process -Id $ordinaryRuntime.ProcessId -ErrorAction Stop
+        $null=$ordinaryRuntimeProcess.Handle
+        if($ordinaryRuntimeProcess.HasExited){throw 'Ordinary fenced runtime exited before gestures'}
+    }
     $clip=[PageToolsFixture]::GetClipboardSequenceNumber()
-    $base=$trip.Attempts
+    $base=Assert-TranslationProxy 'ordinary-ready' $beforeOrdinary -PrePermit
     $dlg=Preview-Selection 'Google Translate' 'default-consent'
     Assert-TranslationDefault $dlg 'default-consent'
-    Set-TranslationNativeStage 'default-consent-proxy'
-    if($trip.Attempts -ne $base){throw 'Displaying a preview unexpectedly touched the proxy'}
+    $null=Assert-TranslationProxy 'default-consent-proxy' $base -PrePermit
     Set-TranslationNativeStage 'default-consent-clipboard'
     if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Displaying a preview changed Clipboard sequence'}
+    $beforeCancel=Assert-TranslationProxy 'default-consent-proxy' $base -PrePermit
+    $p.Refresh()
+    $beforeCancelTitle=$p.MainWindowTitle
+    $beforeCancelLoads=$s.Loads('/translate')
     Set-TranslationNativeStage 'default-consent-cancel'
     Assert-FixtureConsent $dlg
     # Exercise Enter without changing focus or choosing a button by ID.
@@ -391,10 +493,15 @@ try{
     Start-Sleep -Milliseconds 400
     Set-TranslationNativeStage 'default-cancel-child'
     if(@(Provider-Children).Count -ne 0){throw 'Cancel opened a provider'}
-    Set-TranslationNativeStage 'default-cancel-proxy'
-    if($trip.Attempts -ne $base){throw 'Cancel touched the proxy'}
+    Set-TranslationNativeStage 'default-cancel-source'
+    $p.Refresh()
+    if($p.HasExited -or $p.MainWindowTitle -cne $beforeCancelTitle -or $s.Loads('/translate') -ne $beforeCancelLoads){
+        throw 'Cancel changed the original synthetic page'
+    }
     Set-TranslationNativeStage 'default-cancel-clipboard'
     if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Cancel changed Clipboard sequence'}
+    $afterCancel=Assert-TranslationProxy 'default-cancel-proxy' $base -PrePermit
+    if($CancellationProxyEvidence){$CancellationProxyEvidence.Value=$afterCancel.Delta($beforeCancel)}
 
     Set-TranslationNativeStage 'native-right-click-before'
     Focus-FixtureBrowser
@@ -408,7 +515,8 @@ try{
     }
     [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone
-    if((Context-Witness $nativeSequence) -cne 'ready' -or $trip.Attempts -ne $base -or
+    $null=Assert-TranslationProxy 'native-right-click-before' $base -PrePermit
+    if((Context-Witness $nativeSequence) -cne 'ready' -or
         [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip -or
         [ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero){
         throw 'The verified right-click witness was not isolated'
@@ -419,7 +527,8 @@ try{
     $expectedReload=$s.Loads('/translate')+1
     Keys '^r'
     $null=Await {$s.Loads('/translate') -eq $expectedReload -and $p.MainWindowTitle -like 'Probe-Translate*'} 'fresh document after the real reload'
-    if($trip.Attempts -ne $base -or [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){
+    $null=Assert-TranslationProxy 'ordinary-reload' $base -PrePermit
+    if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){
         throw 'Reload changed the provider or clipboard evidence'
     }
 
@@ -437,8 +546,7 @@ try{
     Keys '{HOME}{DOWN}{ENTER}' $popup
     Menu-Gone
     $null=Await {(Get-Content -Raw -LiteralPath $file).Contains("O$($t)50$($t)1")} 'DeepL chosen in Settings'
-    Set-TranslationNativeStage 'provider-settings-proxy'
-    if($trip.Attempts -ne $base){throw 'Changing the provider touched the proxy'}
+    $null=Assert-TranslationProxy 'provider-settings-proxy' $base -PrePermit
     Set-TranslationNativeStage 'provider-settings-return'
     Focus-FixtureBrowser
     Keys '^1';$null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'same reloaded local article after Settings'
@@ -462,6 +570,7 @@ try{
     }
     Set-TranslationNativeStage 'provider-handoff-click'
     Assert-FixtureConsent $dlg
+    $positiveBaseline=Assert-TranslationProxy 'provider-handoff-click' $base -PrePermit
     $beforeOpen=$trip.TranslationProviders
     if($beforeOpen -ne 0){throw 'Provider was contacted before explicit positive fixture action'}
     $positiveParentId=$p.Id
@@ -486,11 +595,13 @@ try{
     } 'provider address is the exact empty landing URL'
     Set-TranslationNativeStage 'provider-handoff-connect'
     $null=Await {$trip.TranslationProviders -gt $beforeOpen} 'exact private provider CONNECT at the non-forwarding proxy'
+    $null=Assert-TranslationProxy 'provider-handoff-connect' $positiveBaseline -AllowFencedDeepL
     Set-TranslationNativeStage 'provider-handoff-clipboard'
     if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Open without copying changed Clipboard sequence'}
     Set-TranslationNativeStage 'provider-handoff-close'
     if(!$provider.CloseMainWindow() -or !$provider.WaitForExit(12000)){throw 'Synthetic provider window did not close'}
     $provider.Dispose();$provider=$null
+    $postPositive=Assert-TranslationProxy 'provider-handoff-close' $positiveBaseline -AllowFencedDeepL
 
     Set-TranslationNativeStage 'editable-foreground'
     # Native negative cases do not trigger arbitrary existing context commands.
@@ -507,12 +618,13 @@ try{
     [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone
     Assert-FixtureForeground
-    $editProxy=$trip.Attempts
+    $editProxy=Assert-TranslationProxy 'editable-shortcut' $postPositive
     [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
     Assert-NoTranslation 'editable-shortcut' $editProxy $clip
     Assert-FrameShortcut 'translate-frame-same' $clip
     Assert-FrameShortcut 'translate-frame-nested' $clip
     Close-Browser;$p=$null
+    if($ordinaryRuntimeProcess){$ordinaryRuntimeProcess.Dispose();$ordinaryRuntimeProcess=$null}
     $plain=[IO.File]::ReadAllText($file)
     if($plain.Contains('Ordinary selected thyme') -or $plain.Contains($landing)){throw 'Ordinary browser profile retained translation payload/destination'}
     $hash=(Get-FileHash -LiteralPath $file).Hash
@@ -526,7 +638,7 @@ try{
     $null=Await {$p.MainWindowTitle -like '*Приватно*' -and $s.Loads('/translate') -eq $expectedPrivateOpen} 'private local fixture document'
     Set-TranslationNativeStage 'private-foreground'
     Focus-FixtureBrowser
-    $privateProxy=$trip.Attempts
+    $privateProxy=Assert-TranslationProxy 'private-shortcut' $postPositive
     $null=Select-FixtureSnippet 'private'
     Set-TranslationNativeStage 'private-refusal'
     Click-FixturePage .36 .16 $true
@@ -554,6 +666,7 @@ try{
         }
     }
     if($positiveParentId){Stop-TranslationFixtureChildren $positiveParentId $positiveStart $exe}
+    if($ordinaryRuntimeProcess){$ordinaryRuntimeProcess.Dispose()}
     if($runtimeProcess){
         if(!$runtimeProcess.WaitForExit(6000)){
             $runtimeProcess.Kill($true)
