@@ -35,8 +35,38 @@ function Await([scriptblock]$probe,[string]$what,[int]$seconds=22) {
     }while($d.Elapsed.TotalSeconds -lt $seconds)
     throw "Timed out: $what"
 }
-function Keys([string]$text) {
-    if(![ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner)){throw 'Refusing keys outside verified fixture window'}
+function Assert-FixtureForeground {
+    if([PageToolsFixture]::ReadyBrowserFrame($p.Id) -ne $owner -or
+       [ServiceSmoke]::GetForegroundWindow() -ne $owner){
+        throw 'Refusing input outside the exact visible fixture browser'
+    }
+}
+function Focus-FixtureBrowser {
+    # A newly created WebView can change activation after the HWND first appears.
+    # Reacquire after document readiness; never send keys to acquire focus.
+    $activation=[Diagnostics.Stopwatch]::StartNew()
+    $null=Await {
+        if([PageToolsFixture]::ReadyBrowserFrame($p.Id) -ne $owner){
+            throw 'Lost the unique fixture browser frame while acquiring focus'
+        }
+        if([ServiceSmoke]::GetForegroundWindow() -eq $owner){return $true}
+        if($activation.ElapsedMilliseconds -ge 240){
+            $null=$shell.AppActivate($p.Id)
+            $activation.Restart()
+        }
+        return $false
+    } 'verified fixture browser foreground' 8
+    Assert-FixtureForeground
+}
+function Click-FixturePage([double]$x,[double]$y,[bool]$right) {
+    Assert-FixtureForeground
+    [PageToolsFixture]::ClickPage($owner,$x,$y,$right)
+}
+function Keys([string]$text,[IntPtr]$popup=[IntPtr]::Zero) {
+    if($popup -ne [IntPtr]::Zero -and [PageToolsFixture]::Owned($owner,'NOIVARDPopup') -ne $popup){
+        throw 'Refusing keys after the verified fixture popup changed'
+    }
+    Assert-FixtureForeground
     $shell.SendKeys($text)
 }
 function Assert-ArmedLoopbackLive {
@@ -68,21 +98,36 @@ function Menu {
 function Menu-Gone {
     $null=Await {[PageToolsFixture]::Owned($owner,'NOIVARDPopup') -eq [IntPtr]::Zero} 'owned context popup dismissed'
 }
-function Preview-Selection([string]$name) {
+function Assert-FixtureConsent([IntPtr]$dialog) {
+    if([ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne $dialog -or
+       [ServiceSmoke]::GetForegroundWindow() -ne $dialog){
+        throw 'Refusing to read or click a different consent dialog'
+    }
+}
+function Preview-Selection([string]$name,[string]$phase) {
+    Set-TranslationNativeStage "$phase-foreground"
+    Focus-FixtureBrowser
     # The disposable test page selects exactly one span on a physical click.
-    [PageToolsFixture]::ClickPage($owner,.36,.16,$false)
+    Set-TranslationNativeStage "$phase-select"
+    Click-FixturePage .36 .16 $false
     $null=Await {$p.MainWindowTitle -like 'Probe-Selected*'} 'synthetic selected span'
-    [PageToolsFixture]::ClickPage($owner,.36,.16,$true)
-    $null=Menu
-    Keys '{HOME}{ENTER}'
+    Set-TranslationNativeStage "$phase-popup"
+    Click-FixturePage .36 .16 $true
+    $popup=Menu
+    Set-TranslationNativeStage "$phase-dispatch"
+    Keys '{HOME}{ENTER}' $popup
+    Set-TranslationNativeStage "$phase-dialog"
     $dlg=Modal
+    $null=Await {[ServiceSmoke]::GetForegroundWindow() -eq $dlg} 'foreground consent only'
+    Assert-FixtureConsent $dlg
+    Set-TranslationNativeStage "$phase-text"
     $text=Get-ConsentText $dlg
     if(!$text.Contains('Ordinary selected thyme') -or !$text.Contains($name) -or
        $text.Contains('Neighbor Cedar') -or $text.Contains('Editable Amber') -or
        $text.Contains('Hidden Rowan')){
         throw 'Consent preview did not contain only the approved synthetic selection/provider'
     }
-    $null=Await {[ServiceSmoke]::GetForegroundWindow() -eq $dlg} 'foreground consent only'
+    Assert-FixtureConsent $dlg
     return $dlg
 }
 function Get-ConsentText([IntPtr]$h) {
@@ -232,39 +277,56 @@ try{
     }
     Set-TranslationNativeStage 'ordinary-launch'
     $p=New-Browser @()
-    $owner=Await {if($p.MainWindowHandle){$p.MainWindowHandle}} 'ordinary browser frame'
-    $shell=New-Object -ComObject WScript.Shell;$null=$shell.AppActivate($p.Id)
+    $owner=Await {
+        $h=[PageToolsFixture]::ReadyBrowserFrame($p.Id)
+        if($h -ne [IntPtr]::Zero){$h}
+    } 'unique ordinary browser frame'
+    $shell=New-Object -ComObject WScript.Shell
     Set-TranslationNativeStage 'ordinary-ready'
     $null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'synthetic local article'
     $clip=[PageToolsFixture]::GetClipboardSequenceNumber()
     $base=$trip.Attempts
-    Set-TranslationNativeStage 'default-consent'
-    $dlg=Preview-Selection 'Google Translate'
+    $dlg=Preview-Selection 'Google Translate' 'default-consent'
+    Set-TranslationNativeStage 'default-consent-button'
     $default=[ImportUi]::DefaultButton($dlg)
     if($default -notin 2,7){throw "Consent did not default to Cancel/No ($default)"}
-    if($trip.Attempts -ne $base -or [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){
-        throw 'Displaying a preview unexpectedly touched the proxy or Clipboard'
-    }
+    Set-TranslationNativeStage 'default-consent-proxy'
+    if($trip.Attempts -ne $base){throw 'Displaying a preview unexpectedly touched the proxy'}
+    Set-TranslationNativeStage 'default-consent-clipboard'
+    if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Displaying a preview changed Clipboard sequence'}
+    Set-TranslationNativeStage 'default-consent-cancel'
+    Assert-FixtureConsent $dlg
     [ImportUi]::ClickButton($dlg,$default)
     $null=Await {[ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -eq [IntPtr]::Zero} 'consent cancelled'
     Start-Sleep -Milliseconds 400
-    if(@(Provider-Children).Count -ne 0 -or $trip.Attempts -ne $base -or [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){
-        throw 'Cancel opened a provider, hit the proxy or changed Clipboard sequence'
-    }
+    Set-TranslationNativeStage 'default-cancel-child'
+    if(@(Provider-Children).Count -ne 0){throw 'Cancel opened a provider'}
+    Set-TranslationNativeStage 'default-cancel-proxy'
+    if($trip.Attempts -ne $base){throw 'Cancel touched the proxy'}
+    Set-TranslationNativeStage 'default-cancel-clipboard'
+    if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Cancel changed Clipboard sequence'}
 
     # Pick a service in normal Settings; no provider is opened by changing it.
-    Set-TranslationNativeStage 'provider-settings'
-    Keys '^,'
+    Set-TranslationNativeStage 'provider-settings-open'
+    Focus-FixtureBrowser
+    [ServiceSmoke]::PressSettingsShortcut($owner)
     $null=Await {$p.MainWindowTitle -like 'Основные*'} 'normal Settings'
+    Set-TranslationNativeStage 'provider-settings-search'
+    Assert-FixtureForeground
     [ImportUi]::Search($owner,'Сервис перевода');Start-Sleep -Milliseconds 350
     [ServiceSmoke]::SelectFirstSettingsResult($owner)
-    $null=Menu
-    Keys '{HOME}{DOWN}{ENTER}';Menu-Gone
+    $popup=Menu
+    Set-TranslationNativeStage 'provider-settings-choice'
+    Keys '{HOME}{DOWN}{ENTER}' $popup
+    Menu-Gone
     $null=Await {(Get-Content -Raw -LiteralPath $file).Contains("O$($t)50$($t)1")} 'DeepL chosen in Settings'
+    Set-TranslationNativeStage 'provider-settings-proxy'
     if($trip.Attempts -ne $base){throw 'Changing the provider touched the proxy'}
+    Set-TranslationNativeStage 'provider-settings-return'
+    Focus-FixtureBrowser
     Keys '^1';$null=Await {$p.MainWindowTitle -like 'Probe-Selected*'} 'same local article after Settings'
-    Set-TranslationNativeStage 'provider-consent'
-    $dlg=Preview-Selection 'DeepL'
+    $dlg=Preview-Selection 'DeepL' 'provider-consent'
+    Set-TranslationNativeStage 'provider-consent-button'
     if([ImportUi]::DefaultButton($dlg) -ne 2){
         throw 'This runtime only offers the MessageBox fallback; do not exercise positive copy in the automated fixture'
     }
@@ -284,12 +346,14 @@ try{
     }else{
         Test-TranslationEgressPolicy $firewallName $runtimeImage
     }
-    Set-TranslationNativeStage 'provider-handoff'
+    Set-TranslationNativeStage 'provider-handoff-click'
+    Assert-FixtureConsent $dlg
     $beforeOpen=$trip.TranslationProviders
     if($beforeOpen -ne 0){throw 'Provider was contacted before explicit positive fixture action'}
     $positiveParentId=$p.Id
     $positiveStart=[DateTime]::UtcNow.AddSeconds(-1)
     [ImportUi]::ClickButton($dlg,101) # Closed local proxy only; never paste or submit text.
+    Set-TranslationNativeStage 'provider-handoff-child'
     $child=Await {$cs=Provider-Children;if($cs.Count -eq 1){$cs[0]}} 'one isolated provider process'
     $provider=Get-Process -Id $child.ProcessId
     [SmokeMediumBrowser]::AssertMedium($provider)
@@ -298,35 +362,52 @@ try{
        $child.CommandLine.Contains('Ordinary selected thyme')){
         throw 'Unexpected provider process destination or non-private handoff'
     }
+    Set-TranslationNativeStage 'provider-handoff-address'
     $null=Await {
         $provider.Refresh()
         !$provider.HasExited -and $provider.MainWindowHandle -ne [IntPtr]::Zero -and
           [OmniboxFixture]::EditText($provider.MainWindowHandle,101) -ceq $landing
     } 'provider address is the exact empty landing URL'
+    Set-TranslationNativeStage 'provider-handoff-connect'
     $null=Await {$trip.TranslationProviders -gt $beforeOpen} 'exact private provider CONNECT at the non-forwarding proxy'
+    Set-TranslationNativeStage 'provider-handoff-clipboard'
     if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Open without copying changed Clipboard sequence'}
+    Set-TranslationNativeStage 'provider-handoff-close'
     if(!$provider.CloseMainWindow() -or !$provider.WaitForExit(12000)){throw 'Synthetic provider window did not close'}
     $provider.Dispose();$provider=$null
 
-    Set-TranslationNativeStage 'editable-refusal'
+    Set-TranslationNativeStage 'editable-foreground'
     # Native negative cases do not trigger arbitrary existing context commands.
-    $null=$shell.AppActivate($p.Id)
-    [PageToolsFixture]::ClickPage($owner,.4,.64,$false)
+    Focus-FixtureBrowser
+    Set-TranslationNativeStage 'editable-select'
+    Click-FixturePage .4 .64 $false
     $null=Await {$p.MainWindowTitle -like 'Probe-Editable*'} 'editable control selected'
-    [PageToolsFixture]::ClickPage($owner,.4,.64,$true);$null=Menu;Keys '{ESC}';Menu-Gone
+    Set-TranslationNativeStage 'editable-refusal'
+    Click-FixturePage .4 .64 $true
+    $popup=Menu
+    Keys '{ESC}' $popup
+    Menu-Gone
     if([ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero){throw 'Editable context automatically created a translation prompt'}
     Close-Browser;$p=$null
     $plain=[IO.File]::ReadAllText($file)
     if($plain.Contains('Ordinary selected thyme') -or $plain.Contains($landing)){throw 'Ordinary browser profile retained translation payload/destination'}
     $hash=(Get-FileHash -LiteralPath $file).Hash
-    Set-TranslationNativeStage 'private-refusal'
+    Set-TranslationNativeStage 'private-ready'
     $p=New-Browser @('--private',"$($s.Url)/translate")
-    $owner=Await {if($p.MainWindowHandle){$p.MainWindowHandle}} 'private browser frame'
-    $null=$shell.AppActivate($p.Id)
+    $owner=Await {
+        $h=[PageToolsFixture]::ReadyBrowserFrame($p.Id)
+        if($h -ne [IntPtr]::Zero){$h}
+    } 'unique private browser frame'
     $null=Await {$p.MainWindowTitle -like '*Приватно*' -and $s.Loads('/translate') -eq 2} 'private local fixture document'
+    Set-TranslationNativeStage 'private-foreground'
+    Focus-FixtureBrowser
     $privateProxy=$trip.Attempts
-    [PageToolsFixture]::ClickPage($owner,.36,.16,$false)
-    [PageToolsFixture]::ClickPage($owner,.36,.16,$true);$null=Menu;Keys '{ESC}';Menu-Gone
+    Set-TranslationNativeStage 'private-refusal'
+    Click-FixturePage .36 .16 $false
+    Click-FixturePage .36 .16 $true
+    $popup=Menu
+    Keys '{ESC}' $popup
+    Menu-Gone
     if([ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero -or
        @(Provider-Children).Count -ne 0 -or $trip.Attempts -ne $privateProxy -or
        [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Private selection caused a handoff'}

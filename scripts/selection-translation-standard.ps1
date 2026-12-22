@@ -192,8 +192,17 @@ try{
             'guard-exited','arm-permit','armed-loopback-launch','armed-loopback-frame','armed-loopback-connect',
             'armed-loopback-probe-exit','armed-loopback-guard-exit','armed-loopback-runtime',
             'armed-loopback-close-post','armed-loopback-close-wait','armed-loopback-close-exit-code',
-            'ordinary-launch','ordinary-ready','default-consent','provider-settings','provider-consent',
-            'positive-permit','provider-handoff','editable-refusal','private-refusal','profile-isolation','native-proof')){
+            'ordinary-launch','ordinary-ready','default-consent-foreground','default-consent-select',
+            'default-consent-popup','default-consent-dispatch','default-consent-dialog','default-consent-text',
+            'default-consent-button','default-consent-proxy','default-consent-clipboard','default-consent-cancel',
+            'default-cancel-child','default-cancel-proxy','default-cancel-clipboard',
+            'provider-settings-open','provider-settings-search','provider-settings-choice','provider-settings-proxy',
+            'provider-settings-return','provider-consent-foreground','provider-consent-select','provider-consent-popup',
+            'provider-consent-dispatch','provider-consent-dialog','provider-consent-text','provider-consent-button',
+            'positive-permit','provider-handoff-click','provider-handoff-child','provider-handoff-address',
+            'provider-handoff-connect','provider-handoff-clipboard','provider-handoff-close',
+            'editable-foreground','editable-select','editable-refusal','private-ready','private-foreground',
+            'private-refusal','profile-isolation','native-proof')){
             $detail=$complete.detail
         }
         throw "Ordinary-user translation did not pass its complete native assertions (exit $workerExit; phase $where; stage $detail)"
