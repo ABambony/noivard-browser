@@ -221,11 +221,12 @@ try{
             throw 'The attested private runtime changed during the fenced loopback check'
         }
         Assert-ArmedLoopbackLive
-        Set-TranslationNativeStage 'armed-loopback-close'
+        Set-TranslationNativeStage 'armed-loopback-close-post'
         [PageToolsFixture]::CloseBrowserFrame($loopbackProbe.Id,$probeFrame)
-        if(!$loopbackProbe.WaitForExit(12000) -or $loopbackProbe.ExitCode -ne 0){
-            throw 'Synthetic fenced loopback browser did not close'
-        }
+        Set-TranslationNativeStage 'armed-loopback-close-wait'
+        if(!$loopbackProbe.WaitForExit(12000)){throw 'Synthetic fenced loopback browser did not close'}
+        Set-TranslationNativeStage 'armed-loopback-close-exit-code'
+        if($loopbackProbe.ExitCode -ne 0){throw 'Synthetic fenced loopback browser did not close cleanly'}
         $loopbackProbe.Dispose();$loopbackProbe=$null
         Write-Host 'Verified Medium private fixture, fresh reserved loopback CONNECT and active program-only WebView2 egress block'
     }

@@ -225,6 +225,10 @@ public static class SmokeMediumBrowser {
             child=Process.GetProcessById(pi.pid);
             if(child.SessionId!=session)
                 throw new InvalidOperationException("Standard browser did not inherit the test desktop session");
+            // A PID-only Process cannot read ExitCode after exit. Retain the
+            // verified child while it is still suspended and pi.process is open.
+            if(child.SafeHandle.IsInvalid)
+                throw new InvalidOperationException("Could not retain the verified fixture browser handle");
             if(ResumeThread(pi.thread)!=1)throw Last("Resume verified Medium NOIVARD fixture");
             resumed=true;
             Console.WriteLine("Verified exact Medium, non-elevated fixture browser via "+source);
