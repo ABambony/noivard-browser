@@ -10,6 +10,7 @@ pub(crate) struct Request {
     pub location: [i32; 2],
     pub(crate) document: Option<u64>,
     pub(crate) sender: H,
+    translation: Result<String, &'static str>,
 }
 impl Drop for Request {
     fn drop(&mut self) {
@@ -27,31 +28,59 @@ impl Request {
             call!(self.args,6,i32=>id);
         }
     }
-    // The native target is read synchronously on its owner STA. No selected
-    // text is read; errors are fixed categories, not COM values or site data.
-    pub unsafe fn translation_origin(&self) -> Result<String, &'static str> {
-        let mut target = 0;
-        if call!(self.args,4,*mut H=>&mut target) < 0 {
-            dropref(target);
-            return Err("target-query");
-        }
-        if target == 0 {
-            return Err("target-missing");
-        }
-        let origin = (|| {
-            translation_allowed(target)?;
-            let mut value = 0;
-            let hr = call!(target,6,*mut H=>&mut value); // PageUri
-            let url = if hr >= 0 { readw(value as _) } else { String::new() };
-            if value != 0 {
-                CoTaskMemFree(value);
+    // The native callback snapshot is the sole eligibility proof. A late
+    // read is only a fixed diagnostic and can never authorize a denied target.
+    pub unsafe fn translation_origin(&self, compare_deferred: bool) -> Result<&str, &'static str> {
+        match self.translation.as_deref() {
+            Ok(url) => Ok(url),
+            Err(&reason) if matches!(reason, "not-main" | "not-main-no-selection") => {
+                let selected = reason == "not-main";
+                Err(if compare_deferred {
+                    compare_frame_flags(selected, capture_translation(self.args).as_deref())
+                } else if selected {
+                    "callback-not-main-selected"
+                } else {
+                    "callback-not-main-no-selection"
+                })
             }
-            if hr < 0 { return Err("uri-query"); }
-            web(&url).then_some(url).ok_or("uri-invalid")
-        })();
-        dropref(target);
-        origin
+            Err(&reason) => Err(reason),
+        }
     }
+}
+fn compare_frame_flags(selected: bool, deferred: Result<&str, &&'static str>) -> &'static str {
+    match deferred {
+        Ok(_) => "callback-not-main-post-qualified-main",
+        Err(&"not-main") if selected => "callback-selected-post-selected-not-main",
+        Err(&"not-main") => "callback-empty-post-selected-not-main",
+        Err(&"not-main-no-selection") if selected => "callback-selected-post-empty-not-main",
+        Err(&"not-main-no-selection") => "callback-empty-post-empty-not-main",
+        Err(&"no-native-selection") => "callback-not-main-post-main-no-selection",
+        Err(_) => "callback-not-main-post-unavailable",
+    }
+}
+// Read only native privacy metadata; get_SelectionText is never called.
+unsafe fn capture_translation(args: H) -> Result<String, &'static str> {
+    let mut target = 0;
+    if call!(args,4,*mut H=>&mut target) < 0 {
+        dropref(target);
+        return Err("target-query");
+    }
+    if target == 0 {
+        return Err("target-missing");
+    }
+    let origin = (|| {
+        translation_allowed(target)?;
+        let mut value = 0;
+        let hr = call!(target,6,*mut H=>&mut value); // PageUri
+        let url = if hr >= 0 { readw(value as _) } else { String::new() };
+        if value != 0 {
+            CoTaskMemFree(value);
+        }
+        if hr < 0 { return Err("uri-query"); }
+        web(&url).then_some(url).ok_or("uri-invalid")
+    })();
+    dropref(target);
+    origin
 }
 // A failed getter must never look like a safe false/true value.
 unsafe fn translation_allowed(target: H) -> Result<(), &'static str> {
@@ -69,7 +98,8 @@ unsafe fn translation_allowed(target: H) -> Result<(), &'static str> {
         3 => "kind-audio",
         4 => "kind-video",
         2 if editable != 0 => "editable",
-        2 if main == 0 => "not-main",
+        2 if main == 0 && selected != 0 => "not-main",
+        2 if main == 0 => "not-main-no-selection",
         2 => "no-native-selection",
         _ => "kind-unknown",
     })
@@ -154,8 +184,15 @@ unsafe fn items(collection: H, depth: usize, budget: &mut usize) -> Vec<Entry> {
     }
     out
 }
-pub(super) unsafe fn request(id: usize, sender: H, args: H) {
+pub(super) unsafe fn request(id: usize, sender: H, args: H, allow_translation: bool) {
     let document = find_document(id);
+    // Snapshot inside ContextMenuRequested, before GetDeferral or putting
+    // Handled=TRUE, while the engine still owns the original context target.
+    let translation = if allow_translation {
+        capture_translation(args)
+    } else {
+        Err("private")
+    };
     let entries = items(obj(args, 3), 0, &mut 512);
     if !entries.iter().any(|e| e.enabled) {
         return;
@@ -177,6 +214,7 @@ pub(super) unsafe fn request(id: usize, sender: H, args: H) {
         location,
         document,
         sender,
+        translation,
     };
     if call!(args,8,i32=>1) >= 0 {
         signal(Event::PageMenu(id, request));

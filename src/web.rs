@@ -483,7 +483,7 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
         return 0;
     }
     if h.kind == ContextMenuRequestedEventHandler && a != 0 {
-        context::request(id, v, a);
+        context::request(id, v, a, h.env != 0);
     } else if h.kind == HistoryChangedEventHandler {
         signal(Event::NavState(id, get(v, 38) != 0, get(v, 39) != 0));
     } else if h.kind == FocusChangedEventHandler {
@@ -1055,7 +1055,9 @@ impl Engine {
         }
         let menus = qi(v, _11);
         if menus != 0 {
-            listen(menus, 100, ContextMenuRequestedEventHandler, id, 0);
+            // For this callback only, carry whether translation metadata
+            // may be captured; private controllers never inspect the target.
+            listen(menus, 100, ContextMenuRequestedEventHandler, id, if a.private { 0 } else { 1 });
             dropref(menus);
         }
         let icons = qi(v, _15);

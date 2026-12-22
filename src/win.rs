@@ -3500,6 +3500,14 @@ impl Frame {
                         };
                         ClientToScreen(self.h, &mut pos);
                         let tab = a.tabs.iter().find(|t| t.id == id);
+                        // Compare callback/deferred metadata only in the disposable
+                        // fixture and for its exact non-private loopback document.
+                        let compare_deferred = !a.private
+                            && std::env::var_os("NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS").is_some_and(|v| v == "1")
+                            && tab.and_then(|t| t.link.url.strip_prefix("http://127.0.0.1:"))
+                                .and_then(|tail| tail.strip_suffix("/translate"))
+                                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                                    && port.parse::<u16>().is_ok_and(|p| p > 0));
                         let checked = (|| {
                             if a.private { return Err("private"); }
                             if GetForegroundWindow() != self.h { return Err("foreground"); }
@@ -3507,19 +3515,10 @@ impl Frame {
                             let requested = request.document.ok_or("request-document")?;
                             if requested != ticket.generation { return Err("document-mismatch"); }
                             if !self.web.owns_context_sender(id, request.sender) { return Err("sender-mismatch"); }
-                            if request.translation_origin()? != ticket.url { return Err("uri-mismatch"); }
+                            if request.translation_origin(compare_deferred)? != ticket.url.as_str() { return Err("uri-mismatch"); }
                             Ok(ticket)
                         })();
-                        // Expose only a fixed first-veto code, in the disposable
-                        // native fixture and for its exact non-private document.
-                        let diagnostic = checked.as_ref().err().copied().filter(|_| {
-                            !a.private
-                                && std::env::var_os("NOIVARD_FIXTURE_CONTEXT_DIAGNOSTICS").is_some_and(|v| v == "1")
-                                && tab.and_then(|t| t.link.url.strip_prefix("http://127.0.0.1:"))
-                                    .and_then(|tail| tail.strip_suffix("/translate"))
-                                    .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
-                                        && port.parse::<u16>().is_ok_and(|p| p > 0))
-                        });
+                        let diagnostic = checked.as_ref().err().copied().filter(|_| compare_deferred);
                         let ticket = checked.ok();
                         let cmd = if ticket.is_some() {
                             // Keep the browser command distinct from WebView2 IDs
