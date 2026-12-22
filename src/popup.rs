@@ -11,6 +11,7 @@ thread_local! {
 #[link(name = "user32")]
 extern "system" {
     fn GetWindowLongPtrW(h: H, index: i32) -> H;
+    fn MonitorFromRect(rect: *const Rect, flags: u32) -> H;
     fn SetWindowLongPtrW(h: H, index: i32, value: H) -> H;
     fn UpdateLayeredWindow(
         h: H,
@@ -28,11 +29,12 @@ pub(super) fn sync_theme(a: &App) {
     LIGHT.with(|v| v.set(a.prefs.v[5] == 1));
     PALETTE.with(|v| v.set(crate::studio_theme::for_app(a)));
 }
-const PAD: i32 = 14;
-const EDGE: i32 = PAD + 8;
+const PAD: i32 = crate::browser_menu::PAD;
+const EDGE: i32 = crate::browser_menu::EDGE;
 #[derive(Clone)]
 pub(crate) struct Entry {
     suggestion: Option<suggestions::Suggestion>,
+    deck: Option<crate::browser_menu::Row>,
     pub label: String,
     pub key: String,
     pub enabled: bool,
@@ -46,6 +48,7 @@ impl Entry {
         let (label, key) = text.split_once('\t').unwrap_or((text, ""));
         Self {
             suggestion: None,
+            deck: None,
             label: label.into(),
             key: key.into(),
             enabled: !label.is_empty(),
@@ -63,6 +66,11 @@ impl Entry {
         match self.name.as_str() {
             "browser:game-mode" => return SPEED,
             "browser:translate" => return DOCUMENT,
+            "shield:site" => return SHIELD,
+            "shield:state" => return CHECK,
+            "shield:count" => return INFO,
+            "shield:pause" => return PAUSE,
+            "shield:resume" => return PLAY,
             "file:folder" => return FOLDER,
             "file:remove" => return CLOSE,
             "file:pause" => return PAUSE,
@@ -120,6 +128,8 @@ struct Popup {
     suggest: Option<SuggestField>,
     pointer: Option<usize>,
     pressed: Option<(usize, suggestions::Suggestion, bool)>,
+    deck_pressed: Option<usize>,
+    launch_pointer: Option<Point>,
     items: Vec<Entry>,
     selector: bool,
     file: bool,
@@ -142,8 +152,13 @@ struct Popup {
     dirty: bool,
 }
 impl Popup {
+    fn is_deck(&self) -> bool {
+        self.items.first().is_some_and(|row| row.deck.is_some())
+    }
     fn row(&self, i: usize) -> i32 {
-        if self.items[i].label.is_empty() {
+        if let Some(row) = &self.items[i].deck {
+            row.height()
+        } else if self.items[i].label.is_empty() {
             11
         } else {
             self.rh
@@ -173,6 +188,7 @@ impl Popup {
         0
     }
     fn keep_visible(&mut self) {
+        if self.hot >= self.items.len() { return; }
         self.first = self.first.min(self.hot);
         while self.first < self.hot && !self.visible().iter().any(|v| v.0 == self.hot) {
             self.first += 1;
@@ -188,23 +204,25 @@ impl Popup {
         }
     }
     fn step(&mut self, d: i32) {
-        let n = self.items.len() as i32;
-        for t in 1..=n {
-            let i = (self.hot as i32 + t * d).rem_euclid(n) as usize;
-            if self.items[i].enabled {
-                self.select(i);
-                self.keep_visible();
-                break;
-            }
+        let from = if d > 0 && self.hot == usize::MAX
+            && self.items.first().and_then(|e| e.deck.as_ref()).is_some_and(|r|r.is_site_header()) { 0 }
+            else { self.hot };
+        if let Some(i) = crate::browser_menu::next_enabled(self.items.len(), from, d, |i| self.items[i].enabled) {
+            self.select(i);
+            self.keep_visible();
         }
     }
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
         if x < EDGE - 2 || x >= self.width - EDGE + 2 {
             return None;
         }
+        let shift = if self.max_first() > 0 { 6 } else { 0 };
         self.visible()
             .into_iter()
-            .find(|&(i, t, r)| y >= t && y < t + r && self.items[i].enabled)
+            .find(|&(i, t, r)| y >= t && y < t + r && self.items[i].enabled
+                && self.items[i].deck.as_ref()
+                    .filter(|row| row.is_site_header())
+                    .is_none_or(|row| row.accepts_point([EDGE, t, self.width - 2 * EDGE - shift, r], x, y)))
             .map(|v| v.0)
     }
     fn suggestion_hit(&self, x: i32, y: i32) -> Option<usize> {
@@ -212,6 +230,7 @@ impl Popup {
         (x >= EDGE && x < right).then(|| self.hit(x, y)).flatten()
     }
     fn scroll(&mut self, i: usize) {
+        self.deck_pressed = None;
         self.first = i.min(self.max_first());
         self.dirty = true;
         if !self.visible().iter().any(|v| v.0 == self.hot) {
@@ -240,10 +259,12 @@ impl Popup {
             (t.panel, t.text, t.soft, t.hover, t.line, t.accent);
         let w = self.width;
         let h = self.height;
-        let mut out = vec![
-            Item::Box([0, 0, w, h], 0, border),
-            Item::Box([PAD + 1, PAD + 1, w - 2 * PAD - 2, h - 2 * PAD - 2], 14, bg),
-        ];
+        let mut out = vec![Item::Box([0, 0, w, h], 0, mix(bg, border, 0.68))];
+        if self.is_deck() {
+            crate::browser_menu::frame(&mut out, [PAD, PAD, w - 2 * PAD, h - 2 * PAD], t);
+        } else {
+            out.push(Item::Box([PAD + 1, PAD + 1, w - 2 * PAD - 2, h - 2 * PAD - 2], 14, bg));
+        }
         let shift = if self.max_first() > 0 { 6 } else { 0 };
         let k = if self.animate && self.old.is_some() {
             ease(self.changed.elapsed().as_secs_f32() / 0.135)
@@ -267,6 +288,10 @@ impl Popup {
             } else {
                 0.
             };
+            if let Some(row) = &item.deck {
+                crate::browser_menu::paint_row(&mut out, [EDGE, y, w - 2 * EDGE - shift, rh], row, t, hot);
+                continue;
+            }
             if let Some(suggestion) = &item.suggestion {
                 ui::suggestion_row(
                     &mut out, [EDGE, y, w - 2 * EDGE - shift, rh],
@@ -295,7 +320,11 @@ impl Popup {
                 ));
             }
             let col = if !item.enabled {
-                mix(dim, bg, 0.48)
+                match item.name.as_str() {
+                    "shield:site" => fg,
+                    "shield:state" | "shield:count" => dim,
+                    _ => mix(dim, bg, 0.48),
+                }
             } else if item.checked {
                 accent
             } else if warn {
@@ -398,7 +427,7 @@ impl Popup {
         }
         let (w, h) = (self.frame.width, self.frame.height);
         let pad = px(PAD);
-        let r = px(15) as f32;
+        let r = px(if self.is_deck() { 18 } else { 15 }) as f32;
         let pixels = self.frame.pixels();
         // Signed distance to the rounded menu. The outermost pixel receives
         // fractional alpha and the shadow fades out over the transparent margin.
@@ -544,6 +573,13 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
             return 0;
         }
         0x200 => {
+            if let Some(start) = &p.launch_pointer {
+                let mut current = Point::default();
+                if GetCursorPos(&mut current) != 0 && start.x == current.x && start.y == current.y {
+                    return 0;
+                }
+                p.launch_pointer = None;
+            }
             if let Some(grab) = p.grab {
                 let travel = (p.height - 2 * EDGE - p.bar().1).max(1);
                 let pos = (y - EDGE - grab).clamp(0, travel) as usize;
@@ -562,14 +598,20 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
                 }
             } else if x < PAD || x >= p.width - PAD || y < PAD || y >= p.height - PAD {
                 p.done = true;
+            } else if p.is_deck() && m == 0x201 {
+                p.deck_pressed = p.hit(x, y);
             }
         }
         0x202 => {
             if p.grab.take().is_none() {
-                if let Some(i) = p.hit(x, y) {
+                let released = p.hit(x, y);
+                // Opening from the chrome happens on button-down. Never let
+                // that initial release pick a row in a clamped menu.
+                if let Some(i) = released.filter(|i| !p.is_deck() || p.deck_pressed == Some(*i)) {
                     p.answer = i as i32;
                     p.done = true;
                 }
+                p.deck_pressed = None;
             }
         }
         0x20a => {
@@ -579,9 +621,19 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
             )
         }
         0x100 => match w {
+            37 if p.items.first().and_then(|v| v.deck.as_ref()).is_some_and(|r|r.is_site_header()) => {
+                if let Some(i) = p.items.iter().position(|e| e.deck.as_ref().is_some_and(|r| r.act == Some(Act::ShieldBack))) {
+                    p.answer = i as i32;
+                }
+                p.done = true;
+            }
+            37 if p.items.first().and_then(|v|v.deck.as_ref()).is_some_and(|r| r.label == crate::browser_menu::BACK) => {
+                p.answer = 0;
+                p.done = true;
+            }
             27 | 37 => p.done = true,
             13 | 32 | 39
-                if p.items[p.hot].enabled && (w != 39 || !p.items[p.hot].children.is_empty()) =>
+                if p.items.get(p.hot).is_some_and(|row| row.enabled && (w != 39 || !row.children.is_empty())) =>
             {
                 p.answer = p.hot as i32;
                 p.done = true;
@@ -610,7 +662,8 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
             if let Some(c) = char::from_u32(w as u32).filter(|c| !c.is_control()) {
                 let prefix = c.to_lowercase().to_string();
                 for j in 1..=p.items.len() {
-                    let i = (p.hot + j) % p.items.len();
+                    let at = if p.hot < p.items.len() { p.hot } else { p.items.len() - 1 };
+                    let i = (at + j) % p.items.len();
                     if p.items[i].enabled && p.items[i].label.to_lowercase().starts_with(&prefix) {
                         p.select(i);
                         p.keep_visible();
@@ -666,6 +719,86 @@ pub(super) unsafe fn tree(owner: H, items: &[Entry], at: Point) -> i32 {
     }
     -1
 }
+pub(super) unsafe fn browser_deck(owner: H, rows: &[crate::browser_menu::Row], button: Rect) -> Option<Act> {
+    anchored_deck(owner, rows, button, false)
+}
+pub(super) unsafe fn shield_deck(owner: H, rows: &[crate::browser_menu::Row], button: Rect) -> Option<Act> {
+    anchored_deck(owner, rows, button, true)
+}
+unsafe fn anchored_deck(owner: H, rows: &[crate::browser_menu::Row], button: Rect, centered: bool) -> Option<Act> {
+    use crate::browser_menu::Row;
+    let mut branch = None;
+    let columns = |rows: &[Row], back: bool| {
+        let strip = back.then(Row::back);
+        strip.iter().chain(rows).map(|r| {
+            let mut e = Entry::new(&r.label, -1);
+            e.enabled = r.enabled;
+            if !r.children.is_empty() {
+                // The keyboard Right key uses the native branch indicator.
+                e.children.push(Entry::new("", -1));
+            }
+            e.deck = Some(r.clone());
+            e
+        }).collect()
+    };
+    let mut restore = None;
+    loop {
+        let child = branch.is_some();
+        let entries = columns(branch.unwrap_or(rows), child);
+        let pick = run_mode(owner, entries, if child { None } else { restore.take() },
+            Point { x: button.r, y: button.b }, Some(button), centered);
+        if pick < 0 {
+            return None;
+        }
+        if child && pick == 0 {
+            branch = None;
+            continue;
+        }
+        let index = pick as usize - usize::from(child);
+        let chosen = branch.unwrap_or(rows).get(index)?;
+        if chosen.children.is_empty() {
+            return chosen.act;
+        }
+        branch = Some(&chosen.children);
+        restore = Some(index);
+    }
+}
+
+/// The Site panel keeps its own compact header and stable breadcrumb
+/// depth, leaving the general command and history decks unchanged.
+pub(super) unsafe fn site_deck(owner: H, rows: &[crate::browser_menu::Row], button: Rect) -> Option<Act> {
+    let mut stack = vec![(rows, None)];
+    loop {
+        let depth = stack.len();
+        let (level, resume) = stack.last_mut()?;
+        let current = *level;
+        let entries = current.iter().map(|r| {
+            let mut e = Entry::new(&r.label, -1);
+            e.enabled = r.enabled;
+            if !r.children.is_empty() || r.act == Some(Act::SitePermissionStatus) {
+                e.children.push(Entry::new("", -1));
+            }
+            e.deck = Some(r.clone());
+            e
+        }).collect();
+        let at = Point { x: button.r, y: button.b };
+        let pick = run_mode(owner, entries, resume.take(), at, Some(button), true);
+        if pick < 0 { return None; }
+        let row = current.get(pick as usize)?;
+        match row.act {
+            Some(Act::ShieldClose) => return None,
+            Some(Act::ShieldBack) if depth > 1 => { stack.pop(); }
+            Some(act) => return Some(act),
+            None if !row.children.is_empty() => {
+                let children = row.children.as_slice();
+                *resume = Some(pick as usize);
+                stack.push((children, None));
+            }
+            None => return None,
+        }
+    }
+}
+
 pub(super) unsafe fn file_actions(
     owner: H,
     choices: &[(downloads::Command, &str)],
@@ -697,10 +830,11 @@ pub(super) unsafe fn file_actions(
             y: button.b,
         },
         Some(button),
+        false,
     )
 }
 unsafe fn run(owner: H, items: Vec<Entry>, selected: Option<usize>, at: Point) -> i32 {
-    run_mode(owner, items, selected, at, None)
+    run_mode(owner, items, selected, at, None, false)
 }
 unsafe fn run_mode(
     owner: H,
@@ -708,6 +842,7 @@ unsafe fn run_mode(
     selected: Option<usize>,
     at: Point,
     file_anchor: Option<Rect>,
+    centered: bool,
 ) -> i32 {
     if !items.iter().any(|v| v.enabled) {
         return -1;
@@ -727,13 +862,25 @@ unsafe fn run_mode(
         name: name.as_ptr(),
     };
     RegisterClassW(&wc);
-    let work = monitor(owner).work;
+    let work = if let Some(button) = file_anchor.filter(|_| centered) {
+        // A window can straddle two displays. Keep the shield with the
+        // displayed button, not with the monitor that owns most of the window.
+        let mut m: Monitor = std::mem::zeroed();
+        m.size = size_of::<Monitor>() as u32;
+        if GetMonitorInfoW(MonitorFromRect(&button, 2), &mut m) != 0 {
+            m.work
+        } else { monitor(owner).work }
+    } else { monitor(owner).work };
     let longest = items
         .iter()
         .map(|v| v.label.chars().count() * 8 + v.key.chars().count() * 7)
         .max()
         .unwrap_or(0);
-    let natural_width = if file_anchor.is_some() {
+    let deck = items.first().is_some_and(|e|e.deck.is_some());
+    let natural_width = if deck {
+        let site = items.first().and_then(|r| r.deck.as_ref()).is_some_and(|r|r.is_site_header());
+        (if site { crate::browser_menu::SITE_WIDTH } else { crate::browser_menu::WIDTH }) - PAD * 2
+    } else if file_anchor.is_some() {
         // Content, icon, gutters and hover inset; never a fixed 300-DIP menu.
         (items
             .iter()
@@ -751,7 +898,18 @@ unsafe fn run_mode(
     let rows = items.len() as i32 - separators;
     let rh = ((available - EDGE * 2 - separators * 11) / rows.max(1))
         .clamp(31, if file_anchor.is_some() { 34 } else { 36 });
-    let height = (rows * rh + separators * 11 + EDGE * 2).min(available);
+    let total = if deck {
+        crate::browser_menu::total(items.iter().filter_map(|v| v.deck.as_ref()))
+    } else { rows * rh + separators * 11 + EDGE * 2 };
+    let mut above = false;
+    let available = if let Some(btn) = file_anchor.filter(|_| deck) {
+        let down = dp(work.b - btn.b) - crate::browser_menu::GAP + PAD;
+        let up = dp(btn.t - work.t) - crate::browser_menu::GAP + PAD;
+        let (visible, open_up) = crate::browser_menu::fit(total, down, up);
+        above = open_up;
+        visible.min(available)
+    } else { available };
+    let height = total.min(available);
     if height < rh + 2 * EDGE || width < 120 {
         return -1;
     }
@@ -762,8 +920,9 @@ unsafe fn run_mode(
         // Align the painted edge, not the transparent margin, to the ellipsis.
         let below = btn.b + px(4) - px(PAD);
         (
-            btn.r - px(width) + px(PAD),
-            if below + px(height) <= work.b {
+            if centered { crate::browser_menu::centered_anchor(btn.l, btn.r, px(width)) }
+            else { btn.r - px(width) + px(PAD) },
+            if (deck && !above) || (!deck && below + px(height) <= work.b) {
                 below
             } else {
                 btn.t - px(4) - px(height) + px(PAD)
@@ -776,14 +935,18 @@ unsafe fn run_mode(
     let y = top.clamp(work.t, (work.b - px(height)).max(work.t));
     let hot = selected
         .filter(|i| *i < items.len())
-        .unwrap_or_else(|| items.iter().position(|v| v.enabled).unwrap());
+        .unwrap_or_else(|| if deck { usize::MAX } else { items.iter().position(|v| v.enabled).unwrap() });
+    let mut pointer = Point::default();
+    let launch_pointer = (deck && GetCursorPos(&mut pointer) != 0).then_some(pointer);
     let mut p = Popup {
         suggest: None,
         pointer: None,
         pressed: None,
+        deck_pressed: None,
+        launch_pointer,
         items,
-        selector: selected.is_some(),
-        file: file_anchor.is_some(),
+        selector: selected.is_some() && !deck,
+        file: file_anchor.is_some() && !deck,
         hot,
         first: 0,
         answer: -1,
@@ -971,6 +1134,8 @@ impl Dropdown {
             suggest: Some(field),
             pointer: None,
             pressed: None,
+            deck_pressed: None,
+            launch_pointer: None,
             items: entries,
             selector: false,
             hot,

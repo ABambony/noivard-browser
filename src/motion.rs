@@ -65,7 +65,7 @@ impl Motion {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
-    fn clear_hover(&mut self) {
+    pub(super) fn clear_hover(&mut self) {
         self.hovered = None;
         self.cooling.clear();
         self.hover_start = 0.;

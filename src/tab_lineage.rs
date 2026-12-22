@@ -6,10 +6,10 @@ impl App {
     /// An explicit link/child action carries the actual source ID, including
     /// events raised by a WebView which isn't the selected tab in a split.
     pub(super) fn open_child(&mut self, source: usize, link: Link, select: bool) -> bool {
-        if !self.tabs.iter().any(|t| t.id == source) {
+        let Some(origin) = self.tabs.iter().find(|t| t.id == source) else {
             return false; // The originating tab closed before the event ran.
-        }
-        self.add(link, select);
+        };
+        self.add_in_group(link, select, origin.group);
         self.tabs.last_mut().unwrap().opener = Some(source);
         true
     }
@@ -32,7 +32,11 @@ impl App {
             };
             let at = return_to
                 .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                .or_else(|| self.group_indices(t.group).find(|&i| i >= index))
+                .or_else(|| self.group_indices(t.group).next_back())
+                .or_else(|| self.group_indices(None).next())
                 .unwrap_or_else(|| index.min(self.tabs.len() - 1));
+            if self.tabs[at].group != t.group { self.reset_group_scrollers(); }
             self.at = at;
             self.select(at);
         } else if index < self.at {

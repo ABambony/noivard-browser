@@ -37,6 +37,7 @@ extern "system" {
 }
 pub(crate) enum Command {
     Open,
+    OpenCurrent(usize, String),
     Edit(H),
     Start(H),
     Jump(H),
@@ -117,7 +118,7 @@ impl Drop for Panel {
     }
 }
 impl Panel {
-    unsafe fn open(owner: H) -> Option<Self> {
+    unsafe fn open(owner: H, current: bool) -> Option<Self> {
         let name = wide("NOIVARDPageFind");
         let inst = GetModuleHandleW(std::ptr::null());
         RegisterClassW(&Wc {
@@ -147,7 +148,7 @@ impl Panel {
         let hwnd = CreateWindowExW(
             0x10081,
             name.as_ptr(),
-            wide(TITLE).as_ptr(),
+            wide(if current { "Поиск на странице" } else { TITLE }).as_ptr(),
             0x80c8_0000,
             x,
             y,
@@ -190,7 +191,7 @@ impl Panel {
         };
         let about = c(
             "STATIC",
-            "Текст страниц этого окна. Спящие и ещё не открытые вкладки пропускаются.",
+            if current { "Поиск только в текущей загруженной странице." } else { "Текст страниц этого окна. Спящие и ещё не открытые вкладки пропускаются." },
             0,
             [margin, px(11), rc.r - 2 * margin, px(36)],
             707,
@@ -302,6 +303,7 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct State {
     panel: Option<Panel>,
+    scope: Option<(usize, String)>,
     scan: Option<Scan>,
     pending: HashMap<u64, Pending>,
     sequence: u64,
@@ -310,26 +312,34 @@ impl State {
     fn abort(&mut self) {
         self.scan = None;
         self.panel = None;
+        self.scope = None;
     }
 }
 impl Frame {
     pub(super) unsafe fn find_window(&mut self, a: &mut App, cmd: Command) {
         if a.private {
             self.page_find.abort();
-            if matches!(cmd, Command::Open) {
+            if matches!(cmd, Command::Open | Command::OpenCurrent(..)) {
                 a.note("Поиск по страницам доступен только в обычном окне");
             }
             return;
         }
-        if matches!(cmd, Command::Open) {
-            if let Some(w) = self.page_find.panel.as_ref() {
-                w.activate();
-            } else {
-                self.page_find.panel = Panel::open(self.h);
-                if self.page_find.panel.is_none() {
-                    a.note("Не удалось открыть поиск по страницам");
+        let scope = match &cmd {
+            Command::Open => Some(None),
+            Command::OpenCurrent(id, url) => Some(Some((*id, url.clone()))),
+            _ => None,
+        };
+        if let Some(scope) = scope {
+            if self.page_find.scope == scope {
+                if let Some(panel) = &self.page_find.panel {
+                    panel.activate();
+                    return;
                 }
             }
+            self.page_find.abort();
+            self.page_find.panel = Panel::open(self.h, scope.is_some());
+            self.page_find.scope = scope;
+            if self.page_find.panel.is_none() { a.note("Не удалось открыть поиск по страницам"); }
             return;
         }
         let f = &mut self.page_find;
@@ -342,7 +352,7 @@ impl Frame {
             | Command::Jump(h)
             | Command::Close(h)
             | Command::Selection(h) => h,
-            Command::Open => return,
+            Command::Open | Command::OpenCurrent(..) => return,
         };
         if hwnd != panel.hwnd {
             return;
@@ -374,7 +384,13 @@ impl Frame {
                     return;
                 };
                 let active = a.tab().id;
-                let tabs = a.tabs.iter().filter(|t| web(&t.link.url));
+                let scope = f.scope.as_ref();
+                let tabs = a.tabs.iter().filter(|t| web(&t.link.url) &&
+                    scope.is_none_or(|(id, url)| t.id == *id && t.link.url == *url));
+                if scope.is_some() && tabs.clone().count() == 0 {
+                    panel.status(STALE);
+                    return;
+                }
                 let total = tabs.clone().count();
                 let live = tabs.filter(|t| t.live && !t.crashed && !t.busy);
                 let loaded = live.clone().count();
@@ -400,7 +416,7 @@ impl Frame {
                     until: Instant::now() + DEADLINE,
                     rows: Vec::new(),
                 });
-                panel.status("Смотрим открытые страницы…");
+                panel.status(if f.scope.is_some() { "Ищем на этой странице…" } else { "Смотрим открытые страницы…" });
                 self.find_tick(a);
             }
             Command::Jump(_) => {
@@ -433,7 +449,7 @@ impl Frame {
                     panel.status(STALE);
                 }
             }
-            Command::Open => (),
+            Command::Open | Command::OpenCurrent(..) => (),
         }
     }
 

@@ -33,14 +33,15 @@ pub(super) fn render(
     [ink, dim, base, field, accent, active, bg]: [C; 7],
 ) {
     let top = a.top();
-    let width = a.rail(w);
+    let width = a.vertical_rail(w);
     let thin = width == 54;
+    let count = a.visible_tabs().count();
     s.rect([0, top, width, h - top], 0, base);
     s.rect([width - 1, top, 1, h - top], 0, bg);
     if !thin {
         s.text(
             [16, top + 7, width - 80, 32],
-            &format!("Вкладки   {}", a.tabs.len()),
+            &format!("Вкладки   {}", count),
             14,
             600,
             ink,
@@ -54,7 +55,8 @@ pub(super) fn render(
     }
     let cap = a.capacity(w, h);
     let start = a.rail_offset(w, h);
-    for (j, (i, tab)) in a.tabs.iter().enumerate().skip(start).take(cap).enumerate() {
+    for (j, i) in a.visible_tabs().skip(start).take(cap).enumerate() {
+        let tab = &a.tabs[i];
         let y = top + 44 + j as i32 * 38;
         let b = [7, y, width - 14, 34];
         if i == a.at {
@@ -98,6 +100,10 @@ pub(super) fn render(
         if tab.busy {
             s.rect([33, y + 4, 6, 6], 3, accent)
         }
+        let group = tab.group.and_then(|id| a.group_name(id).map(|n| (id, n)));
+        if let Some((id, _)) = group {
+            s.rect([12, y + 25, 8, 3], 2, tab_groups::swatch(id, a.prefs.v[5] == 1));
+        }
         if !thin {
             s.text(
                 [46, y, width - 91, 34],
@@ -129,15 +135,15 @@ pub(super) fn render(
             false,
         )
     }
-    if cap < a.tabs.len() && !thin {
+    if cap < count && !thin {
         let y = y - 27;
         s.rect([18, y + 9, width - 36, 3], 2, field);
         let travel = width - 36;
         s.rect(
             [
-                18 + travel * start as i32 / a.tabs.len() as i32,
+                18 + travel * start as i32 / count as i32,
                 y + 9,
-                (travel * cap as i32 / a.tabs.len() as i32).max(4),
+                (travel * cap as i32 / count as i32).max(4),
                 3,
             ],
             2,
@@ -158,6 +164,65 @@ pub(super) fn render(
             s.text([46, y, width - 60, 34], title, 13, 400, ink, false)
         }
     }
+}
+
+pub(super) fn utilities(s: &mut Scene, a: &App, w: i32, h: i32) {
+    let width = a.utility_rail(w);
+    if width == 0 { return; }
+    let y = a.top() - if a.prefs.v[10] != 0 { 30 } else { 0 };
+    render_utility(s, a, [0, y, width, h - y], false);
+}
+
+pub(super) fn utility_overlay(s: &mut Scene, a: &App, bounds: R) {
+    render_utility(s, a, bounds, true);
+}
+
+fn render_utility(s: &mut Scene, a: &App, [x, y, width, height]: R, hover: bool) {
+    let h = y + height;
+    let p = crate::studio_theme::for_app(a);
+    let ink = ink(a);
+    let face = crate::ui::chrome::shell_color(a);
+    s.rect([x, y, width, h-y], 0, face);
+    s.rect([width - 1, y, 1, h-y], 0, mix(face, p.line, 0.46));
+    s.list.push(Item::Image([16, y + 13, 20, 20], "mark"));
+    s.rect([15, y + 47, width - 30, 1], 0, mix(face, p.line, 0.48));
+    let mut at = y + if height < 440 { 52 } else { 60 };
+    let mut previous = 0;
+    for (group, pref, action, icon) in [
+        (1, Some(38), Act::Home, icons::HOME),
+        (1, Some(LIBRARY_BUTTON), Act::LibraryMenu, icons::LIBRARY),
+        (2, Some(35), Act::Panel(BOOK), icons::BOOKMARK),
+        (2, None, Act::Panel(HIST), icons::HISTORY),
+        (3, Some(33), Act::Panel(READING), icons::READING),
+        (3, None, Act::Panel(SETS), icons::STACK),
+    ] {
+        if pref.is_some_and(|i| a.prefs.v[i] == 0) { continue; }
+        if a.private && matches!(action, Act::Panel(BOOK | HIST | READING | SETS)) { continue; }
+        if previous != 0 && group != previous {
+            s.rect([15, at + 2, width - 30, 1], 0, mix(face, p.line, 0.52));
+            at += if height < 440 { 8 } else { 13 };
+        }
+        previous = group;
+        let active = match action {
+            Act::Panel(page) => a.page == Some(page),
+            Act::Home => a.home(),
+            _ => false,
+        };
+        let b = [8, at, width - 16, 34];
+        if active {
+            s.rect(b, 9, mix(face, p.accent, 0.14));
+            s.rect([0, at + 7, 3, 20], 2, p.mark);
+        }
+        hub::icon(s, a, &ink, b, action, icon, if active { p.accent } else { p.soft });
+        at += 36;
+    }
+    // In the minimum-height window all utility rows and both bottom
+    // actions remain independently hittable.
+    let pin = [8, h - 86, width - 16, 34];
+    hub::icon(s, a, &ink, pin, Act::UtilityRailMode(if hover { 1 } else { 2 }),
+        icons::PIN, if hover { p.soft } else { p.accent });
+    let b = [8, h - 46, width - 16, 34];
+    hub::icon(s, a, &ink, b, Act::Panel(GENERAL), icons::SLIDERS, p.soft);
 }
 
 pub(super) fn panes(

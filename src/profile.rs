@@ -43,6 +43,11 @@ impl Prefs {
         let data = match fs::read(dir.join("preferences.json")) {
             Ok(v) => v,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Preview starts compact on a new profile only. Existing
+                // installed and Preview settings retain their chosen density.
+                if cfg!(feature = "preview") {
+                    p.v[7] = 1;
+                }
                 p.v[6] = match hint().as_deref() {
                     Some("ice") => 0,
                     Some("ember") => 1,
@@ -121,6 +126,7 @@ impl Prefs {
             && self.selected == old.selected
             && self.tab_flags == old.tab_flags
             && self.tab_zoom == old.tab_zoom
+            && self.tab_groups == old.tab_groups
             && self.layout == old.layout
         {
             self.recent = other.recent;
@@ -128,6 +134,7 @@ impl Prefs {
             self.selected = other.selected;
             self.tab_flags = other.tab_flags;
             self.tab_zoom = other.tab_zoom;
+            self.tab_groups = other.tab_groups;
             self.layout = other.layout;
         }
         if self.v[14] == 0 {
@@ -403,6 +410,33 @@ impl App {
         Ok(disk)
     }
 
+    pub(crate) fn pin_page_to_tableau(&mut self, target: &page_menu::Target) -> Result<(), &'static str> {
+        const WRITE_FAILED: &str = "Не удалось сохранить ярлык";
+        if self.private || self.dir.as_os_str().is_empty() || !target.matches(self) || !page_menu::tableau_url(&target.url) {
+            return Err("Эту страницу нельзя добавить на Табло");
+        }
+        let label = self.tab().link.label.trim();
+        let url = &target.url;
+        let link = Link::new(if label.is_empty() { host(url).unwrap_or("Сайт") } else { label }, url);
+        #[cfg(windows)]
+        let _guard = lock(&self.dir).map_err(|_| WRITE_FAILED)?;
+        // Other windows can already have filled the board or changed its
+        // order. Read/validate/append under one profile lock; never overwrite
+        // their tile edits from this frame's stale prefs.
+        let mut disk = self.disk_prefs().map_err(|_| WRITE_FAILED)?;
+        let result = if page_menu::already_on_tableau(&disk, url) { Err("Такая ссылка уже есть") }
+            else { disk.pin(link, None) };
+        if result.is_ok() {
+            session::atomic(&self.dir.join("profile.txt"), disk.encode().as_bytes()).map_err(|_| WRITE_FAILED)?;
+        }
+        self.prefs.pins.clone_from(&disk.pins);
+        self.baseline.pins = disk.pins;
+        if result.is_ok() || self.prefs.v[9] == self.baseline.v[9] {
+            self.prefs.v[9] = disk.v[9];
+            self.baseline.v[9] = disk.v[9];
+        }
+        result
+    }
     pub(super) fn persist(&mut self) -> io::Result<()> {
         self.persist_with_tabs(None)
     }
@@ -445,7 +479,7 @@ impl App {
             recovery::forget_previous_locked(&self.dir)?;
         }
         if let Some(closed) = closed {
-            recovery::checkpoint_locked(&self.dir, &next, closed, remember)?;
+            recovery::checkpoint_locked(&self.dir, &next, closed, remember, self.recovery_ungroup_pending)?;
         }
         if !next.bookmark_tree_unavailable && next.bookmark_tree != saved_tree {
             bookmark_tree::save(&self.dir, &next.bookmark_tree)?;

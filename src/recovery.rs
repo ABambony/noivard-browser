@@ -44,6 +44,7 @@ fn body(p: &Prefs) -> String {
     tabs.session.clone_from(&p.session);
     tabs.tab_flags.clone_from(&p.tab_flags);
     tabs.tab_zoom.clone_from(&p.tab_zoom);
+    tabs.tab_groups.clone_from(&p.tab_groups);
     tabs.layout = p.layout;
     let mut s = format!("A\t{}\n", p.selected);
     tabs.encode_tabs(&mut s); // Never include history, bookmarks, closed tabs, or settings.
@@ -81,7 +82,7 @@ fn decode(data: &[u8]) -> io::Result<Slot> {
         || u32::from_str_radix(tag, 16).ok() != Some(sum(b.as_bytes()))
         || !b.starts_with("A\t")
         || !b.ends_with('\n')
-        || b.lines().count() > MAX_TABS * 3 + 2
+        || b.lines().count() > MAX_TABS * 4 + tab_groups::MAX_GROUPS + 2
     {
         return Err(invalid());
     }
@@ -94,6 +95,23 @@ fn decode(data: &[u8]) -> io::Result<Slot> {
         return Err(invalid());
     }
     Ok(Slot::Tabs(p))
+}
+// Shared strict tab-only codec; never serialize recent closed tabs or settings.
+const MAX_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) fn read_window(path: &Path) -> io::Result<Prefs> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_WINDOW_BYTES { return Err(invalid()); }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    fs::File::open(path)?.take(MAX_WINDOW_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_WINDOW_BYTES { return Err(invalid()); }
+    match decode(&buf)? { Slot::Tabs(tabs) => Ok(tabs), _ => Err(invalid()) }
+}
+pub(super) fn save_window(path: &Path, p: &Prefs) -> io::Result<()> {
+    let data = encode(p)?;
+    if data.len() as u64 > MAX_WINDOW_BYTES { return Err(invalid()); }
+    let unchanged = fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+        && read(path).is_ok_and(|old| old == data);
+    if unchanged { Ok(()) } else { session::atomic(path, &data) }
 }
 fn get(dir: &Path, key: &str) -> io::Result<Slot> {
     decode(&read(&dir.join(key))?)
@@ -128,8 +146,14 @@ pub(super) fn previous(dir: &Path) -> Option<Prefs> {
         Slot::Tabs(p) => Some(p),
     }
 }
-fn meaningful(p: &Prefs, default_zoom: i32) -> bool {
+fn lone_default_start(p: &Prefs, default_zoom: i32) -> bool {
+    p.session.len() == 1 && p.session[0].url.is_empty()
+        && !p.tab_flags.first().is_some_and(|&(pin, mute)| pin || mute)
+        && !p.tab_zoom.first().is_some_and(|z| *z != default_zoom)
+}
+pub(super) fn meaningful(p: &Prefs, default_zoom: i32) -> bool {
     p.session.len() > 1
+        || !p.tab_groups.tabs.is_empty()
         || p.session.first().is_some_and(|t| {
             !t.url.is_empty()
                 || p.tab_flags.first().is_some_and(|&(pin, mute)| pin || mute)
@@ -194,13 +218,14 @@ pub(super) fn ordinary_start(dir: &Path, p: &mut Prefs) -> io::Result<()> {
 pub(super) fn checkpoint(dir: &Path, p: &Prefs, closed: bool) -> io::Result<()> {
     #[cfg(windows)]
     let _guard = profile::lock(dir)?;
-    checkpoint_locked(dir, p, closed, p.v[14] != 0)
+    checkpoint_locked(dir, p, closed, p.v[14] != 0, false)
 }
 pub(super) fn checkpoint_locked(
     dir: &Path,
     p: &Prefs,
     closed: bool,
     remember: bool,
+    intentionally_ungrouped: bool,
 ) -> io::Result<()> {
     if closed {
         replace(dir, LIVE, CLEAR)?;
@@ -209,8 +234,17 @@ pub(super) fn checkpoint_locked(
     if !remember {
         forget_previous_locked(dir)?;
     }
-    if !meaningful(p, ZOOMS[p.v[19]]) {
-        return Ok(());
+    let zoom = ZOOMS[p.v[19]];
+    if !meaningful(p, zoom) {
+        // A deliberate removal from the sole pristine Start tab must replace
+        // that older grouped Start in LIVE. Never clear an unrelated saved site
+        // session just because the current process presents a blank Start.
+        let replace_old_grouped_start = intentionally_ungrouped && lone_default_start(p, zoom)
+            && matches!(get(dir, LIVE), Ok(Slot::Tabs(old))
+                if lone_default_start(&old, zoom) && old.tab_groups.tabs.contains_key(&0));
+        if !replace_old_grouped_start {
+            return Ok(());
+        }
     }
     let data = encode(p)?;
     let live = read(&dir.join(LIVE));
@@ -406,6 +440,7 @@ mod tests {
                 zoom: 100,
                 pinned: false,
                 muted: false,
+                group: None,
             },
         ));
         p.history

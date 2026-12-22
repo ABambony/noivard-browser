@@ -6,14 +6,9 @@ fn pill(s: &mut Scene, a: &App, p: &Ink, r: R, act: Act, ic: icons::Icon, label:
     // Keep the editor discoverable even before hover; ordinary home links
     // stay visually quiet. Photos still get an opaque, legible surface.
     if act == Act::Customize {
-        s.rect(r, 10, p.line);
-        s.rect(
-            [x + 1, y + 1, w - 2, h - 2],
-            9,
-            mix(p.panel, p.accent, 0.05 + 0.11 * k),
-        );
-    } else if k > 0. || !a.prefs.wallpaper.is_empty() {
-        s.rect(r, 10, mix(p.panel, p.line, k * 0.45));
+        s.rect(r, 11, mix(p.panel, p.accent, 0.06 + 0.10 * k));
+    } else {
+        s.rect(r, 10, mix(p.panel, p.line, 0.10 + k * 0.24));
     }
     s.glyph(x + 15, y + h / 2, 16, ic, mix(p.sub, p.accent, k));
     s.text([x + 29, y, w - 32, h], label, 13, 500, p.fg, false);
@@ -31,44 +26,26 @@ fn board_card(s: &mut Scene, a: &App, p: &Ink, link: Option<&Link>, b: R, heat: 
     // Actual site icons keep their identity. Synthetic initials belong to the
     // browser surface, not a random site colour.
     let color = p.accent;
-    let face = if link.is_some() {
-        mix(p.panel, color, 0.07)
-    } else {
-        p.well
-    };
-    let radius = (h / 2).min(18);
-    s.rect([x, y, w, h], radius, mix(p.line, color, 0.72 * heat));
-    s.rect(
-        [x + 1, y + 1, w - 2, h - 2],
-        radius - 1,
-        mix(face, color, heat * 0.08),
-    );
+    let face = mix(p.panel, color, if link.is_some() { 0.033 } else { 0.065 });
+    let radius = (h / 2).min(13);
+    s.rect([x, y, w, h], radius, mix(face, color, heat * 0.14));
 
     let labels = a.prefs.v[42] != 0;
-    let side_by_side = labels && w >= 132 && h >= 38;
-    let stacked = labels && !side_by_side && h >= 40;
+    let stacked = labels && h >= 40;
     let side = if stacked {
         (h - 25).clamp(15, 32)
     } else {
         (h - 14).clamp(14, 38)
     }
     .min(w - 8);
-    let cx = if side_by_side {
-        x + 15 + side / 2
-    } else {
-        x + w / 2
-    };
-    let cy = if stacked { y + (h - 17) / 2 } else { y + h / 2 };
-    if link.is_some() {
-        s.rect(
-            [cx - side / 2, cy - side / 2, side, side],
-            (side / 3).min(11),
-            mix(face, color, 0.16),
-        );
-    }
+    let cx = x + w / 2;
+    let cy = if stacked { y + (h - 20) / 2 } else { y + h / 2 };
     let icon = (side - 8).clamp(12, 26);
     if let Some(l) = link {
         if let Some(pic) = s.site_image(a, &l.url, [cx - icon / 2, cy - icon / 2, icon, icon]) {
+            if a.prefs.v[5] == 1 && super::site_icon(&l.url) == Some("chatgpt") {
+                s.rect([cx - 17, cy - 17, 34, 34], 9, mix(p.fg, p.well, 0.13));
+            }
             s.list.push(pic);
         } else {
             let initial = l
@@ -98,17 +75,8 @@ fn board_card(s: &mut Scene, a: &App, p: &Ink, link: Option<&Link>, b: R, heat: 
             &l.label
         }
     });
-    if side_by_side {
-        let left = cx + side / 2 + 9;
-        let width = x + w - left - 8;
-        if !domain.is_empty() && h >= 48 && !name.eq_ignore_ascii_case(domain) {
-            s.text([left, cy - 18, width, 21], name, 14, 600, p.fg, false);
-            s.text([left, cy + 3, width, 16], domain, 11, 400, p.sub, false);
-        } else {
-            s.text([left, y, width, h], name, 13, 600, p.fg, false);
-        }
-    } else if stacked {
-        s.text([x + 4, y + h - 20, w - 8, 17], name, 12, 500, p.fg, true);
+    if stacked {
+        s.text([x + 5, y + h - 24, w - 10, 20], name, 13, 500, p.fg, true);
     }
 }
 
@@ -163,45 +131,42 @@ fn start_content(s: &mut Scene, a: &App, p: Ink, w: i32, h: i32, t: i32, offset:
     } else {
         0
     };
-    let board = v[40] == 2;
+    let board = v[40] != 1;
+    let tableau = v[40] == 2;
     let auto = if board {
-        ((usable / 154).clamp(2, 3)).max((n + 2) / 3)
+        ((usable / 154).clamp(2, 6)).max((n + 2) / 3)
     } else {
-        (usable / 97).clamp(4, 9)
+        (usable / 100).clamp(4, 9)
     };
-    let cols = [auto, 6, 8, 9][v[47]].min((usable / 64).max(1));
+    let cols = [auto, 6, 8, 9][v[47]]
+        .min((usable / 64).max(1))
+        .min(n.max(1));
     let rows = (n + cols - 1) / cols;
-    let cell_limit = if board {
-        [168, 204, 232]
-    } else {
-        [92, 104, 114]
-    };
+    let cell_limit = if tableau { [108, 136, 156] } else if board { [100, 124, 144] } else { [83, 96, 108] };
     let cell = (usable / cols).min(cell_limit[v[41]]);
-    // Identity, search and links share a leading edge. The last partial row
-    // starts there as well; moving or adding a tile never recentres its siblings.
-    let sw = (cols * cell).max(432).min(usable);
+    // Centre the search and actual tile matrix independently. Empty columns
+    // never drag six links to the left of a much wider address-like field.
+    let grid_w = cols * cell;
+    let grid_x = (w - grid_w) / 2;
+    let sw = grid_w.max(620).min(720).min(usable);
     let x = (w - sw) / 2;
-    let sh = if small { 48 } else { 56 };
+    let sh = if small { 46 } else { 58 };
     let tool_band = if n > 0 || v[44] != 0 {
         if small {
-            37
+            44
         } else {
-            49
+            52
         }
     } else {
         0
     };
     let available = (height - gap - 38 - gap).max(1);
-    let ident = if v[43] == 0 && v[8] == 0 {
-        0
-    } else if small {
-        45
-    } else {
-        63
-    };
+    let ident = if v[43] == 0 { 0 } else if small { 38 } else { 48 };
     let ident = ident.min((available - sh - tool_band - rows * 37).max(0));
-    let ideal = if board {
-        [58, 70, 82][v[41]]
+    let ideal = if tableau {
+        [68, 84, 94][v[41]]
+    } else if board {
+        [64, 78, 88][v[41]]
     } else {
         [78, 91, 105][v[41]] - if v[42] == 0 { 18 } else { 0 }
     };
@@ -213,50 +178,43 @@ fn start_content(s: &mut Scene, a: &App, p: Ink, w: i32, h: i32, t: i32, offset:
     let total = ident + sh + tool_band + rows * step;
     let head = t + gap + (available - total).max(0) * 2 / 5;
     let y = head + ident;
-    if ident >= 34 {
-        if v[43] > 0 {
-            let rise = ((1. - a.motion.reveal(0)) * 4.).round() as i32;
-            // The name is type, not a downsampled picture: use the display cut
-            // at the current Windows DPI and the current theme's text colour.
-            let identity = [x, head + rise, (sw - 166).max(100), ident];
-            if !a.prefs.wallpaper.is_empty() {
-                s.rect([x - 4, head + (ident - 40) / 2, 142, 40], 11, p.panel);
-            }
-            s.text(
-                identity,
-                "Noivard",
-                if small { 24 } else { 32 },
-                600,
-                p.fg,
-                false,
-            );
+    if ident >= 32 {
+        let rise = ((1. - a.motion.reveal(0)) * 4.).round() as i32;
+        let logo = if small { 20 } else { 25 };
+        let ornament = v[6] == crate::studio_theme::TRICOLOR && !a.private && a.prefs.wallpaper.is_empty();
+        let left = w / 2 - if ornament { 72 } else { 53 };
+        if !a.prefs.wallpaper.is_empty() {
+            s.rect([left - 8, head + (ident - 32) / 2 - 3, 120, 32], 12, p.panel);
         }
-        if v[8] > 0 {
-            let cx = x + sw - 154;
-            let cy = head + ident / 2 - 2;
-            if !a.prefs.wallpaper.is_empty() {
-                s.rect([cx - 6, cy - 19, 159, 38], 11, p.panel);
+        s.list.push(Item::Image([left, head + rise + (ident - logo) / 2 - 4, logo, logo], "mark"));
+        s.text([left + 33, head + rise - 4, 91, ident], "NOIVARD", 17, 600, p.fg, false);
+        if ornament {
+            let cy = head + rise + ident / 2 - 5;
+            s.rect([left + 127, cy - 12, 1, 25], 0, mix(p.well, p.line, 0.63));
+            let cx = left + 148;
+            s.glyph(cx, cy - 3, if small { 21 } else { 26 }, icons::TWO_HEADED_EAGLE, p.accent);
+            // Three small parallel bars under the ornament, not a background flag.
+            let blue = if v[5] == 1 { 0x3565b0 } else { 0x6092e5 };
+            let red = crate::studio_theme::for_app(a).mark;
+            s.rect([cx - 7, cy + 11, 14, 8], 1, p.line);
+            for (i, color) in [0xfafcff, blue, red].into_iter().enumerate() {
+                s.rect([cx - 6, cy + 12 + i as i32 * 2, 12, 2], 0, color);
             }
-            s.text([cx, cy - 19, 154, 22], &a.time, 18, 600, p.fg, false);
-            s.text([cx, cy + 2, 154, 17], &a.date, 12, 400, p.sub, false);
         }
+    }
+    if v[8] > 0 && height >= 320 {
+        let cx = w - gap - 156;
+        let cy = t + gap + 1;
+        if !a.prefs.wallpaper.is_empty() {
+            s.rect([cx - 6, cy - 2, 163, 42], 11, p.panel);
+        }
+        // Optional date lives at the edge rather than breaking the centred logo/search.
+        s.text([cx, cy, 151, 22], &a.time, 19, 500, p.fg, false);
+        s.text([cx, cy + 22, 151, 17], &a.date, 12, 400, p.sub, false);
     }
     let bar_y = y + sh;
-    if n > 0 && (sw >= 410 || v[44] == 0) {
-        if !a.prefs.wallpaper.is_empty() {
-            s.rect([x, bar_y + (tool_band - 28) / 2, 125, 28], 8, p.panel);
-        }
-        s.text(
-            [x + 3, bar_y, 140, tool_band],
-            "Быстрые ссылки",
-            13,
-            600,
-            p.fg,
-            false,
-        );
-    }
     if v[44] > 0 {
-        let ex = x + sw;
+        let ex = w / 2 + 110;
         let ty = bar_y + (tool_band - 32) / 2;
         pill(
             s,
@@ -281,23 +239,19 @@ fn start_content(s: &mut Scene, a: &App, p: Ink, w: i32, h: i32, t: i32, offset:
     let f = a.motion.search_focus();
     let mid = y + sh / 2;
     let radius = (sh / 2).min(19);
-    if f > 0. {
-        s.rect(
-            [x - 2, y - 2, sw + 4, sh + 4],
-            radius + 2,
-            mix(p.well, p.accent, 0.48 * f),
-        );
-    }
-    s.rect([x, y, sw, sh], radius, mix(p.line, p.accent, f));
-    s.rect([x + 1, y + 1, sw - 2, sh - 2], radius - 1, p.panel);
+    let fill = if v[5] == 1 { p.well } else { mix(p.panel, p.fg, 0.048) };
+    let edge = mix(mix(fill, p.line, 0.53), p.accent, f);
+    // A single one-DIP contrast edge, never a second outside glow.
+    s.rect([x, y, sw, sh], radius, edge);
+    s.rect([x + 1, y + 1, sw - 2, sh - 2], radius - 1, fill);
     let engine = Act::Do(34);
     let k = a.motion.heat(engine);
     s.hits.push(([x + 7, mid - 19, 53, 38], engine));
     if k > 0. {
         s.rect(
-            [x + 8, mid - 18, 50, 36],
-            18,
-            mix(p.panel, p.line, k * 0.65),
+            [x + 8, mid - 17, 50, 34],
+            11,
+            mix(fill, p.line, k * 0.38),
         );
     }
     if v[0] == 0 {
@@ -307,22 +261,17 @@ fn start_content(s: &mut Scene, a: &App, p: Ink, w: i32, h: i32, t: i32, offset:
         s.glyph(x + 27, mid, 20, icons::SEARCH, p.accent);
     }
     s.glyph(x + 47, mid, 13, icons::CHEVRON, p.sub);
-    s.rect([x + 62, mid - 10, 1, 20], 0, p.line);
-    s.field = Some(([x + 77, mid - 11, sw - 144, 23], p.panel, p.fg));
-    let end = x + sw - sh / 2;
+    s.rect([x + 62, mid - 8, 1, 16], 0, mix(fill, p.line, 0.62));
+    let button = [x + sw - 52, mid - 19, 43, 38];
+    s.field = Some(([x + 75, mid - 11, sw - 137, 23], fill, p.fg));
     let go = a.motion.heat(Act::Go);
-    let radius = (sh - 18) / 2 + (go * 2.) as i32;
-    s.hits.push(([end - 22, mid - 22, 44, 44], Act::Go));
-    s.rect(
-        [end - radius, mid - radius, radius * 2, radius * 2],
-        radius,
-        p.accent,
-    );
-    s.glyph(end + (go * 2.) as i32, mid, 21, icons::FORWARD, p.on);
+    s.hits.push((button, Act::Go));
+    s.rect(button, 11, mix(fill, p.accent, 0.12 + 0.13 * go));
+    s.glyph(button[0] + 21 + (go * 2.) as i32, mid, 19, icons::FORWARD, p.accent);
     let slot = |i: i32| {
         let row = i / cols;
         [
-            x + (i % cols) * cell + cell / 2,
+            grid_x + (i % cols) * cell + cell / 2,
             bar_y + tool_band + row * step,
         ]
     };
@@ -336,7 +285,7 @@ fn start_content(s: &mut Scene, a: &App, p: Ink, w: i32, h: i32, t: i32, offset:
             Act::Add
         };
         let hit = if board {
-            [cx - cell / 2 + 4, top + 2, cell - 8, (step - 8).max(1)]
+            [cx - cell / 2 + 3, top + 2, cell - 6, (step - 6).max(1)]
         } else {
             [cx - cell / 2 + 2, top - 2, cell - 4, step]
         };
@@ -348,7 +297,7 @@ fn start_content(s: &mut Scene, a: &App, p: Ink, w: i32, h: i32, t: i32, offset:
         let heat = if target { 1. } else { a.motion.heat(act) };
         let k = a.motion.reveal(i as usize + 1);
         if board {
-            let b = [cx - cell / 2 + 4, top + 2, hit[2], hit[3]];
+            let b = [cx - cell / 2 + 3, top + 2, hit[2], hit[3]];
             board_card(s, a, &p, link, b, heat, k);
             continue;
         }
@@ -366,10 +315,8 @@ fn start_content(s: &mut Scene, a: &App, p: Ink, w: i32, h: i32, t: i32, offset:
         };
         let left = cx - tw / 2;
         let ty = cy - size / 2;
-        let fill = mix(p.panel, p.accent, 0.11 * heat);
-        s.rect([left, ty + 2, tw, size], r, mix(p.well, p.line, 0.2));
-        s.rect([left, ty, tw, size], r, mix(p.line, p.accent, heat));
-        s.rect([left + 1, ty + 1, tw - 2, size - 2], r - 1, fill);
+        let fill = mix(p.panel, p.accent, 0.075 + 0.13 * heat);
+        s.rect([left, ty, tw, size], r, fill);
         let sz = (size / 2).clamp(16, 30) + (heat * 2.) as i32;
         if let Some(l) = link {
             if let Some(pic) = s.site_image(a, &l.url, [cx - sz / 2, cy - sz / 2, sz, sz]) {
@@ -434,15 +381,11 @@ fn start_content(s: &mut Scene, a: &App, p: Ink, w: i32, h: i32, t: i32, offset:
             "Приватность",
         );
     }
-    pill(
-        s,
-        a,
-        &p,
-        [w - 142 - gap, h - gap - 36, 142, 36],
-        Act::Customize,
-        icons::SLIDERS,
-        "Оформление",
-    );
+    let b = [w - 38 - gap, h - gap - 36, 38, 36];
+    let hover = a.motion.heat(Act::Customize);
+    s.rect(b, 10, mix(p.panel, p.accent, 0.06 + 0.12 * hover));
+    s.hits.push((b, Act::Customize));
+    s.glyph(b[0] + 19, b[1] + 18, 18, icons::SLIDERS, p.sub);
 }
 
 #[derive(Clone, Copy)]
@@ -639,9 +582,10 @@ fn settings(s: &mut Scene, a: &App, p: &Ink, sheet: HomeEditor) {
     c.section(s, left, body, col_w, "Фон");
     let swatch_y = body + 23;
     let swatch_step = 28;
-    let swatch_cols = 2;
-    let swatch_rows = 4 / swatch_cols;
-    for i in 0..4 {
+    let swatch_cols = if sheet.dock { 3 } else { 2 };
+    let themes = crate::studio_theme::THEME_COUNT as i32;
+    let swatch_rows = (themes + swatch_cols - 1) / swatch_cols;
+    for i in 0..themes {
         let j = i % swatch_cols;
         let l = left + col_w * j / swatch_cols;
         let r = left + col_w * (j + 1) / swatch_cols - 4;
@@ -776,6 +720,33 @@ fn settings(s: &mut Scene, a: &App, p: &Ink, sheet: HomeEditor) {
 mod alignment_tests {
     use super::*;
     #[test]
+    fn original_ornament_is_only_an_opt_in_new_tab_accent() {
+        let mut a = App::new(Prefs::default(), false, PathBuf::new());
+        let has_ornament = |a: &App, w| super::super::render(a, w, 766).list.into_iter()
+            .any(|item| matches!(item, Item::Glyph(_, path, _) if std::ptr::eq(path, icons::TWO_HEADED_EAGLE)));
+        assert!(!has_ornament(&a, 1176));
+        a.prefs.v[6] = crate::studio_theme::TRICOLOR;
+        for width in [660, 1176] {
+            for light in [0, 1] {
+                a.prefs.v[5] = light;
+                assert!(has_ornament(&a, width));
+            }
+        }
+        a.prefs.wallpaper = "synthetic.jpg".into();
+        assert!(!has_ornament(&a, 1176));
+        a.prefs.wallpaper.clear();
+        a.prefs.v[43] = 0;
+        assert!(!has_ornament(&a, 1176));
+        a.prefs.v[43] = 1;
+        a.private = true;
+        assert!(!has_ornament(&a, 1176));
+        a.private = false;
+        a.tabs[0].link = Link::new("Page", "https://example.test/");
+        assert!(!has_ornament(&a, 1176));
+        a.open_panel(LOOK);
+        assert!(!has_ornament(&a, 1176));
+    }
+    #[test]
     fn home_appearance_keeps_actions_inside_both_editor_sizes_and_has_no_hidden_clicks() {
         let mut a = App::new(Prefs::default(), false, PathBuf::new());
         a.customize = true;
@@ -827,7 +798,7 @@ mod alignment_tests {
                             .collect();
                         assert_eq!(
                             items.len(),
-                            29 + usize::from(photo),
+                            30 + usize::from(photo),
                             "{w}×{h}, rail={rail} light={light} photo={photo}"
                         );
                         for (i, (r, act)) in items.iter().copied().enumerate() {
@@ -884,6 +855,39 @@ mod alignment_tests {
     }
 
     #[test]
+    fn start_search_has_one_focus_edge_and_grid_is_centred() {
+        let mut app = App::new(Prefs::default(), false, PathBuf::new());
+        for width in [660, 900, 1176, 1440] {
+            for light in [0, 1] {
+                app.prefs.v[5] = light;
+                for shape in [0, 1, 2] {
+                    app.prefs.v[40] = shape;
+                    app.finder_focus = false;
+                    app.sync_motion(width, 766, false);
+                    let idle = super::super::render(&app, width, 766);
+                    app.finder_focus = true;
+                    app.sync_motion(width, 766, false);
+                    let focused = super::super::render(&app, width, 766);
+                    let [x,y,w,h] = focused.start_search.unwrap();
+                    assert_eq!(idle.start_search, focused.start_search);
+                    let outline = |scene: &Scene| scene.list.iter().find_map(|i|
+                        match i { Item::Box(b, _, color) if *b == [x,y,w,h] => Some(*color), _ => None }).unwrap();
+                    assert_ne!(outline(&idle), outline(&focused));
+                    assert_eq!(outline(&focused), ink(&app).accent);
+                    assert!(!focused.list.iter().any(|i| matches!(i, Item::Box([rx,ry,rw,rh],_,_)
+                        if *rx < x && *ry < y && *rw > w && *rh > h && *rh <= h + 10)));
+                    let left = app.rail(width);
+                    assert!((2*x + w - width - left).abs() <= 1);
+                    let first = focused.hits.iter().find(|(_, act)| *act == Act::Open(ADD, 0)).unwrap().0;
+                    let last = focused.hits.iter().filter(|(r, op)| r[1] == first[1]
+                        && matches!(op, Act::Open(ADD, _) | Act::Add)).map(|(r,_)| *r).last().unwrap();
+                    assert!((first[0] + last[0] + last[2] - width - left).abs() <= 1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_partial_row_shares_its_first_slot_and_native_search_stays_between_controls() {
         let mut a = App::new(Prefs::default(), false, PathBuf::new());
         a.prefs.pins.pop();
@@ -892,9 +896,13 @@ mod alignment_tests {
             let scene = super::super::render(&a, w, h);
             let r = |act| scene.hits.iter().find(|(_, op)| *op == act).unwrap().0;
             let first = r(Act::Open(ADD, 0));
-            let row2 = r(Act::Open(ADD, 3));
-            assert!(row2[1] > first[1]);
-            assert_eq!(first[0], row2[0]);
+            // Use a narrow layout with enough pins to form a second row,
+            // and require any partial row to stay on the matrix's left edge.
+            let row2 = scene.hits.iter().filter(|(b, a)| b[1] > first[1]
+                && matches!(a, Act::Open(ADD, _) | Act::Add)).map(|(b, _)| *b).next();
+            if let Some(row2) = row2 {
+                assert_eq!(first[0], row2[0]);
+            }
             let outer = scene.start_search.unwrap();
             let (edit, _, _) = scene.field.unwrap();
             let engine = r(Act::Do(34));

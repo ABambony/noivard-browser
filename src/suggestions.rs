@@ -28,6 +28,7 @@ pub fn fit_rows(below: i32, above: i32, count: usize, chrome: i32, row: i32) -> 
     }
 }
 const MAX_ROWS: usize = 7;
+const MAX_SHORTCUTS: usize = 6;
 const MAX_QUERY: usize = 512;
 const MAX_TERMS: usize = 24;
 const MAX_BOOKMARK_PROBES: usize = 10_000;
@@ -38,6 +39,7 @@ const MATCH_TITLE_BYTES: usize = 480;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Navigate,
+    Shortcut,
     Tab(usize),
     Reading(u64),
     Set(u64),
@@ -328,7 +330,51 @@ fn search_row(raw: &str, engine: usize) -> Option<Suggestion> {
 }
 
 impl App {
+    /// Open only a deliberately requested, idle address field. A typed draft
+    /// remains a draft, and a private window never reads ordinary profile pins.
+    pub fn address_shortcuts(&mut self, input: &str) {
+        self.suggestions = Suggestions::default();
+        if self.private
+            || self.prefs.v[ADDRESS_SHORTCUTS] == 0
+            || !Field::Address.available(self)
+            || input.len() > MAX_QUERY
+            || (!input.is_empty() && input != self.tab().link.url)
+        {
+            return;
+        }
+        let mut keys = std::collections::HashSet::new();
+        let list = self
+            .prefs
+            .pins
+            .iter()
+            .take(MAX_PINS)
+            .filter_map(|link| {
+                let key = tab_migration::checked_url(&link.url)?;
+                if !keys.insert(key) {
+                    return None;
+                }
+                let domain = bounded_host(&link.url)?;
+                Some(Suggestion::new(
+                    Target::Shortcut,
+                    link.clone(),
+                    "Быстрый доступ",
+                    domain.into(),
+                ))
+            })
+            .take(MAX_SHORTCUTS)
+            .collect();
+        self.suggestions = Suggestions {
+            input: input.into(),
+            list,
+            ..Default::default()
+        };
+    }
+
     pub fn suggest(&mut self, field: Field, input: &str) {
+        if field == Field::Address && input.is_empty() {
+            self.address_shortcuts(input);
+            return;
+        }
         self.suggestions = Suggestions {
             field,
             ..Default::default()
@@ -558,6 +604,67 @@ mod tests {
             rows
         }
     }
+    #[test]
+    fn address_shortcuts_only_use_pins_and_preserve_explicit_selection() {
+        let mut a = app();
+        let current = "https://work.example/current";
+        a.tabs[0].link = l("Текущая страница", current);
+        a.prefs.pins = vec![
+            l("Опасная запись", "https://example.test/?access_token=private"),
+            l("Первый", "https://docs.example:443/path#section"),
+            l("Дубликат", "https://docs.example/path#section"),
+            l("Второй", "https://board.example/board?view=full"),
+        ];
+        for i in 0..9 {
+            a.prefs.pins.push(l("Следующий", &format!("https://example.test/{i}")));
+        }
+        a.prefs.history = vec![l("История не входит", "https://history.example/")];
+        a.address_shortcuts(current);
+        let rows = &a.suggestions.list;
+        assert_eq!(rows.len(), MAX_SHORTCUTS);
+        assert!(rows.iter().all(|row| row.target == Target::Shortcut));
+        assert!(rows.iter().all(|row| !row.detail.contains('/') && !row.detail.contains('?')));
+        assert_eq!(rows[0].link.label, "Первый");
+        assert_eq!(rows[1].link.url, "https://board.example/board?view=full");
+        assert_eq!(a.suggestions.input, current);
+        assert_eq!(a.suggestions.selected, None);
+        assert!(!a.tab().live);
+        a.suggestions.step(1);
+        assert_eq!(a.suggestions.selected, Some(0));
+        a.suggestions.step(-1);
+        assert_eq!(a.suggestions.selected, None);
+
+        a.address_shortcuts("черновик");
+        assert!(a.suggestions.list.is_empty());
+        a.suggest(Field::Address, "первый");
+        assert!(a.suggestions.list.iter().any(|r| r.target == Target::Navigate));
+        assert!(!a.suggestions.list.iter().any(|r| r.target == Target::Shortcut));
+        a.suggest(Field::Address, "");
+        assert_eq!(a.suggestions.list.len(), MAX_SHORTCUTS);
+    }
+
+    #[test]
+    fn address_shortcuts_are_absent_in_private_fullscreen_and_when_disabled() {
+        let mut a = app();
+        a.prefs.pins = vec![l("Личный ярлык", "https://private.example/")];
+        a.private = true;
+        a.suggest(Field::Address, "");
+        assert!(a.suggestions.list.is_empty());
+        a.private = false;
+        a.full = true;
+        a.address_shortcuts("");
+        assert!(a.suggestions.list.is_empty());
+        a.full = false;
+        a.prefs.v[ADDRESS_SHORTCUTS] = 0;
+        a.address_shortcuts("");
+        assert!(a.suggestions.list.is_empty());
+        a.prefs.v[ADDRESS_SHORTCUTS] = 1;
+        a.suggest(Field::Start, "");
+        assert!(a.suggestions.list.is_empty(), "Start already renders these pins");
+        a.address_shortcuts("");
+        assert_eq!(a.suggestions.list.len(), 1);
+    }
+
     #[test]
     fn omnibox_multiword_prefix_matches_in_any_order_and_requires_all_terms() {
         let mut a = app();

@@ -185,7 +185,7 @@ fn full_screen() {
     assert!(render(&a, 1440, 900).list.is_empty());
     a.full = false;
     a.prefs.v[7] = 1;
-    assert_eq!(a.top(), 82);
+    assert_eq!(a.top(), 70);
 }
 #[test]
 fn resource_layout() {
@@ -215,13 +215,16 @@ fn reorder_keeps_active() {
 #[test]
 fn toolbar() {
     let mut a = new();
-    assert_eq!(a.top(), 108);
+    assert_eq!(a.top(), 89);
     a.prefs.v[10] = 1;
-    assert_eq!(a.top(), 138);
+    assert_eq!(a.top(), 119);
     a.open_panel(FILES);
-    let scene = render(&a, 1100, 800);
+    let first = render(&a, 1100, 800);
+    assert!(first.maxscroll > 0);
+    a.scroll = first.maxscroll;
+    let last = render(&a, 1100, 800);
     for k in [6, 13, 14, 15, 16, 17] {
-        assert!(scene.hits.iter().any(|(_, op)| *op == Act::Do(k)));
+        assert!(first.hits.iter().chain(&last.hits).any(|(_, op)| *op == Act::Do(k)), "missing action {k}");
     }
 }
 pub(crate) fn test_dir(name: &str) -> PathBuf {
@@ -463,11 +466,20 @@ fn downloads_fit_and_filter_without_replacing_a_tab() {
     }
     a.filter = "файл 14".into();
     let scene = render(&a, 660, 510);
-    assert_eq!(scene.maxscroll, 0);
-    assert!(scene
-        .hits
-        .iter()
-        .any(|(_, act)| *act == Act::Transfer(14, Command::Cancel)));
+    assert!(scene.maxscroll <= 32, "one match fits behind the shared narrow toolbar");
+    a.scroll = scene.maxscroll;
+    let scene = render(&a, 660, 510);
+    assert!(scene.hits.iter().any(|(_, act)| *act == Act::Transfer(14, Command::Cancel)));
+    assert!(scene.hits.iter().all(|(_, act)| !matches!(act, Act::Transfer(id, _) if *id != 14)));
+    a.downloads.clear();
+    a.filter.clear();
+    a.scroll = 0;
+    let empty = render(&a, 660, 510);
+    let end = empty.list.iter().find_map(|i| match i {
+        ui::Item::Text(r, v, ..) if v == "Здесь появятся сохранённые файлы и ход загрузок" => Some(r[1] + r[3]),
+        _ => None,
+    }).unwrap();
+    assert!(end <= 496, "empty downloads copy fits inside service workspace");
     assert_eq!(a.tabs[0].link, original);
     assert_eq!(a.tab().link.url, "noivard://downloads");
     assert_eq!(a.tabs.len(), 2);
@@ -726,6 +738,7 @@ fn setup_only_supplies_the_first_background() {
 #[test]
 fn hidden_toolbar_buttons_expand_address_and_keep_shortcut_access() {
     let mut a = new();
+    a.prefs.v[UTILITY_RAIL] = 0; // alternative horizontal toolbar layout
     let normal = render(&a, 1024, 740).input.unwrap().0[2];
     for i in 32..=38 {
         a.prefs.v[i] = 0;
@@ -1578,6 +1591,7 @@ fn duplicates_never_include_pinned_playing_or_downloading_tabs() {
 #[test]
 fn sage_marks_follow_the_selected_tab_only() {
     let mut a = new();
+    a.prefs.v[6] = 2;
     let (w, h) = (1280, 790);
     a.tabs[0].link = Link::new("One", "https://one.example/");
     a.add(Link::new("Two", "https://two.example/"), false);
@@ -1596,8 +1610,8 @@ fn sage_marks_follow_the_selected_tab_only() {
         a.prefs.v[VERTICAL] = 0;
         a.sync_motion(w, h, false);
         let m = marks(&a);
-        let [x, y, _, _] = ui::chrome::tabs(&a, w, h)[selected].1;
-        assert_eq!(m, [[x + 16, y + 1, 36, 2]]);
+        let [x, y, _, h] = ui::chrome::tabs(&a, w, h)[selected].1;
+        assert_eq!(m, [[x + 16, y + h - 2, 25, 1]]);
 
         a.prefs.v[VERTICAL] = 1;
         for thin in [true, false] {
@@ -1615,7 +1629,7 @@ fn sage_marks_follow_the_selected_tab_only() {
         a.sync_motion(w, h, false);
         let m = marks(&a);
         assert_eq!(m.len(), 2); // strip and active split-pane header
-        assert_eq!(m[1][0], if selected == 0 { 6 } else { a.divider(w) + 23 });
+        assert_eq!(m[1][0], if selected == 0 { a.rail(w) + 6 } else { a.divider(w) + 23 });
     }
     for private in [false, true] {
         for light in [0, 1] {
@@ -1689,6 +1703,7 @@ fn sage_soft_address_keeps_native_edit_and_popup_inside_chrome() {
 #[test]
 fn sage_soft_face_keeps_tab_motion_and_fits_pinned_tabs() {
     let mut a = new();
+    a.prefs.v[6] = 2;
     let (w, h) = (1280, 790);
     a.tabs[0].pinned = true;
     a.add(Link::new("Second", ""), false);
@@ -1698,7 +1713,7 @@ fn sage_soft_face_keeps_tab_motion_and_fits_pinned_tabs() {
     let parts = |a: &App| {
         let s = render(a, w, h);
         let face = s.list.iter().find_map(|item| match item {
-            ui::Item::Box(r, 17, 0x2c2c2c) if r[1] == 6 => Some(*r),
+            ui::Item::Box(r, 11, 0x2c2c2c) if r[1] == 5 => Some(*r),
             _ => None,
         });
         let mark = s.list.iter().find_map(|item| match item {
@@ -1709,24 +1724,24 @@ fn sage_soft_face_keeps_tab_motion_and_fits_pinned_tabs() {
     };
     a.sync_motion(w, h, true);
     a.motion.now += 1.;
-    assert_eq!(parts(&a), (first, [first[0] + 16, first[1] + 1, 12, 2]));
+    assert_eq!(parts(&a), (first, [first[0] + 16, first[1] + first[3] - 2, 12, 1]));
     a.select(1);
     a.sync_motion(w, h, true);
     a.motion.now += 0.1;
     let (face, mark) = parts(&a);
     assert!(face[0] > first[0] && face[0] < second[0]);
-    assert_eq!((mark[0], mark[1]), (face[0] + 16, face[1] + 1));
+    assert_eq!((mark[0], mark[1]), (face[0] + 16, face[1] + face[3] - 2));
     assert!(mark[0] + mark[2] <= face[0] + face[2] - 16);
     a.motion.now += 1.;
-    assert_eq!(parts(&a), (second, [second[0] + 16, second[1] + 1, 36, 2]));
+    assert_eq!(parts(&a), (second, [second[0] + 16, second[1] + second[3] - 2, 25, 1]));
     a.select(0);
     a.sync_motion(w, h, false);
-    assert_eq!(parts(&a), (first, [first[0] + 16, first[1] + 1, 12, 2]));
+    assert_eq!(parts(&a), (first, [first[0] + 16, first[1] + first[3] - 2, 12, 1]));
     assert!(!a.motion.running());
 }
 
 #[test]
-fn sage_chrome_gap_is_clear_without_moving_hotspots_outside_header() {
+fn continuous_chrome_keeps_nonoverlapping_hotspots_inside_header() {
     let mut a = new();
     a.tabs[0].link = Link::new("One", "https://one.example/");
     a.add(Link::new("Two", "https://two.example/"), false);
@@ -1751,8 +1766,8 @@ fn sage_chrome_gap_is_clear_without_moving_hotspots_outside_header() {
                         a.sync_motion(w, 510, false);
                         let s = render(&a, w, 510);
                         let [x, y, aw, ah] = s.address;
-                        let tabs_end = if compact == 0 { 42 } else { 32 };
-                        let expected_gap = if compact == 0 { 21 } else { 14 };
+                        let tabs_end = if compact == 0 { 42 } else { 30 };
+                        let expected_gap = 4;
                         assert_eq!(y - 1 - tabs_end, expected_gap);
                         assert_eq!(s.header.1, a.top());
                         assert!(y + ah + 4 <= a.top());
@@ -1765,7 +1780,7 @@ fn sage_chrome_gap_is_clear_without_moving_hotspots_outside_header() {
                             assert!(hit >= 0);
                             assert_eq!(s.hits[hit as usize].1, act);
                         }
-                        if a.rail(w) != 0 || a.pair().is_some() {
+                        if a.vertical_rail(w) != 0 || a.pair().is_some() {
                             assert!(s
                                 .hits
                                 .iter()
@@ -1800,14 +1815,15 @@ fn every_appearance_has_the_same_soft_chrome_and_native_target() {
                         let s = render(&a, width, 670);
                         let face = ui::chrome::tabs(&a, width, 670)[a.at].1;
                         assert!(s.list.iter().any(|it| matches!(it,ui::Item::Box(r,rad,c)
-                if *r==face && *rad==17.min(face[3]/2) && *c==t.active)));
+                if *r==face && *rad==11.min(face[3]/2) && *c==t.active)));
                         assert!(s.list.iter().any(|it| matches!(it,ui::Item::Box(r,1,c)
-                if r[0]==face[0]+16 && r[3]==2 && *c==t.mark)));
+                if r[0]==face[0]+16 && r[3]==1 && *c==t.mark)));
                         let edit = s.input.unwrap();
-                        assert_eq!((edit.1, edit.2), (t.well, t.text));
+                        let fill = if light == 1 { t.well } else { crate::motion::mix(t.well, t.text, 0.033) };
+                        assert_eq!((edit.1, edit.2), (fill, t.text));
                         assert_eq!(
-                            s.address[1] - 1 - if compact == 0 { 42 } else { 32 },
-                            if compact == 0 { 21 } else { 14 }
+                            s.address[1] - 1 - if compact == 0 { 42 } else { 30 },
+                            4
                         );
                         assert_eq!(
                             *reference.get_or_insert((s.address, edit.0, s.header.1)),
@@ -1944,7 +1960,7 @@ fn bookmark_star_and_bar_use_same_canonical_root_record() {
     };
     let checked = star_color(&scene);
     let y = a.top() - 16;
-    let route = scene.hits[scene.hit(28, y) as usize].1;
+    let route = scene.hits[scene.hit(a.rail(1000) + 28, y) as usize].1;
     let Act::Open(BOOK, index) = route else {
         panic!("not a bookmark: {route:?}")
     };

@@ -705,6 +705,8 @@ impl Flyout {
                 })
             })
             .unwrap_or([dp(rc.r) - 42, a.top() - 38, 32, 34]);
+        let rail = a.utility_rail(dp(rc.r));
+        let on_rail = bar[0] + bar[2] <= rail;
         let mut edge = Point {
             x: px(bar[0] + bar[2] / 2),
             y: px(bar[1] + bar[3] + 2),
@@ -727,14 +729,19 @@ impl Flyout {
         self.hot = self.hot.min(rows.len().saturating_sub(1));
         let hot = (!rows.is_empty()).then_some(self.hot);
         let ww = px(width);
-        let x = (edge.x - px(width - 136)).clamp(work.l, (work.r - ww).max(work.l));
+        let align = if on_rail {
+            edge.x + px(rail + 5) - px(bar[0] + bar[2] / 2)
+        } else {
+            edge.x - px(width - 136)
+        };
+        let x = align.clamp(work.l, (work.r - ww).max(work.l));
         let top =
             below >= layout::Layout::new(width, rows.len(), Some((30, true))).h || below >= above;
         let tip_x = dp(edge.x - x);
         let l = Layout::new(
             width,
             rows.len(),
-            (20..=width - 20).contains(&tip_x).then_some((tip_x, top)),
+            (!on_rail && (20..=width - 20).contains(&tip_x)).then_some((tip_x, top)),
         );
         let hh = px(l.h);
         let y =

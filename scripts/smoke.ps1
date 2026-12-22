@@ -144,7 +144,7 @@ try {
 using System;
 using System.Runtime.InteropServices;
 public class BrowserWindow {
-    public static bool StudioLayout, ServiceDeckLayout, BookmarkBarVisible;
+    public static bool StudioLayout, ServiceDeckLayout, WorkspaceLayout, BookmarkBarVisible;
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
@@ -174,6 +174,15 @@ public class BrowserWindow {
     [DllImport("user32.dll")] static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Rect rect,uint count);
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] public static extern IntPtr GetClipboardOwner();
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint command);
+    public static IntPtr BrowserPopup(IntPtr owner) {
+        var popup=FindWindow("NOIVARDPopup","NOIVARD — Меню");
+        return popup!=IntPtr.Zero && IsWindowVisible(popup) && GetWindow(popup,4)==owner ? popup : IntPtr.Zero;
+    }
+    public static void PopupKey(IntPtr owner, int key) {
+        if(BrowserPopup(owner)==IntPtr.Zero || !PostMessage(owner,0x100,(IntPtr)key,IntPtr.Zero))
+            throw new Exception("Owned popup keyboard route unavailable");
+    }
     public static int[] ServiceDeckPoint(string button,int width,int height,int top,int fieldLeft,int fieldRight,int fieldMid) {
         switch(button) {
             case "sets":
@@ -198,6 +207,33 @@ public class BrowserWindow {
             default: throw new ArgumentException(button);
         }
     }
+    static int[] WorkspacePoint(string button,int width,int height,int top,int nav,int fieldLeft,int fieldRight,int fieldMid,int editLeft) {
+        const int rail=52;
+        bool compact=nav==49;
+        switch(button) {
+            case "reading": case "sets":
+                // Four earlier utility buttons, with two visual group gaps.
+                int y=top-(BookmarkBarVisible?30:0);
+                bool shortRail=height-y<440;
+                return new int[]{26,y+(shortRail?52:60)+4*36+2*(shortRail?8:13)+17+(button=="sets"?36:0)};
+            case "shield": return new int[]{editLeft-(compact?20:22),nav};
+            case "split": return new int[]{width-(compact?94:99),nav};
+            case "resize": return new int[]{rail+(width-rail)/2,top+64};
+            case "swap": return new int[]{rail+(width-rail)*62/100,top+17};
+            case "pause": case "resume": case "cancel":
+                int deck=width-rail;
+                int frame=deck<735?deck-24:Math.Min(deck-36,Math.Clamp(deck*81/100,645,1176));
+                int service=frame-2*(frame<580?17:27)-8;
+                int library=Math.Min(1080,service-2*Math.Clamp(service/18,14,48));
+                int right=rail+(deck-frame)/2+(frame<580?17:27)+(service-library)/2+library-36;
+                bool shortLibrary=(height-top-86-12)<365;
+                int offset=button=="cancel"?18:library>=700?96:52;
+                int row=shortLibrary?94:100;
+                if(library<690)row+=shortLibrary?43:48;
+                return new int[]{right-offset,fieldMid+row};
+            default: return ServiceDeckPoint(button,width,height,top,fieldLeft,fieldRight,fieldMid);
+        }
+    }
     public static void Click(IntPtr h, string button) {
         var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         try {ClickClient(h,button);}
@@ -219,24 +255,35 @@ public class BrowserWindow {
         int addressCenter=(int)Math.Round((edit.y+edit.h)/(2*scale));
         int nav=ServiceDeckLayout?addressCenter:(int)Math.Round(edit.y/scale)+9;
         int inset=nav>=71?8:0;
-        int chromeTop=addressCenter+(addressCenter>=75?26:20)+(BookmarkBarVisible?30:0);
+        int chromeTop=WorkspaceLayout
+            ? (addressCenter==49?70:89)+(BookmarkBarVisible?30:0)
+            : addressCenter+(addressCenter>=75?26:20)+(BookmarkBarVisible?30:0);
+        bool newPoint=WorkspaceLayout && (button=="shield" || button=="reading" || button=="split" || button=="resize");
         bool libraryPoint=button=="sets" || button=="add-article" || button=="save-set" ||
             button=="restore" || button=="pause" || button=="resume" || button=="cancel" || button=="swap";
-        if(ServiceDeckLayout && libraryPoint){
+        if((ServiceDeckLayout && libraryPoint) || newPoint){
             Rect field=new Rect();
-            if(button!="sets" && button!="swap"){
+            if(!newPoint && button!="sets" && button!="swap"){
                 var hwnd=GetDlgItem(h,102);
                 if(hwnd==IntPtr.Zero || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd,out field) || field.w<=field.x || field.h<=field.y)
                     throw new Exception("Missing native service edit for fixture click");
                 MapWindowPoints(IntPtr.Zero,h,ref field,2);
             }
-            var pt=ServiceDeckPoint(button,width,height,chromeTop,
-                (int)Math.Round(field.x/scale),(int)Math.Round(field.w/scale),(int)Math.Round((field.y+field.h)/(2*scale)));
+            int fieldLeft=(int)Math.Round(field.x/scale),fieldRight=(int)Math.Round(field.w/scale),
+                fieldMid=(int)Math.Round((field.y+field.h)/(2*scale));
+            var pt=WorkspaceLayout
+                ? WorkspacePoint(button,width,height,chromeTop,addressCenter,fieldLeft,fieldRight,fieldMid,(int)Math.Round(edit.x/scale))
+                : ServiceDeckPoint(button,width,height,chromeTop,fieldLeft,fieldRight,fieldMid);
             if(pt[0]<0 || pt[0]>=width || pt[1]<0 || pt[1]>=height)
                 throw new Exception("Service fixture resolved outside the client");
             var hit=(IntPtr)(((int)Math.Round(pt[1]*scale)<<16)|(int)Math.Round(pt[0]*scale));
-            if(!PostMessage(h,0x201,(IntPtr)1,hit) || !PostMessage(h,0x202,IntPtr.Zero,hit))
-                throw new Exception("Could not dispatch service fixture click");
+            if(!PostMessage(h,0x201,(IntPtr)1,hit))throw new Exception("Could not dispatch fixture press");
+            if(button=="resize"){
+                int to=52+(width-52)*625/1000;
+                hit=(IntPtr)(((int)Math.Round(pt[1]*scale)<<16)|(int)Math.Round(to*scale));
+                if(!PostMessage(h,0x200,(IntPtr)1,hit))throw new Exception("Could not dispatch fixture drag");
+            }
+            if(!PostMessage(h,0x202,IntPtr.Zero,hit))throw new Exception("Could not dispatch fixture release");
             return;
         }
         int step=StudioLayout?Math.Clamp((height-92-inset-93)/15,14,41):Math.Clamp((height-92-inset-99)/14,21,41);
@@ -295,6 +342,8 @@ public class BrowserWindow {
     $serviceProfile=[IO.File]::ReadAllText($profileFile)
     $servicePages=$serviceProfile.Contains("O`t49`t0`n")
     [BrowserWindow]::ServiceDeckLayout=$studioCandidate -and $servicePages -and ([version]$env:EXPECTED_VERSION -ge [version]'0.8.9')
+    $workspaceCandidate=[version](Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ge [version]'0.8.10'
+    [BrowserWindow]::WorkspaceLayout=$workspaceCandidate
     [BrowserWindow]::BookmarkBarVisible=$serviceProfile.Contains("O`t10`t1`n")
     if ($env:EXPECTED_SOURCE -and !$servicePages) {throw 'Built candidate has no default-off service overlay setting'}
     if ($servicePages) {
@@ -385,12 +434,29 @@ public class BrowserWindow {
     $page = Start-Process $exe -ArgumentList '--new-window',$url -PassThru
     try {
         Wait-Title $page 'Blocked — NOIVARD'
-        [BrowserWindow]::Click($page.MainWindowHandle, 'shield')
-        Wait-Title $page 'Защита сайта — NOIVARD'
         Set-SmokeCheckpoint 'shield-copy-input'
         $owner=$page.MainWindowHandle
         $initial=[BrowserWindow]::GetClipboardSequenceNumber()
-        if($studioCandidate -and $servicePages){
+        [BrowserWindow]::Click($owner,'shield')
+        if($workspaceCandidate){
+            $popup=Wait-ServiceState {
+                $hit=[BrowserWindow]::BrowserPopup($owner)
+                if($hit -ne [IntPtr]::Zero){$hit}
+            } 'compact Shield attached to the active fixture'
+            if([ServiceSmoke]::Title($owner) -cne 'Blocked — NOIVARD'){throw 'Shield replaced the original website'}
+            [BrowserWindow]::PopupKey($owner,35) # End: see Дополнительно
+            [BrowserWindow]::PopupKey($owner,39) # Right: open it natively
+            # Wait for the distinct owned branch before sending any choice.
+            $null=Wait-ServiceState {
+                $h=[BrowserWindow]::BrowserPopup($owner)
+                $h -ne [IntPtr]::Zero -and $h -ne $popup
+            } 'Shield advanced options'
+            [BrowserWindow]::PopupKey($owner,35)
+            [BrowserWindow]::PopupKey($owner,38)
+            [BrowserWindow]::PopupKey($owner,38)
+            [BrowserWindow]::PopupKey($owner,13) # copy tracking-free link
+        }elseif($studioCandidate -and $servicePages){
+            Wait-Title $page 'Защита сайта — NOIVARD'
             # Exercise the public browser shortcut, not the custom-drawn
             # footer's hit target. The Shield must already be the foreground
             # window of this fixture; never redirect or synthesize focus here.
@@ -406,6 +472,7 @@ public class BrowserWindow {
             }
             $keySender.SendKeys('^+c')
         }else{
+            Wait-Title $page 'Защита сайта — NOIVARD'
             [BrowserWindow]::Click($owner, 'legacy-copy')
         }
         Set-SmokeCheckpoint 'shield-copy-owner'
@@ -422,6 +489,8 @@ public class BrowserWindow {
            [BrowserWindow]::GetClipboardSequenceNumber() -ne $newClipSequence){
             throw 'Clean copy failed'
         }
+        if($workspaceCandidate -and ([BrowserWindow]::BrowserPopup($owner) -ne [IntPtr]::Zero -or
+           [ServiceSmoke]::Title($owner) -cne 'Blocked — NOIVARD')){throw 'Clean copy left the Shield open or displaced the website'}
         Write-Host 'Clean copy passed'
         Set-SmokeCheckpoint 'reading-open'
         [BrowserWindow]::Click($page.MainWindowHandle, 'reading')

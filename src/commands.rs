@@ -57,6 +57,19 @@ impl Frame {
                 }
                 a.library.remove_set(id)
             }
+            Act::RestoreSetWindow(id) => {
+                if a.private {
+                    return;
+                }
+                a.library.refresh().and_then(|_| {
+                    if !a.library.sets.iter().any(|set| set.id == id) {
+                        return Err("Набор уже удалён в другом окне");
+                    }
+                    self.launch_workspace_window(id)?;
+                    a.note("Запрошено отдельное окно с набором");
+                    Ok(())
+                })
+            }
             Act::RestoreSet(id) => library::restore(a, id).map(|_| {
                 self.wake_layout(a);
             }),
@@ -153,13 +166,7 @@ impl Frame {
                 }
             }
             Act::CopyClean | Act::CopyAddress => {
-                let original = if act == Act::CopyClean && a.page == Some(SHIELD) {
-                    a.page_source()
-                        .map(|t| &t.link.url)
-                        .unwrap_or(&a.tab().link.url)
-                } else {
-                    &a.tab().link.url
-                };
+                let original = &a.tab().link.url;
                 let Some(mut url) = clean_link::clean_url(original) else {
                     a.note("Сначала откройте страницу");
                     return;
@@ -196,10 +203,12 @@ impl Frame {
             a.note("Сначала откройте страницу");
             return;
         }
+        if target.is_some_and(|i| a.tabs.get(i).is_some_and(|t| t.group != a.active_group())) {
+            a.note("Выберите вкладку из активной группы");
+            return;
+        }
         let candidate = target.filter(|i| *i != a.at).or_else(|| {
-            a.tabs
-                .iter()
-                .enumerate()
+            a.visible_tabs().map(|i| (i, &a.tabs[i]))
                 .filter(|(_, t)| t.id != primary && web(&t.link.url) && !t.crashed)
                 .max_by_key(|(_, t)| t.last)
                 .map(|(i, _)| i)

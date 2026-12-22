@@ -58,11 +58,19 @@ function Save-QAFrame([IntPtr]$hwnd,[string]$name,[int]$expectedRgb=-1) {
  } finally {$g.Dispose();$bmp.Dispose()}
 }
 # Frozen design acceptance values for large-area frame surfaces, independently of runtime.
-$panels=@(0x203034,0x302421,0x242424,0x272727,0xf5faf9,0xfcf5ee,0xf2f4ef,0xf5f5f5)
-$frame=@(0x162326,0x251b18,0x1a1a1a,0x1d1d1d,0xe9f1f1,0xf4e9e0,0xe7eae4,0xeaeaea)
-function Tint-Private([int]$rgb,[int]$tint) {
+$workspace=[version](Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ge [version]'0.8.10'
+if($workspace){
+ $presets=5
+ $panels=@(0x203034,0x302421,0x242424,0x29292b,0x202b44,0xf5faf9,0xfcf5ee,0xf2f4ef,0xfaf8f5,0xf4f7ff)
+ $frame=@(0x162326,0x251b18,0x1a1a1a,0x1d1d1f,0x171f32,0xe9f1f1,0xf4e9e0,0xe7eae4,0xeeeae5,0xeaf0fb)
+}else{
+ $presets=4
+ $panels=@(0x203034,0x302421,0x242424,0x272727,0xf5faf9,0xfcf5ee,0xf2f4ef,0xf5f5f5)
+ $frame=@(0x162326,0x251b18,0x1a1a1a,0x1d1d1d,0xe9f1f1,0xf4e9e0,0xe7eae4,0xeaeaea)
+}
+function Blend-Rgb([int]$rgb,[int]$tint,[int]$weight) {
  $v=0
- foreach($k in @(0,8,16)){ $a=($rgb -shr $k) -band 255; $b=($tint -shr $k) -band 255; $v=$v -bor (((($a*164+$b*92) -shr 8) -band 255) -shl $k) }
+ foreach($k in @(0,8,16)){ $a=($rgb -shr $k) -band 255; $b=($tint -shr $k) -band 255; $v=$v -bor (((($a*(256-$weight)+$b*$weight) -shr 8) -band 255) -shl $k) }
  return $v
 }
 $log=[Collections.Generic.List[object]]::new()
@@ -74,7 +82,7 @@ if($stableProfile -and (Test-Path -LiteralPath $stableProfile)){
  [IO.Directory]::Move($stableProfile,$saved)
  $previousProfile=$saved
 }
-foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($back in 0..3){
+foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($back in 0..($presets-1)){
  $name=('p{0}-l{1}-b{2}' -f [int]$private,$light,$back)
  $profileRoot=Join-Path ([IO.Path]::GetTempPath()) ('noivard-appearance-'+[guid]::NewGuid())
  $null=New-Item -ItemType Directory -Path $profileRoot
@@ -117,18 +125,25 @@ foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($back in 
   $null=$keyboard.AppActivate($app.Id)
   $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$win) } "foreground $name"
   if($private -ne ([ServiceSmoke]::Title($win) -like '*Приватно*')){throw "Wrong private-window state $name"}
-  $expected=$frame[4*$light+$back]
-  if($private){$tint=if($light){0xe0d5ec}else{0x302437};$expected=Tint-Private $expected $tint}
+  $index=$presets*$light+$back
+  $expected=$frame[$index]
+  $expectedPanel=$panels[$index]
+  if($private){
+    $tint=if($light){0xe0d5ec}else{0x302437}
+    $expected=Blend-Rgb $expected $tint 92
+    $expectedPanel=Blend-Rgb $expectedPanel $tint 92
+  }
+  # The merged toolbar/header is a solid midpoint; the Start page itself
+  # now uses a gradient, so do not look for the flat underlying base there.
+  if($workspace){$expected=Blend-Rgb $expected $expectedPanel 128}
   Save-QAFrame $win "$name-start" $expected
   $keyboard.SendKeys('^,')
-  $null=Wait-ServiceState { [ServiceSmoke]::Title($win) -like '* — NOIVARD*' -and [ServiceSmoke]::SearchVisible($win) } "visible Settings tab $name"
+  $null=Wait-ServiceState { [ServiceSmoke]::Title($win) -like 'Основные* — NOIVARD*' -and [ServiceSmoke]::SearchVisible($win) } "visible Settings tab $name"
   if([ServiceSmoke]::Child($win,'NOIVARDServiceWindow',$null) -ne [IntPtr]::Zero){throw 'Unexpected overlay'}
   Save-QAFrame $win "$name-settings" $expected
   [ServiceSmoke]::ClickDownloadsArrow($win)
   $fly=Wait-ServiceFlyout $win
   [ServiceSmoke]::AssertRoundedFlyout($win,$fly)
-  $expectedPanel=$panels[4*$light+$back]
-  if($private){$expectedPanel=Tint-Private $expectedPanel $tint}
   Save-QAFrame $fly "$name-downloads" $expectedPanel
   if([ServiceSmoke]::VisibleLabel($fly,32) -cne 'Открыть папку' -or [ServiceSmoke]::VisibleLabel($fly,30) -cne 'Все загрузки'){
    throw "Missing header or full history action: $name"
@@ -174,11 +189,11 @@ foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($back in 
  }
  if($previousProfile){[IO.Directory]::Move($previousProfile,$stableProfile)}
 }
-if($log.Count -ne 16){throw 'Appearance matrix incomplete'}
+if($log.Count -ne (4*$presets)){throw 'Appearance matrix incomplete'}
 [pscustomobject]@{
  exeSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
  mode=if($stableProfile){'installed'}else{'portable-preview'}
  os=[Environment]::OSVersion.Version.ToString()
  cases=$log
 } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $out 'native-appearance.json') -Encoding utf8
-Write-Host "16 native appearance cases; review the saved unscaled frames in $out"
+Write-Host "$($log.Count) native appearance cases; review the saved unscaled frames in $out"

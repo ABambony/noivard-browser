@@ -232,3 +232,94 @@ unsafe extern "system" fn panel_proc(h: H, m: u32, w: H, l: H) -> H {
         _ => DefWindowProcW(h, m, w, l),
     }
 }
+
+// Hover Tools owns only the visible rail. The hidden state has no window or
+// mouse hit area over the page. The frame observes cursor position separately,
+// so reveal does not depend on WebView child messages or steal EDIT focus.
+pub(super) struct UtilityLayer {
+    window: H,
+    rect: Option<[i32; 4]>,
+}
+thread_local! {
+    static UTILITY_PRESS: Cell<Option<Act>> = const { Cell::new(None) };
+}
+impl UtilityLayer {
+    pub(super) unsafe fn new(parent: H, inst: H) -> Self {
+        let name = wide("NOIVARDUtilityLayer");
+        RegisterClassW(&Wc {
+            style: 0, proc: utility_proc, cls: 0, win: 0, inst,
+            icon: 0, cursor: LoadCursorW(0, 32512 as W),
+            bg: 0, menu: std::ptr::null(), name: name.as_ptr(),
+        });
+        let window = CreateWindowExW(0, name.as_ptr(), wide("Боковая панель NOIVARD").as_ptr(),
+            0x44000000, 0, 0, 1, 1, parent, 0, inst, 0);
+        Self { window, rect: None }
+    }
+    pub(super) fn available(&self) -> bool { self.window != 0 }
+    pub(super) unsafe fn sync(&mut self, bounds: Option<R>) {
+        if self.window == 0 { return; }
+        let Some([x, y, w, h]) = bounds else {
+            if self.rect.take().is_some() {
+                UTILITY_PRESS.with(|p| p.set(None));
+                ShowWindow(self.window, 0);
+            }
+            return;
+        };
+        let rect = [px(x), px(y), px(x + w) - px(x), px(y + h) - px(y)];
+        if self.rect != Some(rect) {
+            SetWindowPos(self.window, 0, rect[0], rect[1], rect[2], rect[3], 0x50);
+            self.rect = Some(rect);
+        }
+        InvalidateRect(self.window, std::ptr::null(), 0);
+    }
+}
+impl Drop for UtilityLayer {
+    fn drop(&mut self) {
+        if self.window != 0 { unsafe { DestroyWindow(self.window); } }
+    }
+}
+unsafe extern "system" fn utility_proc(h: H, m: u32, w: H, l: H) -> H {
+    match m {
+        0xf => {
+            let mut ps: Paint = std::mem::zeroed();
+            let dst = BeginPaint(h, &mut ps);
+            SCENE.with(|scene| {
+                let scene = scene.borrow();
+                let Some(s) = scene.as_ref() else { return; };
+                let Some([x, y, _, _]) = s.utility_window else { return; };
+                draw_items_at(dst, &s.list[s.utility_items.clone()], px(x), px(y));
+            });
+            EndPaint(h, &ps);
+            0
+        }
+        0x14 => 1,
+        0x21 => 3, // MA_NOACTIVATE: a site's text or native search EDIT keeps focus.
+        0x200 | 0x201 | 0x202 => {
+            let mut p = Point { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+            MapWindowPoints(h, HOST.with(Cell::get), &mut p, 1);
+            let (x, y) = (dp(p.x), dp(p.y));
+            if m == 0x200 {
+                let mut track = Track { size: size_of::<Track>() as u32, flags: 2, window: h, time: 0 };
+                TrackMouseEvent(&mut track);
+                signal(Event::Mouse(x, y));
+            } else {
+                let action = SCENE.with(|s| {
+                    let s = s.borrow();
+                    let s = s.as_ref()?;
+                    if !s.utility_window.is_some_and(|r| inside(r, x, y)) { return None; }
+                    s.hits.get(s.hit(x, y) as usize).map(|v| v.1)
+                });
+                // Releasing a drag which started in the page cannot activate
+                // a command; down and up must both hit the same rail item.
+                if m == 0x201 {
+                    UTILITY_PRESS.with(|v| v.set(action));
+                } else if let Some(op) = UTILITY_PRESS.with(Cell::take).filter(|op| Some(*op) == action) {
+                    signal(Event::Key(op));
+                }
+            }
+            0
+        }
+        0x2a3 | 0x1f | 0x215 => { UTILITY_PRESS.with(|p| p.set(None)); 0 }
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}

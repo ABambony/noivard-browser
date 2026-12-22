@@ -6,6 +6,9 @@ use crate::ui::{render, Act, R};
 fn inside([bx, by, bw, bh]: R, [x, y, w, h]: R) -> bool {
     w > 0 && h > 0 && x >= bx && y >= by && x + w <= bx + bw && y + h <= by + bh
 }
+fn overlaps([x, y, w, h]: R, [i, j, a, b]: R) -> bool {
+    x < i + a && i < x + w && y < j + b && j < y + h
+}
 fn point([x, y, w, h]: R) -> (i32, i32) {
     (x + w / 2, y + h / 2)
 }
@@ -45,12 +48,16 @@ fn settings_navigation_targets_do_not_overlap_search_or_escape_their_surface() {
                         let target = scene.hits.iter().find(|(box_, act)| {
                             *act == Act::Panel(section) && inside(surface, *box_)
                         }).unwrap_or_else(|| panic!("missing section {section} at {w}x{h}, sheet={overlay}, rail={rail}"));
-                        assert!(!inside(search, target.0));
+                        assert!(!overlaps(search, target.0));
                         let (x, y) = point(target.0);
                         assert_eq!(
                             scene.hits.get(scene.hit(x, y) as usize).unwrap().1,
                             Act::Panel(section)
                         );
+                    }
+                    if let Some(bar) = scene.bar {
+                        assert!(inside(surface, bar.track), "{w}x{h}: scroll track outside settings");
+                        assert!(bar.track[0] + bar.track[2] <= surface[0] + surface[2] - 8);
                     }
                     assert_eq!(app.service_overlay(), overlay);
                     if overlay {
@@ -60,6 +67,54 @@ fn settings_navigation_targets_do_not_overlap_search_or_escape_their_surface() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn compact_settings_preserve_search_cta_and_scroll_with_bookmarks_and_split_owner() {
+    let (width, height) = (660, 510);
+    for sheet in [false, true] {
+        for vertical in [false, true] {
+            let mut a = new();
+            a.prefs.v[10] = 1;
+            a.prefs.v[VERTICAL] = usize::from(vertical);
+            a.rail_collapsed = vertical;
+            a.prefs.v[service::OVERLAY_PREF] = usize::from(sheet);
+            a.tabs[0].link = Link::new("Left", "https://one.test/");
+            a.tabs[0].live = true;
+            if sheet {
+                a.add(Link::new("Right", "https://two.test/"), false);
+                a.tabs[1].live = true;
+                a.split = Some([a.tabs[0].id, a.tabs[1].id]);
+            }
+            a.open_panel(GENERAL);
+            a.filter = "нетсовпадения56".into();
+            a.sync_motion(width, height, false);
+            let scene = render(&a, width, height);
+            let deck = scene.service_window.unwrap_or([
+                a.rail(width), a.top(), width - a.rail(width), height - a.top()
+            ]);
+            let field = scene.field.expect("compact native edit").0;
+            assert!(inside(deck, field));
+            let mut clear = Vec::new();
+            for &(r, op) in &scene.hits {
+                if op != Act::ClearFilter { continue; }
+                assert!(inside(deck, r));
+                assert!(!overlaps(field, r));
+                assert_eq!(scene.hits[scene.hit(r[0] + r[2] / 2, r[1] + r[3] / 2) as usize].1, op);
+                clear.push(r);
+            }
+            assert_eq!(clear.len(), 2, "field clear and empty-results clear");
+            a.filter.clear();
+            let first = render(&a, width, height);
+            let bar = first.bar.expect("scrollable document").track;
+            assert!(inside(deck, bar));
+            a.scroll = first.maxscroll;
+            let last = render(&a, width, height);
+            assert_eq!(first.field, last.field);
+            assert_eq!(bar, last.bar.unwrap().track);
+            assert!(last.hits.iter().any(|&(_, op)| op == Act::Do(28)));
         }
     }
 }
@@ -97,7 +152,7 @@ fn migration_settings_search_actions_work_with_keyboard_in_tab_and_sheet() {
 
 #[test]
 fn top_shortcuts_route_to_existing_tabs_and_keep_the_invoking_page() {
-    for (width, height) in [(1280, 790), (1920, 1080)] {
+    for (width, height) in [(660, 510), (1280, 790), (1920, 1080)] {
         for (dest, url) in [
             (BOOK, "noivard://bookmarks"),
             (HIST, "noivard://history"),
@@ -115,7 +170,8 @@ fn top_shortcuts_route_to_existing_tabs_and_keep_the_invoking_page() {
             let bounds = scene
                 .hits
                 .iter()
-                .find(|(r, act)| *act == action && r[1] >= app.top())
+                .find(|(r, act)| *act == action && r[0] >= app.rail(width)
+                    && (app.top()..app.top() + 62).contains(&r[1]))
                 .unwrap_or_else(|| panic!("settings does not advertise {url}"))
                 .0;
             let (x, y) = point(bounds);
@@ -126,6 +182,39 @@ fn top_shortcuts_route_to_existing_tabs_and_keep_the_invoking_page() {
             assert_eq!(app.tab().link.url, url);
             assert_eq!(app.page_source().map(|tab| tab.id), Some(id));
             assert_eq!(app.tabs[0].link, original);
+        }
+    }
+}
+
+#[test]
+fn every_main_service_has_the_same_reachable_switcher_and_keeps_one_invoking_tab() {
+    for w in [660, 1176] {
+        let mut a = new();
+        a.tabs[0].link = Link::new("Caller", "https://caller.example/");
+        let source = a.tab().id;
+        a.open_panel(GENERAL);
+        let service = a.tab().id;
+        let t = a.top();
+        let routes = [GENERAL, BOOK, HIST, DOWNLOADS, EXTENSIONS];
+        for i in 0..routes.len() {
+            let page = routes[i];
+            let next = routes[(i + 1) % routes.len()];
+            assert_eq!(a.page, Some(page));
+            let s = render(&a, w, 510);
+            let mut direct: Vec<_> = s.hits.iter().filter_map(|(r, act)| match act {
+                Act::Panel(p) if routes.contains(p) && r[0] > a.rail(w) && (t..t + 60).contains(&r[1]) => Some((*p, *r)),
+                _ => None,
+            }).collect();
+            direct.sort_by_key(|(_, r)| r[0]);
+            assert_eq!(direct.iter().map(|v| v.0).collect::<Vec<_>>(),
+                [BOOK, DOWNLOADS, HIST, EXTENSIONS, GENERAL].into_iter().filter(|p| *p != page).collect::<Vec<_>>());
+            let (x, y) = point(direct.iter().find(|(p,_)|*p == next).unwrap().1);
+            let action = s.hits[s.hit(x, y) as usize].1;
+            let Act::Panel(target) = action else { panic!("selector did not route"); };
+            a.open_panel(target);
+            assert_eq!(a.tabs.len(), 2);
+            assert_eq!(a.tab().id, service);
+            assert_eq!(a.page_source().unwrap().id, source);
         }
     }
 }
@@ -147,41 +236,24 @@ fn wide_settings_match_centered_geometry_and_keep_each_real_palette() {
                 let scene = render(&app, w, h);
                 let (search, fill, ink) = scene.field.unwrap();
                 let c = crate::studio_theme::for_app(&app);
-                let graphite = light == 0 && theme == 2 && !private;
-                let panel = if graphite { 0x181818 } else { c.panel };
-                assert_eq!((fill, ink), (if graphite {0x3d3d3d} else {c.well}, c.text));
-                let rail = scene
-                    .list
-                    .iter()
-                    .find_map(|item| match item {
-                        Item::Box(bounds, 12, color)
-                            if bounds[2] == 232 && *color == panel && inside(*bounds, search) =>
-                        {
-                            Some(*bounds)
-                        }
-                        _ => None,
-                    })
-                    .expect("search belongs in settings rail");
-                let body = scene
-                    .list
-                    .iter()
-                    .find_map(|item| match item {
-                        Item::Box(bounds, 12, color)
-                            if bounds[0] > rail[0] + rail[2]
-                                && bounds[1] == rail[1]
-                                && bounds[2] > 800
-                                && *color == panel =>
-                        {
-                            Some(*bounds)
-                        }
-                        _ => None,
-                    })
-                    .expect("solid right pane");
-                let right = body[0] + body[2];
-                assert_eq!(rail[0], 326);
-                assert_eq!(body[0] - rail[0] - rail[2], 8);
-                assert_eq!(right - rail[0], 1268);
-                assert_eq!(right + rail[0], w);
+                assert_eq!((fill, ink), (c.well, c.text));
+                let rail = scene.list.iter().find_map(|item| match item {
+                    Item::Box(bounds, 13, color) if bounds[2] == 246 && bounds[3] > 700
+                        && *color == c.panel && inside(*bounds, search) => Some(*bounds),
+                    _ => None,
+                }).expect("search inside persistent settings column");
+                let body = scene.list.iter().find_map(|item| match item {
+                    Item::Box(bounds, 13, color) if bounds[0] == rail[0] + rail[2] + 9
+                        && bounds[1] == rail[1] && bounds[3] == rail[3] && *color == c.panel =>
+                        Some(*bounds),
+                    _ => None,
+                }).expect("one continuous preferences surface");
+                assert_eq!(rail[0], 372 + app.rail(w) / 2);
+                assert_eq!(body[0] + body[2] - rail[0], 1176);
+                assert_eq!(search[0] - rail[0], 46);
+                assert_eq!(search[2], 177);
+                assert!(!scene.list.iter().any(|item| matches!(item,
+                    Item::Box(bounds, 17, color) if inside(body, *bounds) && *color == c.panel)));
                 fields.insert((fill, ink));
             }
         }

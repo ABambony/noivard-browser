@@ -26,6 +26,8 @@ pub struct SavedTab {
     pub pinned: bool,
     pub muted: bool,
     pub zoom: i32,
+    // Only used by the current window's reopen stack, not saved sets.
+    pub(crate) group: Option<crate::tab_groups::Id>,
 }
 
 pub struct TabSet {
@@ -109,6 +111,7 @@ impl Library {
                     pinned: t["pinned"].as_bool()?,
                     muted: t["muted"].as_bool()?,
                     zoom: t["zoom"].as_i64()?.clamp(30, 400) as i32,
+                    group: None,
                 });
             }
             let selected = usize::try_from(row["selected"].as_u64()?).ok()?;
@@ -295,6 +298,7 @@ impl Library {
                 pinned: t.pinned,
                 muted: t.muted,
                 zoom: t.zoom,
+                group: None,
             });
         }
         if saved.is_empty() {
@@ -396,8 +400,22 @@ impl App {
 
 // Leave existing tabs open. The caller wakes the visible page or pair.
 pub fn restore(a: &mut App, id: u64) -> Result {
+    restore_into(a, id, false)
+}
+
+pub fn restore_new_window(a: &mut App, id: u64) -> Result {
+    if a.private || a.tabs.len() != 1 || !a.home() || a.tab().pinned || a.tab().group.is_some() {
+        return Err("Набору нужно отдельное пустое обычное окно");
+    }
+    restore_into(a, id, true)
+}
+
+fn restore_into(a: &mut App, id: u64, replace_blank: bool) -> Result {
     a.library.refresh()?;
     let set = a.library.sets.iter().find(|s| s.id == id).ok_or(MISSING)?;
+    if replace_blank {
+        a.tabs.clear();
+    }
     let start = a.tabs.len();
     for saved in &set.tabs {
         a.next += 1;

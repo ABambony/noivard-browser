@@ -36,14 +36,14 @@ mod panels;
 mod rail;
 #[path = "scroll.rs"]
 mod scroll;
-#[path = "shield_panel.rs"]
-mod shield_panel;
 pub type R = [i32; 4];
 pub type C = u32;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
     Tab(usize),
+    ViewTab(usize),
+    HistoryEntry(i32),
     FinderFilter,
     FinderMute(usize),
     FinderOpen(usize),
@@ -51,11 +51,24 @@ pub enum Act {
     Mute(usize),
     Move(i32),
     AddressFocus,
+    PinToTableau,
+    SiteControl(site_controls::Command),
+    SitePermissionStatus,
+    ShieldClose,
+    ShieldBack,
     ClearAddress,
+    LibraryMenu,
+    UtilityRailMode(usize),
+    GroupsMenu,
+    GroupView(Option<tab_groups::Id>),
+    GroupCreate(usize),
+    GroupRename(tab_groups::Id),
+    GroupDisband(tab_groups::Id),
     New,
     Min,
     Max,
     Exit,
+    ExitAll,
     Back,
     Forward,
     Reload,
@@ -95,6 +108,7 @@ pub enum Act {
     RemoveArticle(u64),
     SaveSet,
     RestoreSet(u64),
+    RestoreSetWindow(u64),
     RemoveSet(u64),
     AddRule,
     RemoveRule(usize),
@@ -139,10 +153,14 @@ pub struct Scene {
     pub paint_height: i32,
     pub header: (usize, i32),
     pub address: R,
+    pub address_readout: Option<omnibox_readout::Readout>,
     pub start_search: Option<R>,
     pub overlay: bool,
     pub service_window: Option<R>,
     pub service_items: std::ops::Range<usize>,
+    pub utility_window: Option<R>,
+    pub utility_items: std::ops::Range<usize>,
+    pub utility_hits: std::ops::Range<usize>,
     pub maxscroll: usize,
     pub bar: Option<scroll::Scrollbar>,
 }
@@ -172,10 +190,14 @@ impl Scene {
         site_icon(url).map(|name| Item::Image(r, name))
     }
     pub fn hit(&self, x: i32, y: i32) -> i32 {
-        self.hits
-            .iter()
-            .rposition(|(r, _)| inside(*r, x, y))
-            .map(|i| i as i32)
+        let r = if self.utility_window.is_some_and(|bounds| inside(bounds, x, y)) {
+            self.utility_hits.clone()
+        } else {
+            0..self.hits.len()
+        };
+        self.hits[r.clone()].iter()
+            .rposition(|(b, _)| inside(*b, x, y))
+            .map(|i| (r.start + i) as i32)
             .unwrap_or(-1)
     }
     pub fn suggestion_anchor(&self, field: suggestions::Field) -> Option<R> {
@@ -324,9 +346,13 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         drag: [0; 4],
         header: (0, 0),
         address: [0; 4],
+        address_readout: None,
         start_search: None,
         service_window: None,
         service_items: 0..0,
+        utility_window: None,
+        utility_items: 0..0,
+        utility_hits: 0..0,
         overlay: !a.notice.is_empty() && a.page.is_none() && !a.home(),
         paint_height: if a.rail(w) == 0
             && a.pair().is_none()
@@ -342,7 +368,6 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         bar: None,
     };
     let t = a.top();
-    let light = a.prefs.v[5] == 1;
     let c = crate::studio_theme::for_app(a);
     let (bg, base, ink, dim, field, active, accent) =
         (c.bg, c.panel, c.text, c.soft, c.well, c.active, c.accent);
@@ -357,15 +382,15 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         a.top() - if a.prefs.v[10] == 1 { 30 } else { 0 },
     );
     if a.prefs.v[10] == 1 && !a.full {
-        s.rect([0, t - 30, w, 30], 0, base);
+        s.rect([rail, t - 30, w - rail, 30], 0, base);
         let mut items = a
             .prefs
             .root_bookmarks()
-            .take(((w - 24) / 150).max(1) as usize)
+            .take(((w - rail - 24) / 150).max(1) as usize)
             .peekable();
         if items.peek().is_none() {
             s.text(
-                [20, t - 31, w - 40, 29],
+                [rail + 20, t - 31, w - rail - 40, 29],
                 "Ctrl+D   Добавить страницу в закладки",
                 12,
                 400,
@@ -374,7 +399,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             )
         }
         for (column, (slot, l)) in items.enumerate() {
-            let r = [12 + column as i32 * 150, t - 29, 148, 26];
+            let r = [rail + 12 + column as i32 * 150, t - 29, 148, 26];
             s.hitbox(r, Act::Open(BOOK, a.root_bookmark_route(slot)), a);
             s.text(r, &l.label, 13, 400, ink, true)
         }
@@ -421,8 +446,10 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         s.pin_name = None;
         s.start_search = None;
     }
-    if rail > 0 {
-        rail::render(&mut s, a, w, h, colors)
+    if a.vertical_rail(w) > 0 {
+        rail::render(&mut s, a, w, h, colors);
+    } else if a.utility_rail(w) > 0 {
+        rail::utilities(&mut s, a, w, h);
     }
     if let Some(pair) = a.pair() {
         rail::panes(&mut s, a, pair, w, h, colors)
@@ -454,24 +481,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         let t = if sheet { 31 } else { 0 };
 
         let p = self::ink(a);
-        let (ink, dim, base, field, accent, line) =
-            (p.fg, p.sub, p.panel, p.panel, p.accent, p.line);
-        let compact = w < 720;
-        let all_pages = [
-            GENERAL, EXTENSIONS, DOWNLOADS, BOOK, HIST, READING, SETS, SHIELD, MENU,
-        ];
-        // Short task windows retain navigation between settings sections,
-        // not a second copy of every command already available in the browser.
-        let pages: &[usize] = if !sheet { &all_pages } else { &[] };
-        let side = if pages.is_empty() {
-            0
-        } else if compact {
-            145
-        } else if w < 830 {
-            166
-        } else {
-            212
-        };
+        let (ink, dim, field, accent) = (p.fg, p.sub, p.panel, p.accent);
         if sheet {
             s.service_window = Some(bounds);
             s.list.push(Item::Clip([0, 0, w, h]));
@@ -504,107 +514,12 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         } else {
             s.rect([0, 0, w, h], 0, service_layout::canvas(a));
         }
-        let sy = t + if sheet { 10 } else { 24 };
-        if side > 0 {
-            s.rect([0, 0, side, h], 0, p.panel);
-            s.rect([side - 1, 0, 1, h], 0, mix(p.panel, p.line, 0.68));
-            if !sheet {
-                s.list
-                    .push(Item::Image([20, sy + 3, 23, 21], "mark"));
-                if !compact {
-                    s.text(
-                        [52, sy, side - 62, 30],
-                        if a.private {
-                            "Приватное окно"
-                        } else {
-                            "NOIVARD"
-                        },
-                        15,
-                        620,
-                        ink,
-                        false,
-                    );
-                }
-                s.text([19, sy + 41, side - 34, 19], "СЕРВИСЫ", 11, 600, dim, false);
-            }
-        }
-        let nav_y = sy + if sheet { 5 } else { 70 };
-        let gap = if pages.len() > 7 { 8 } else { 0 };
-        let step = ((h - nav_y - gap - 12) / (pages.len() as i32).max(1)).clamp(22, 38);
-        let position = |page: usize| {
-            pages
-                .iter()
-                .position(|v| *v == if page == RULES { SHIELD } else { page })
-                .map(|j| nav_y + j as i32 * step + if j >= 6 { gap } else { 0 })
+        let (bx, bw, sy) = if sheet {
+            let (x, width) = service_layout::workspace(w, 0, true);
+            (x, width, t + 10)
+        } else {
+            settings::service_workspace(&mut s, a, &p, w, h, page)
         };
-        if let Some(y) = position(page).or_else(|| a.from.and_then(position)) {
-            let selected = a.motion.nav_y(y, position);
-            s.rect(
-                [12, selected, side - 24, step - 2],
-                6,
-                mix(base, accent, if light { 0.13 } else { 0.17 }),
-            );
-            s.rect([12, selected + 6, 2, (step - 14).max(1)], 1, accent);
-        }
-        for (j, p) in pages.iter().enumerate() {
-            let y = position(*p).unwrap();
-            if j == 6 {
-                s.rect([18, y - 6, side - 36, 1], 0, mix(base, line, 0.67));
-            }
-            let b = [12, y, side - 24, step - 2];
-            let selected = page == *p
-                || (page == RULES && *p == SHIELD)
-                || (page == ADD && a.from == Some(*p));
-            let act = Act::Panel(*p);
-            let heat = a.motion.heat(act);
-            if heat > 0. && !selected {
-                s.rect(b, 6, mix(base, accent, heat * 0.10));
-            }
-            s.hits.push((b, act));
-            let dx = (heat * 2.) as i32;
-            let icon = page_icon(*p);
-            s.glyph(
-                35 + dx,
-                y + step / 2 - 1,
-                17,
-                icon,
-                if selected { accent } else { dim },
-            );
-            s.text(
-                [
-                    if compact { 46 } else { 52 } + dx,
-                    y,
-                    side - if compact { 50 } else { 61 },
-                    step - 2,
-                ],
-                if compact && *p == FILES {
-                    "Файлы"
-                } else if compact && *p == SMART {
-                    "Скорость"
-                } else if compact && *p == READING {
-                    "Чтение"
-                } else if compact && *p == SETS {
-                    "Наборы"
-                } else if *p == GENERAL {
-                    "Настройки"
-                } else if *p == PRIV {
-                    "Приватность"
-                } else if *p == SMART {
-                    "Быстродействие"
-                } else {
-                    PAGES[*p]
-                },
-                if side < 200 { 13 } else { 14 },
-                if selected { 600 } else { 400 },
-                if page == *p || (page == RULES && *p == SHIELD) {
-                    accent
-                } else {
-                    ink
-                },
-                false,
-            )
-        }
-        let (bx, bw) = service_layout::workspace(w, side, sheet);
         if page != DOWNLOADS {
             s.text(
                 [bx, sy, bw - 42, 38],
@@ -628,14 +543,12 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         }
         if page == DOWNLOADS {
             // The file library owns its title and filters, but not the frame.
-            let deck_w = if sheet { w } else { (w - side).min(1136) };
-            hub::library(&mut s, a, [side, t, deck_w, h - t], page, &p);
+            let bounds = if sheet { [0, t, w, h - t] } else { [bx, sy, bw, h - sy - 12] };
+            hub::library(&mut s, a, bounds, page, &p);
         } else if page == TABS {
             tab_finder::render(&mut s,a,[bx, sy+54, bw, h-sy-54],&p);
         } else if page == EXTENSIONS {
             ext_panel::render(&mut s, a, [bx, sy + 54, bw, h - sy - 54], &p);
-        } else if page == SHIELD {
-            shield_panel::render(&mut s, a, [bx, sy + 54, bw, h - sy - 54], &p)
         } else if matches!(page, READING | SETS | RULES) {
             panels::render(&mut s, a, [bx, sy + 54, bw, h - sy - 54], page, colors)
         } else if matches!(page, BOOK | HIST) {
@@ -820,12 +733,24 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             s.service_items = start..s.list.len();
         }
     }
+    if let Some(bounds) = a.utility_overlay(w, h) {
+        let begin = s.list.len();
+        let hits = s.hits.len();
+        rail::utility_overlay(&mut s, a, bounds);
+        s.utility_items = begin..s.list.len();
+        s.utility_hits = hits..s.hits.len();
+        s.utility_window = Some(bounds);
+    }
     #[cfg(not(windows))]
     if !a.suggestions.list.is_empty() {
         let count = a.suggestions.list.len();
+        // The native quick-access popup is tethered to the address well.
+        // Mirror that placement in the review renderer instead of the legacy
+        // full-width band used for typed Address results.
         let overlay = s
-            .suggestion_anchor(suggestions::Field::Start)
-            .filter(|_| a.suggestions.field == suggestions::Field::Start);
+            .suggestion_anchor(a.suggestions.field)
+            .filter(|_| a.suggestions.field == suggestions::Field::Start
+                || a.suggestions.list[0].target == suggestions::Target::Shortcut);
         let (x, y, width, rows) = if let Some([x, y, w, h]) = overlay {
             let below = y + h + 6;
             let above = y - 6;
@@ -900,6 +825,7 @@ pub(crate) fn suggestion_row(
         Target::Reading(_) => ("Читать", icons::READING),
         Target::Set(_) => ("Открыть набор", icons::STACK),
         Target::Search => ("Искать", icons::SEARCH),
+        Target::Shortcut => ("Открыть", icons::STAR),
         Target::Navigate => ("Открыть", match item.source {
             "Закладка" => icons::BOOKMARK,
             "История" => icons::HISTORY,
@@ -916,7 +842,15 @@ pub(crate) fn suggestion_row(
     let wide = w >= 310;
     let badge = if wide { 105 } else { 0 };
     let text_w = (w - 48 - badge).max(1);
-    if matches!(item.target, Target::Navigate) {
+    if item.target == Target::Shortcut {
+        let tile = [x + 7, mid - 14, 28, 28];
+        out.push(Item::Box(tile, 8, mix(t.panel, t.accent, 0.11 + 0.08 * hot)));
+        if let Some(name) = site_icon(&item.link.url) {
+            out.push(Item::Image([x + 13, mid - 8, 16, 16], name));
+        } else {
+            out.push(Item::Glyph([x + 12, mid - 9, 18, 18], glyph, t.accent));
+        }
+    } else if matches!(item.target, Target::Navigate) {
         if let Some(name) = site_icon(&item.link.url) {
             out.push(Item::Image([x + 11, mid - 9, 18, 18], name));
         } else {
@@ -961,6 +895,7 @@ mod suggestion_presentation_tests {
             (Target::Navigate, "Закладка", "Документация", "https://example.test/doc", "https://example.test/doc", "Открыть"),
             (Target::Search, "Поиск", "Искать «трек»", "Поисковик", "https://example.test/?opaque=internal", "Искать"),
             (Target::Set(19), "Набор вкладок", "Работа", "4 вкладки", "", "Открыть набор"),
+            (Target::Shortcut, "Быстрый доступ", "Доска", "board.example", "https://board.example/?opaque=internal", "Открыть"),
         ] {
             for w in [235, 340, 720] {
                 let row = Suggestion { target, link: Link::new(title, url), tab: None, source, detail: detail.into() };
@@ -977,6 +912,28 @@ mod suggestion_presentation_tests {
                 assert!(text.contains(&title) && text.iter().any(|s| s.contains(action)));
                 assert!(text.iter().any(|s| s.contains(detail)));
                 assert!(!text.iter().any(|s| s.contains("opaque=internal")));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn address_shortcut_popup_uses_the_address_well_in_both_tab_layouts() {
+        let mut app = App::new(Prefs::default(), false, PathBuf::new());
+        let url = "https://studio.example/current";
+        app.tabs[0].link = Link::new("NOIVARD", url);
+        app.prefs.pins = vec![Link::new("Доска", "https://board.example/")];
+        app.address_shortcuts(url);
+        for vertical in [0, 1] {
+            app.prefs.v[VERTICAL] = vertical;
+            for (w, h) in [(660, 510), (1280, 790)] {
+                let scene = render(&app, w, h);
+                let [x, y, width, height] = scene.suggestion_anchor(Field::Address).unwrap();
+                let &(r, act) = scene.hits.iter().find(|(_, act)| *act == Act::Suggest(0)).unwrap();
+                assert_eq!(r[0], x + 4);
+                assert!(r[0] + r[2] <= x + width && r[1] >= y + height);
+                assert!(r[1] + r[3] <= scene.paint_height);
+                assert_eq!(scene.hits[scene.hit(r[0] + 4, r[1] + 4) as usize].1, act);
             }
         }
     }
@@ -1012,6 +969,7 @@ include!("preview.rs");
 
 fn setting_hint(i: usize) -> &'static str {
     match i {
+        DOMAIN_ROOT_CLICK => "Щелчок по домену открывает главную сайта. Название страницы и Ctrl+L по-прежнему открывают полный адрес.",
         0 => "Для поиска из адресной строки",
         1 => "Прошлые вкладки восстанавливаются автоматически",
         5 => "Применяется ко всему интерфейсу",
@@ -1027,6 +985,9 @@ fn setting_hint(i: usize) -> &'static str {
         29 => "Проверять новые версии на GitHub",
         31 => "Размещать список вкладок сбоку",
         SHOW_RAIL_BUTTON => "Переключатель слева от вкладок. Без кнопки работает F9",
+        UTILITY_RAIL => "Закрепите, покажите при наведении на левый край или выключите",
+        LIBRARY_BUTTON => "Закладки, история, загрузки и вкладки. Без кнопки работает Alt+B",
+        ADDRESS_SHORTCUTS => "Первые шесть ярлыков при открытии адресной строки. В приватном окне скрыты",
         32 => "Открыть или закрыть пару страниц · F8",
         33 => "Сохранённые материалы · Ctrl+Shift+L",
         34 => "Отчёт блокировщика для текущего сайта",

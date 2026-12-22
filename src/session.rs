@@ -62,6 +62,7 @@ impl Prefs {
         self.selected = p.selected;
         self.tab_zoom = p.tab_zoom;
         self.tab_flags = p.tab_flags;
+        self.tab_groups = p.tab_groups;
         self.recent = p.recent;
     }
 }

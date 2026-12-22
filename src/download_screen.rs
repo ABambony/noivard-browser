@@ -23,7 +23,8 @@ pub(super) fn render(s: &mut Scene, a: &App, [left, top, deck_w, h]: R, p: &Ink)
     let margin = (deck_w / 18).clamp(14, 48);
     let w = (deck_w - 2 * margin).max(1).min(1080);
     let x = left + (deck_w - w) / 2;
-    let y = top + if h < 500 { 12 } else { 28 };
+    let short = h < 365;
+    let y = top + if short { 7 } else if h < 500 { 12 } else { 28 };
     let light = a.prefs.v[5] == 1;
     let t = crate::studio_theme::for_app(a);
     let canvas = p.well;
@@ -41,28 +42,32 @@ pub(super) fn render(s: &mut Scene, a: &App, [left, top, deck_w, h]: R, p: &Ink)
         on: p.on,
     };
     let p = &panel;
-    s.text([x, y, w, 22], "Библиотека", 13, 500, p.sub, false);
-    s.text([x, y + 25, w - 66, 42], "Загрузки", 32, 600, p.fg, false);
+    if !short {
+        s.text([x, y, w, 22], "Библиотека", 13, 500, p.sub, false);
+    }
+    let heading = y + if short { 0 } else { 25 };
+    s.text([x, heading, (w - 66).max(1), if short { 38 } else { 42 }],
+        "Загрузки", if short { 26 } else { 32 }, 600, p.fg, false);
     let wide = w >= 690;
     let compact = w < 470;
     let clear = a.downloads.iter().any(|e| !e.active());
     let folder_w = if compact { 38 } else { 158 };
-    folder(s, a, p, [x + w - folder_w, y + 28, folder_w, 38], !compact);
+    folder(s, a, p, [x + w - folder_w, heading + if short { 0 } else { 3 }, folder_w, 38], !compact);
     if clear {
         hub::icon(
             s,
             a,
             p,
-            [x + w - folder_w - 45, y + 28, 38, 38],
+            [x + w - folder_w - 45, heading + if short { 0 } else { 3 }, 38, 38],
             Act::Transfer(0, Clear),
             icons::TRASH,
             p.sub,
         );
     }
-    let qy = y + 80;
+    let qy = y + if short { 46 } else { 80 };
     let sw = if wide { (w / 3).min(295) } else { w };
     hub::search(s, a, p, [x + w - sw, qy, sw, 38]);
-    let fy = if wide { qy } else { qy + 48 };
+    let fy = if wide { qy } else { qy + if short { 43 } else { 48 } };
     let caps = [
         ("Все", 64),
         ("Активные", 98),
@@ -108,7 +113,7 @@ pub(super) fn render(s: &mut Scene, a: &App, [left, top, deck_w, h]: R, p: &Ink)
         .collect();
     // Active/paused files remain at the top; newest saved file is first.
     entries.sort_by_key(|e| (!e.active(), std::cmp::Reverse(e.id)));
-    let header = fy + 52;
+    let header = fy + if short { 46 } else { 52 };
     let rw = w - 24; // scroll rail remains in the outer right gutter
     let action_right = x + rw - 12;
     let table = w >= 700;
@@ -132,9 +137,10 @@ pub(super) fn render(s: &mut Scene, a: &App, [left, top, deck_w, h]: R, p: &Ink)
     if entries.is_empty() {
         let filtered = a.transfer_filter != 0 || !a.filter.is_empty();
         let mid = x + rw / 2;
-        s.glyph(mid, header + 43, 22, icons::DOWNLOAD, p.accent);
+        let tight = top + h - header - 14 < 122;
+        s.glyph(mid, header + if tight { 22 } else { 43 }, 22, icons::DOWNLOAD, p.accent);
         s.text(
-            [x + 14, header + 63, rw - 28, 31],
+            [x + 14, header + if tight { 37 } else { 63 }, rw - 28, 31],
             if filtered {
                 "Файлы не найдены"
             } else {
@@ -146,7 +152,7 @@ pub(super) fn render(s: &mut Scene, a: &App, [left, top, deck_w, h]: R, p: &Ink)
             true,
         );
         s.text(
-            [x + 14, header + 96, rw - 28, 24],
+            [x + 14, header + if tight { 68 } else { 96 }, rw - 28, 24],
             if filtered {
                 "Измените фильтр или запрос"
             } else if a.private {

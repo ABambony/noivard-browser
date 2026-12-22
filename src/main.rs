@@ -2,6 +2,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 mod bookmark_import;
 mod bookmark_tree;
+mod browser_menu;
 mod bookmark_manager;
 mod cache;
 mod clean_link;
@@ -11,7 +12,9 @@ mod extensions;
 mod icons;
 mod library;
 mod motion;
+mod omnibox_readout;
 mod page_find;
+mod page_menu;
 mod migration_ui;
 mod history_migration;
 mod tab_migration;
@@ -23,19 +26,25 @@ mod cosmetic_filter;
 mod cosmetic;
 mod network_shield;
 mod shield_runtime;
+mod shield_peek;
+mod site_controls;
 mod profile;
 mod service;
 mod session;
 mod recovery;
+mod ordinary_windows;
 mod shield_updates;
 use service::service_page;
 mod studio_theme;
 mod game_bridge;
 mod tab_duplicates;
+mod tab_groups;
+mod tab_history;
 mod suggestions;
 mod typography;
 mod translate;
 mod workspace;
+mod workspace_window;
 mod tab_lineage;
 #[cfg(test)]
 use privacy::block;
@@ -83,6 +92,10 @@ const RULES: usize = 16;
 const EXTENSIONS: usize = 17;
 const VERTICAL: usize = 31;
 const SHOW_RAIL_BUTTON: usize = 51;
+const ADDRESS_SHORTCUTS: usize = 52;
+const LIBRARY_BUTTON: usize = 53;
+const UTILITY_RAIL: usize = 54;
+const UTILITY_RAIL_MODES: [&str; 3] = ["Выключена", "Закреплена", "При наведении"];
 const PAGES: [&str; 18] = [
     "Основные",
     "Оформление",
@@ -107,7 +120,8 @@ const ENGINES: [&str; 5] = ["Google", "DuckDuckGo", "Bing", "Яндекс", "Bra
 const ZOOMS: [i32; 9] = [67, 75, 90, 100, 110, 125, 150, 175, 200];
 const SLEEP: [u64; 5] = [0, 2, 5, 15, 30];
 const MAX_PINS: usize = 18;
-const OPTS: [(&str, usize, &[&str], usize); 52] = [
+const DOMAIN_ROOT_CLICK: usize = 55;
+const OPTS: [(&str, usize, &[&str], usize); 56] = [
     ("Поисковая система", GENERAL, &ENGINES, 0),
     (
         "Если нет сохранённых вкладок",
@@ -132,8 +146,8 @@ const OPTS: [(&str, usize, &[&str], usize); 52] = [
     (
         "Фон новой вкладки",
         LOOK,
-        &["Лёд", "Огонь", "Графит", "Однотонный"],
-        2,
+        &studio_theme::DARK_THEME_NAMES,
+        if cfg!(feature = "preview") { 3 } else { 2 },
     ),
     ("Размер панели", LOOK, &["Обычный", "Компактный"], 0),
     ("Часы и дата", LOOK, &[], 1),
@@ -185,7 +199,7 @@ const OPTS: [(&str, usize, &[&str], usize); 52] = [
     ("Звезда в адресной строке", LOOK, &[], 1),
     ("Кнопка домашней страницы", LOOK, &[], 1),
     ("Анимация интерфейса", LOOK, &[], 1),
-    ("Форма ярлыков", LOOK, &["Квадрат", "Круг", "Табло"], 2),
+    ("Форма ярлыков", LOOK, &["Компактные", "Круг", "Табло"], 2),
     ("Размер ярлыков", LOOK, &["Мелкие", "Обычные", "Крупные"], 1),
     ("Подписи ярлыков", LOOK, &[], 1),
     ("Логотип на стартовой", LOOK, &[], 1),
@@ -207,6 +221,10 @@ const OPTS: [(&str, usize, &[&str], usize); 52] = [
     ("Открывать служебные страницы поверх сайта", GENERAL, &[], 0),
     ("Сервис перевода", SITES, &translate::PROVIDERS, 0),
     ("Кнопка вертикальных вкладок", LOOK, &[], 1),
+    ("Ярлыки в адресной строке", LOOK, &[], 1),
+    ("Кнопка библиотеки", LOOK, &[], 1),
+    ("Боковая панель инструментов", LOOK, &UTILITY_RAIL_MODES, 1),
+    ("Открывать главную страницу сайта по нажатию на домен", LOOK, &[], 0),
 ];
 #[derive(Clone, Debug, PartialEq)]
 struct Link {
@@ -369,6 +387,7 @@ struct Prefs {
     session: Vec<Link>,
     tab_flags: Vec<(bool, bool)>,
     tab_zoom: Vec<i32>,
+    tab_groups: tab_groups::Snapshot,
     layout: Option<([usize; 2], i32)>,
     selected: usize,
 }
@@ -399,6 +418,7 @@ impl Default for Prefs {
             session: vec![],
             tab_flags: vec![],
             tab_zoom: vec![],
+            tab_groups: Default::default(),
             layout: None,
             selected: 0,
         }
@@ -410,13 +430,16 @@ impl Default for Prefs {
 enum RootBookmark { Flat(usize), Imported(usize) }
 
 impl Prefs {
+    fn pin_index(&self, url: &str, except: Option<usize>) -> Option<usize> {
+        self.pins.iter().enumerate().position(|(i, p)| {
+            Some(i) != except && p.url.trim_end_matches('/') == url.trim_end_matches('/')
+        })
+    }
     fn pin(&mut self, link: Link, edit: Option<usize>) -> Result<(), &'static str> {
         if !web(&link.url) {
             return Err("Сначала откройте сайт");
         }
-        if self.pins.iter().enumerate().any(|(j, p)| {
-            Some(j) != edit && p.url.trim_end_matches('/') == link.url.trim_end_matches('/')
-        }) {
+        if self.pin_index(&link.url, edit).is_some() {
             return Err("Такая ссылка уже есть");
         }
         if let Some(i) = edit {
@@ -535,6 +558,7 @@ impl Prefs {
         if let Some(([left, right], ratio)) = self.layout {
             s += &format!("L\t{left}\t{right}\t{ratio}\n");
         }
+        self.tab_groups.encode(&mut s);
         out.push_str(&s);
     }
     fn decode(s: &str) -> Self {
@@ -596,11 +620,13 @@ impl Prefs {
                                     zoom: zoom.clamp(30, 400),
                                     pinned: flags & 1 != 0,
                                     muted: flags & 2 != 0,
+                                    group: None,
                                 },
                             ));
                         }
                     }
                 }
+                "G" | "M" => p.tab_groups.read_row(kind, k, val),
                 "A" => p.selected = k.parse().unwrap_or(0),
                 "Z" => {
                     if let (Ok(i), Ok(z)) = (k.parse::<usize>(), val.parse::<i32>()) {
@@ -659,15 +685,14 @@ impl Prefs {
         if p.v[14] == 0 {
             p.recent.clear();
         }
+        p.tab_groups.validate(p.session.len());
         p.layout = p.layout.filter(|([l, r], _)| {
             l != r
                 && [*l, *r]
                     .iter()
                     .all(|&i| p.session.get(i).is_some_and(|t| web(&t.url)))
                 && ([*l, *r].contains(&p.selected)
-                    || p.session
-                        .get(p.selected)
-                        .is_some_and(|t| service_page(&t.url).is_some()))
+                    || p.session.get(p.selected).is_some_and(|t| service_page(&t.url).is_some()))
         });
         p
     }
@@ -675,6 +700,7 @@ impl Prefs {
 struct Tab {
     opener: Option<usize>,
     invoker: Option<usize>,
+    service_trail: service::Trail,
     id: usize,
     link: Link,
     live: bool,
@@ -684,6 +710,7 @@ struct Tab {
     can_forward: bool,
     pinned: bool,
     muted: bool,
+    group: Option<tab_groups::Id>,
     playing: bool,
     zoom: i32,
     last: Instant,
@@ -695,6 +722,7 @@ impl Tab {
             id,
             link: Link::new("Новая вкладка", ""),
             invoker: None,
+            service_trail: Default::default(),
             opener: None,
             live: false,
             crashed: false,
@@ -703,6 +731,7 @@ impl Tab {
             can_forward: false,
             pinned: false,
             muted: false,
+            group: None,
             playing: false,
             zoom,
             last: Instant::now(),
@@ -741,12 +770,15 @@ fn valid_icon(png: &[u8]) -> bool {
 struct App {
     extensions: extensions::State,
     library: library::Library,
+    groups: tab_groups::Groups,
     split: Option<[usize; 2]>,
     ratio: i32,
     rail_start: usize,
     rail_collapsed: bool,
+    utility_revealed: bool,
+    utility_edge_armed: bool,
+    utility_hover_since: Option<Instant>,
     rail_anchor: usize,
-    report: Vec<privacy::BlockedHost>,
     tab_blocked: u64,
     shield_paused: bool,
     shield_busy: bool,
@@ -764,9 +796,14 @@ struct App {
     primary: Option<fs::File>,
     #[cfg(windows)]
     secondary: bool,
+    #[cfg(windows)]
+    ordinary: Option<ordinary_windows::Window>,
+    #[cfg(windows)]
+    quit_barrier: Option<fs::File>,
     recovery_copy: bool,
     cache_info: String,
     recovery_clear_pending: bool,
+    recovery_ungroup_pending: bool,
     baseline: Prefs,
     prefs: Prefs,
     tabs: Vec<Tab>,
@@ -774,6 +811,7 @@ struct App {
     next: usize,
     page: Option<usize>,
     overlay_host: Option<usize>,
+    service_overlay_trail: service::Trail,
     from: Option<usize>,
     edit_pin: Option<usize>,
     scroll: usize,
@@ -806,6 +844,7 @@ struct App {
     audible_only: bool,
     finder_pick: Option<usize>,
     address_focus: bool,
+    address_title: Option<(usize, Link)>,
     customize: bool,
     pin_drag: Option<(usize, i32, i32)>,
     motion: motion::Motion,
@@ -829,12 +868,15 @@ impl App {
         let mut a = Self {
             extensions: Default::default(),
             library: library::Library::open(&dir, private),
+            groups: Default::default(),
             split: None,
             ratio: 50,
             rail_start: 0,
             rail_collapsed: false,
+            utility_revealed: false,
+            utility_edge_armed: true,
+            utility_hover_since: None,
             rail_anchor: 0,
-            report: vec![],
             tab_blocked: 0,
             shield_paused: false,
             shield_busy: false,
@@ -844,9 +886,14 @@ impl App {
             primary: None,
             #[cfg(windows)]
             secondary: false,
+            #[cfg(windows)]
+            ordinary: None,
+            #[cfg(windows)]
+            quit_barrier: None,
             recovery_copy: false,
             cache_info: "Подсчёт…".into(),
             recovery_clear_pending: false,
+            recovery_ungroup_pending: false,
             baseline: prefs.clone(),
             #[cfg(windows)]
             favicons: Default::default(),
@@ -860,6 +907,7 @@ impl App {
             next: 0,
             page: None,
             overlay_host: None,
+            service_overlay_trail: Default::default(),
             from: None,
             edit_pin: None,
             scroll: 0,
@@ -892,6 +940,7 @@ impl App {
             audible_only: false,
             finder_pick: None,
             address_focus: false,
+            address_title: None,
             customize: false,
             pin_drag: None,
             motion: Default::default(),
@@ -912,15 +961,12 @@ impl App {
                     a.tabs[i].muted = muted
                 }
             }
+            a.restore_groups();
             a.at = a.prefs.selected.min(a.tabs.len().saturating_sub(1));
             if let Some((pair, ratio)) = a.prefs.layout {
                 if (pair.contains(&a.at)
-                    || a.tabs
-                        .get(a.at)
-                        .is_some_and(|t| service_page(&t.link.url).is_some()))
-                    && pair
-                        .iter()
-                        .all(|&i| a.tabs.get(i).is_some_and(|t| web(&t.link.url)))
+                    || a.tabs.get(a.at).is_some_and(|t| service_page(&t.link.url).is_some()))
+                    && pair.iter().all(|&i| a.tabs.get(i).is_some_and(|t| web(&t.link.url)))
                 {
                     a.split = Some(pair.map(|i| a.tabs[i].id));
                     a.ratio = ratio;
@@ -935,13 +981,17 @@ impl App {
             };
             a.add(link, true)
         }
+        a.remember_group_tab(a.at);
         a.reset_surface();
         a
     }
-    fn add(&mut self, l: Link, select: bool) {
+    fn add(&mut self, l: Link, select: bool) { self.add_in_group(l, select, None); }
+    fn add_active(&mut self, l: Link, select: bool) { self.add_in_group(l, select, self.active_group()); }
+    fn add_in_group(&mut self, l: Link, select: bool, group: Option<tab_groups::Id>) {
         self.next += 1;
         let mut t = Tab::new(self.next, ZOOMS[self.prefs.v[19]]);
-        t.link = l;
+        t.link = service::canonical(l);
+        t.group = group;
         self.tabs.push(t);
         if select {
             self.select(self.tabs.len() - 1)
@@ -961,6 +1011,7 @@ impl App {
                 zoom: tab.zoom,
                 pinned: tab.pinned,
                 muted: tab.muted,
+                group: tab.group,
             },
         ));
     }
@@ -971,12 +1022,14 @@ impl App {
         let Some((index, saved)) = self.closed.pop() else {
             return false;
         };
-        if self.tabs.len() == 1 && self.home() && !self.tab().pinned {
+        let group = saved.group.filter(|id| self.groups.contains(*id));
+        if self.tabs.len() == 1 && self.home() && !self.tab().pinned && self.tab().group.is_none() {
             self.next += 1;
             let mut tab = Tab::new(self.next, saved.zoom);
-            tab.link = saved.link;
+            tab.link = service::canonical(saved.link);
             tab.pinned = saved.pinned;
             tab.muted = saved.muted;
+            tab.group = group;
             self.tabs[0] = tab;
             self.select(0);
             return true;
@@ -989,9 +1042,10 @@ impl App {
         };
         self.next += 1;
         let mut tab = Tab::new(self.next, saved.zoom);
-        tab.link = saved.link;
+        tab.link = service::canonical(saved.link);
         tab.pinned = saved.pinned;
         tab.muted = saved.muted;
+        tab.group = group;
         let current = self.at;
         self.tabs.insert(at, tab);
         if at <= current {
@@ -1005,10 +1059,9 @@ impl App {
         self.duplicate_review(self.tabs[keep].id).rows.into_iter().map(|row| row.position).collect()
     }
     fn bulk_close_targets(&self, keep: usize, right_only: bool) -> Vec<usize> {
-        self.tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| (!t.pinned && i != keep && (!right_only || i > keep)).then_some(i))
+        let group = self.tabs[keep].group;
+        self.group_indices(group)
+            .filter(|&i| !self.tabs[i].pinned && i != keep && (!right_only || i > keep))
             .collect()
     }
     fn move_tab(&mut self, i: usize, j: usize) {
@@ -1024,7 +1077,19 @@ impl App {
         self.tabs.insert(j, t);
         self.at = self.tabs.iter().position(|t| t.id == current).unwrap();
     }
+    fn reset_group_scrollers(&mut self) {
+        self.first = 0;
+        self.rail_start = 0;
+        self.rail_anchor = 0;
+        self.motion.clear_hover();
+        self.hover = -1;
+    }
     fn select(&mut self, i: usize) {
+        if let Some(t) = self.tabs.get(i) {
+            if t.group != self.active_group() { self.reset_group_scrollers(); }
+        }
+        self.dismiss_utility_peek();
+        if self.prefs.v[UTILITY_RAIL] == 2 { self.utility_edge_armed = false; }
         self.customize = false;
         self.pin_drag = None;
         self.suggestions = Default::default();
@@ -1035,6 +1100,7 @@ impl App {
             t.last = Instant::now()
         }
         self.at = i;
+        self.remember_group_tab(i);
         self.reset_surface();
     }
     fn note(&mut self, s: &str) {
@@ -1052,7 +1118,22 @@ impl App {
         }
     }
     fn checkpoint(&mut self) -> std::io::Result<()> {
-        self.checkpoint_window(false)
+        #[cfg(windows)]
+        if self.provisional_blank() { return self.persist(); }
+        self.checkpoint_window(false)?;
+        #[cfg(windows)]
+        if self.ordinary.is_some() {
+            let mut snapshot = Prefs::default();
+            snapshot.v = self.prefs.v;
+            self.capture_tabs(&mut snapshot, false);
+            self.ordinary.as_mut().unwrap().save(&self.dir, &snapshot)?;
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn provisional_blank(&self) -> bool {
+        self.ordinary.as_ref().is_some_and(ordinary_windows::Window::provisional)
+            && !self.meaningful_window()
     }
     fn meaningful_window(&self) -> bool {
         !self.private
@@ -1067,7 +1148,7 @@ impl App {
                     web(&tab.link.url)
                         || service_page(&tab.link.url).is_some()
                         || (tab.link.url.is_empty()
-                            && (tab.pinned || tab.muted || tab.zoom != ZOOMS[self.prefs.v[19]]))
+                            && (tab.pinned || tab.muted || tab.group.is_some() || tab.zoom != ZOOMS[self.prefs.v[19]]))
                 }))
     }
     fn mark_explicit_tab_close(&mut self) {
@@ -1087,7 +1168,20 @@ impl App {
                 self.secondary = false;
             }
         }
-        self.checkpoint_window(last_tab_closed)
+        #[cfg(windows)]
+        let legacy_only = self.provisional_blank();
+        #[cfg(not(windows))]
+        let legacy_only = false;
+        if legacy_only { self.persist()?; } else { self.checkpoint_window(last_tab_closed)?; }
+        #[cfg(windows)]
+        if self.ordinary.is_some() {
+            let mut snapshot = Prefs::default();
+            snapshot.v = self.prefs.v;
+            self.capture_tabs(&mut snapshot, false);
+            let how = if last_tab_closed { ordinary_windows::Close::LastTab } else { ordinary_windows::Close::One };
+            ordinary_windows::Window::close(&mut self.ordinary, &mut self.primary, &self.dir, &snapshot, how)?;
+        }
+        Ok(())
     }
     fn checkpoint_window(&mut self, last_tab_closed: bool) -> std::io::Result<()> {
         if self.private {
@@ -1110,12 +1204,14 @@ impl App {
         self.prefs.take_tabs(snapshot);
         self.persist_with_tabs(Some(explicit_close))?;
         self.recovery_clear_pending = false;
+        self.recovery_ungroup_pending = false;
         Ok(())
     }
     fn capture_tabs(&self, p: &mut Prefs, last_tab_closed: bool) {
         p.session.clear();
         p.tab_flags.clear();
         p.tab_zoom.clear();
+        p.tab_groups = Default::default();
         p.layout = None;
         p.selected = 0;
         p.recent.clear();
@@ -1124,12 +1220,14 @@ impl App {
         }
         if p.v[14] != 0 {
             p.recent = self.closed.clone();
+            for (_, tab) in &mut p.recent { tab.group = None; }
         }
         if last_tab_closed {
             // Ctrl+W on the only tab is not the same as closing the window.
             // Don't reopen that site on launch; keep it in Ctrl+Shift+T.
             if p.v[14] != 0 {
                 Self::push_closed(&mut p.recent, self.at, self.tab());
+                if let Some((_, tab)) = p.recent.last_mut() { tab.group = None; }
             }
             return;
         }
@@ -1146,6 +1244,7 @@ impl App {
                 if i == self.at {
                     p.selected = p.session.len()
                 }
+                self.capture_group(&mut p.tab_groups, p.session.len(), t);
                 p.session.push(t.link.clone());
                 p.tab_flags.push((t.pinned, t.muted));
             }
@@ -1160,10 +1259,10 @@ impl App {
     }
     fn startup_link(&mut self, url: &str, fresh: bool) {
         let link = Link::new("Сайт", url);
-        if fresh && self.tabs.len() == 1 && self.home() && !self.tab().pinned {
+        if fresh && self.tabs.len() == 1 && self.home() && !self.tab().pinned && self.tab().group.is_none() {
             self.tabs[self.at].link = link;
         } else {
-            self.add(link, true);
+            self.add_active(link, true);
         }
     }
     fn tab(&self) -> &Tab {
@@ -1511,6 +1610,7 @@ impl App {
         }
     }
     fn open_panel(&mut self, i: usize) {
+        let i = service::target(i);
         if i >= PAGES.len() {
             return;
         }

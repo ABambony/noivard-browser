@@ -94,7 +94,7 @@ pub(super) fn render(
                             }
                         ),
                         Some(Act::RestoreSet(set.id)),
-                        None,
+                        (!a.private).then_some(Act::RestoreSetWindow(set.id)),
                         Some(Act::RemoveSet(set.id)),
                         String::new(),
                     ))
@@ -184,7 +184,12 @@ pub(super) fn render(
             s.rect([x + 36, y + 35, 16, 16], 8, base);
             s.glyph(x + 44, y + 43, 15, icons::DONE, theme.success)
         }
-        let limit = w - if mark.is_some() { 208 } else { 130 };
+        let action_width = if w >= 495 { 116 } else { 32 };
+        let limit = (w - match mark {
+            Some(Act::RestoreSetWindow(_)) => action_width + 112,
+            Some(_) => 208,
+            None => 130,
+        }).max(1);
         s.text([x + 61, y + 7, limit, 24], title, 14, 600, ink, false);
         s.text([x + 61, y + 30, limit, 23], subtitle, 12, 400, dim, false);
         if let Some(act @ Act::Mark(_, unread)) = mark {
@@ -203,6 +208,16 @@ pub(super) fn render(
                 ink,
                 true,
             )
+        }
+        if let Some(act @ Act::RestoreSetWindow(_)) = mark {
+            let b = [right - 47 - action_width, y + 15, action_width, 31];
+            let tint = mix(base, theme.accent, 0.08 + 0.11 * a.motion.heat(*act));
+            s.rect(b, 8, tint);
+            s.hitbox(b, *act, a);
+            s.glyph(b[0] + 16, y + 30, 15, icons::RESTORE, focus);
+            if action_width > 32 {
+                s.text([b[0] + 28, b[1], action_width - 34, b[3]], "В новом окне", 12, 500, ink, false);
+            }
         }
         if let Some(act) = del {
             let b = [right - 39, y + 15, 30, 31];

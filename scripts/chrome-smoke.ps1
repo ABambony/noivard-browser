@@ -132,6 +132,7 @@ function Assert-MenuCancel($process,$owner,$popup,$name) {
  }
  if(([ChromeWindow]::Style($owner,-16).ToInt64() -band 0x00c00000) -ne 0){throw "System caption returned after Escape ($name)"}
 }
+$currentDeck=[version](Get-Item -LiteralPath "$dir/NOIVARD.exe").VersionInfo.ProductVersion -ge [version]'0.8.10'
 $studioCandidate=Test-Path -LiteralPath (Join-Path $dir 'filters/easylist.txt')
 if($env:EXPECTED_SOURCE -and !$studioCandidate){ throw 'Candidate installer lacks filter data' }
 $p=Open-Browser
@@ -151,10 +152,10 @@ try {
  # Reopen through the same control. Dismissal must leave it clickable.
  [ChromeWindow]::ClickBrowserMenu($window)
  $popup=Wait-Popup
- # This owner-drawn popup has no native row IDs. Its root ends with
- # Settings, Performance, About, Exit; End then three Up selects Settings
- # even when the tail must scroll. Deliver keys through the real owner route.
- foreach($key in 35,38,38,38,13){[ChromeWindow]::Key($window,$key)}
+ # Deliver keys through the real owner route. In the current deck
+ # Settings, Tools, Exit are the last three enabled root rows.
+ $settingsKeys=if($currentDeck){@(35,38,38,13)}else{@(35,38,38,38,13)}
+ foreach($key in $settingsKeys){[ChromeWindow]::Key($window,$key)}
  for($i=0;$i -lt 60;$i++){
   $p.Refresh()
   if($p.HasExited -or (![ChromeWindow]::IsWindow($popup) -and $p.MainWindowTitle -like 'Основные*')){break}

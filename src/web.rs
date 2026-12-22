@@ -96,6 +96,7 @@ unsafe fn strval(p: H, i: usize) -> String {
 }
 thread_local! {
  static FIND_DOCUMENTS:RefCell<HashMap<usize,u64>>=Default::default();
+ static ADDRESS_DOCUMENTS:RefCell<HashMap<usize,(u64,omnibox_readout::Document)>>=Default::default();
  static FIND_EPOCH:Cell<u64>=const{Cell::new(0)};
  static READY:Cell<Option<H>>=const{Cell::new(None)};
  static POLICY:Cell<[usize;OPTS.len()]>=const{Cell::new([0;OPTS.len()])};
@@ -159,6 +160,15 @@ fn advance_find_document(id:usize) {
 fn find_document(id: usize) -> Option<u64> {
     FIND_DOCUMENTS.with(|m|m.borrow().get(&id).copied())
 }
+pub(crate) fn page_document_stamp(t: &page_menu::Target) -> Option<(u64, u64)> {
+    let generation = find_document(t.tab)?;
+    ADDRESS_DOCUMENTS.with(|map| {
+        let map = map.borrow();
+        let (controller, doc) = map.get(&t.tab)?;
+        doc.is_current(&t.url).then_some((*controller, generation))
+    })
+}
+
 
 unsafe fn request_target(req: H) -> String {
     // Sec-Fetch-Dest is browser-generated. Missing/unknown means leave the
@@ -211,6 +221,7 @@ struct Handler {
     env: H,
     suspend_pending: Option<Weak<Cell<bool>>>,
     find_tag: u64,
+    address_owner: u64,
 }
 unsafe extern "system" fn query(s: *mut Handler, i: *const [u8; 16], out: *mut H) -> i32 {
     if out.is_null() || i.is_null() {
@@ -321,6 +332,82 @@ unsafe extern "system" fn find_result(h: *mut Handler, hr: i32, value: *const u1
     signal(Event::FindScript((*h).find_tag, result));
     0
 }
+unsafe extern "system" fn tab_history_result(h: *mut Handler, hr: i32, raw: *const u16) -> i32 {
+    let tag = (*h).find_tag;
+    if tag == 0 { return 0; }
+    let mut result = None;
+    if hr >= 0 && !raw.is_null() {
+        let mut len = 0;
+        while len <= tab_history::MAX_REPLY && *raw.add(len) != 0 { len += 1; }
+        if len <= tab_history::MAX_REPLY {
+            result = String::from_utf16(std::slice::from_raw_parts(raw, len)).ok();
+        }
+    }
+    signal(Event::TabHistoryReply(tag, result));
+    0
+}
+unsafe extern "system" fn site_storage_result(h: *mut Handler, hr: i32, raw: *const u16) -> i32 {
+    let mut ok = false;
+    if hr >= 0 && !raw.is_null() {
+        let mut len = 0;
+        while len <= 4096 && *raw.add(len) != 0 { len += 1; }
+        if len <= 4096 {
+            ok = String::from_utf16(std::slice::from_raw_parts(raw, len)).ok()
+                .is_some_and(|json| site_controls::confirmed_storage_reply(&json));
+        }
+    }
+    signal(Event::SiteControlDone((*h).find_tag, ok));
+    0
+}
+unsafe extern "system" fn site_permission_result(h: *mut Handler, hr: i32) -> i32 {
+    signal(Event::SiteControlDone((*h).find_tag, hr >= 0));
+    0
+}
+unsafe fn scoped_saved_permissions(
+    expected: &str, collection: H,
+) -> Option<site_controls::PermissionStates> {
+    if collection == 0 { return None; }
+    let mut count = 0u32;
+    if call!(collection,4,*mut u32=>&mut count) < 0 || count > site_controls::MAX_RULES_TO_FILTER {
+        return None;
+    }
+    let mut state = site_controls::PermissionStates::new();
+    for i in 0..count {
+        let mut entry = 0;
+        if call!(collection,3,u32=>i,*mut H=>&mut entry) < 0 || entry == 0 { return None; }
+        let checked = (|| {
+            let mut raw = 0;
+            if call!(entry,4,*mut H=>&mut raw) < 0 || raw == 0 { return None; }
+            let mut len = 0;
+            let ptr = raw as *const u16;
+            while len <= 4096 && *ptr.add(len) != 0 { len += 1; }
+            let exact = (len <= 4096).then(|| String::from_utf16(std::slice::from_raw_parts(ptr, len)).ok()).flatten();
+            CoTaskMemFree(raw);
+            let origin_key = exact?;
+            // All members' keys have to be examined because the official API
+            // is a collection. Never read a nonmatching origin's kind/state.
+            if site_controls::origin_for(&origin_key).as_deref() != Some(expected) {
+                return Some(());
+            }
+            let mut kind = -1;
+            let mut value = -1;
+            if call!(entry,3,*mut i32=>&mut kind) < 0 || call!(entry,5,*mut i32=>&mut value) < 0 {
+                return None;
+            }
+            state.insert(kind, value)
+        })();
+        dropref(entry);
+        checked?;
+    }
+    Some(state)
+}
+unsafe extern "system" fn site_permissions_result(h: *mut Handler, hr: i32, collection: H) -> i32 {
+    let saved = if hr >= 0 {
+        (*h).origin.as_deref().and_then(|expected| scoped_saved_permissions(expected, collection))
+    } else { None };
+    signal(Event::SitePermissionReply((*h).find_tag, saved));
+    0
+}
 struct Callback(H);
 impl Drop for Callback {
     fn drop(&mut self) {
@@ -336,6 +423,12 @@ fn cb(kind: u128, tab: usize, env: H) -> Callback {
         favicon as *const ()
     } else if kind == ExecuteScriptCompletedHandler {
         styled as *const ()
+    } else if kind == CallDevToolsProtocolMethodCompletedHandler {
+        tab_history_result as *const ()
+    } else if kind == SetPermissionStateCompletedHandler {
+        site_permission_result as *const ()
+    } else if kind == GetNonDefaultPermissionSettingsCompletedHandler {
+        site_permissions_result as *const ()
     } else if kind == TrySuspendCompletedHandler {
         suspended as *const ()
     } else if kind == ClearBrowsingDataCompletedHandler || kind == CapturePreviewCompletedHandler {
@@ -359,10 +452,29 @@ fn cb(kind: u128, tab: usize, env: H) -> Callback {
         env,
         suspend_pending: None,
         find_tag: 0,
+        address_owner: 0,
     });
     b.table = &b.vt;
     Callback(Box::into_raw(b) as H)
 }
+unsafe fn navigation_id(args: H, vtable_index: usize) -> Option<u64> {
+    let mut id = 0u64;
+    (args != 0 && call!(args, vtable_index, *mut u64 => &mut id) >= 0).then_some(id)
+}
+
+unsafe fn navigation_flag(args: H, vtable_index: usize) -> Option<bool> {
+    let mut value = 0i32;
+    (args != 0 && call!(args, vtable_index, *mut i32 => &mut value) >= 0).then_some(value != 0)
+}
+
+fn address_document(h: &Handler, update: impl FnOnce(&mut omnibox_readout::Document)) {
+    ADDRESS_DOCUMENTS.with(|state| {
+        if let Some((owner, document)) = state.borrow_mut().get_mut(&h.tab) {
+            if *owner == h.address_owner { update(document); }
+        }
+    })
+}
+
 unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
     let h = &*s;
     let id = h.tab;
@@ -389,6 +501,18 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
         }
         let u = strval(v, 4);
         let title = strval(v, 48);
+        if h.kind == NavigationCompletedEventHandler {
+            // ICoreWebView2NavigationCompletedEventArgs::get_NavigationId.
+            let ticket = navigation_id(a, 5);
+            let ok = navigation_flag(a, 3) == Some(true);
+            address_document(h, |d| d.complete(ticket, ok, &u, &title));
+        } else if h.kind == SourceChangedEventHandler {
+            // Missing args cannot prove this remains the same document.
+            let new_document = navigation_flag(a, 3) != Some(false);
+            address_document(h, |d| d.source(new_document, &u, &title));
+        } else {
+            address_document(h, |d| d.title(&u, &title));
+        }
         if web(&u) {
             origin(id, &u);
             // Same-document route changes can enter an auth/payment screen.
@@ -442,6 +566,9 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
             if !web(&url) && url != "about:blank" {
                 call!(a,8,i32=>1);
             } else {
+                // ICoreWebView2NavigationStartingEventArgs::get_NavigationId.
+                let ticket = navigation_id(a, 9);
+                address_document(h, |d| d.start(ticket));
                 BLOCKED.with(|m| m.borrow_mut().remove(&id));
                 origin(id, &url);
                 signal(Event::Busy(id, true))
@@ -468,6 +595,13 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
                 _ => 29,
             };
             if i < 29 && cfg[i] != 0 {
+                // A global denial still applies to this request, but must not
+                // silently become a saved site override after a site reset.
+                let saved = qi(a, PermissionRequestedEventArgs3);
+                if saved != 0 {
+                    call!(saved,12,i32=>0);
+                    dropref(saved);
+                }
                 call!(a,7,i32=>2);
             }
         } else if h.kind == AcceleratorKeyPressedEventHandler {
@@ -617,6 +751,12 @@ pub unsafe fn save_as(a: H, d: H, path: Option<&str>, ask: bool) -> Option<Opera
 }
 unsafe fn listen(p: H, idx: usize, kind: u128, id: usize, env: H) {
     let c = cb(kind, id, env);
+    if [NavigationStartingEventHandler, NavigationCompletedEventHandler,
+        SourceChangedEventHandler, DocumentTitleChangedEventHandler].contains(&kind)
+    {
+        let owner = ADDRESS_DOCUMENTS.with(|m| m.borrow().get(&id).map_or(0, |x| x.0));
+        (*(c.0 as *mut Handler)).address_owner = owner;
+    }
     let mut token = 0i64;
     call!(p,idx,H=>c.0,*mut i64=>&mut token);
 }
@@ -885,6 +1025,8 @@ impl Engine {
             dropref(c);
             return false;
         }
+        let controller = new_find_document(id);
+        ADDRESS_DOCUMENTS.with(|m| m.borrow_mut().insert(id, (controller, Default::default())));
         listen(c, 15, FocusChangedEventHandler, id, 0);
         listen(c, 19, AcceleratorKeyPressedEventHandler, id, self.env);
         for (idx, kind) in [
@@ -946,7 +1088,7 @@ impl Engine {
         self.pages.insert(
             id,
             Page {
-                find_controller: new_find_document(id),
+                find_controller: controller,
                 host,
                 c,
                 v,
@@ -1044,8 +1186,128 @@ impl Engine {
         dropref(current);
         same
     }
+    pub(crate) unsafe fn address_title(&self, t: &Tab) -> Option<String> {
+        if !t.live || t.busy || t.crashed { return None; }
+        let page = self.pages.get(&t.id)?;
+        let title = ADDRESS_DOCUMENTS.with(|m| {
+            let m = m.borrow();
+            let (owner, document) = m.get(&t.id)?;
+            if *owner != page.find_controller { return None; }
+            document.current_title(&t.link.url).map(str::to_owned)
+        })?;
+        (strval(page.v, 4) == t.link.url).then_some(title)
+    }
+    pub(crate) unsafe fn tab_history_stamp(&self, t: &tab_history::Target) -> Option<(u64, u64)> {
+        let p = self.pages.get(&t.tab)?;
+        if strval(p.v, 4) != t.source { return None; }
+        let slot = if t.direction == tab_history::Direction::Back { 38 } else { 39 };
+        let mut enabled = 0;
+        if call!(p.v,slot,*mut i32=>&mut enabled) < 0 || enabled == 0 { return None; }
+        Some((p.find_controller, find_document(t.tab)?))
+    }
+    pub(crate) unsafe fn tab_history_call(
+        &self, t: &tab_history::Target, owner: (u64,u64), tag: u64, entry: Option<i32>,
+    ) -> bool {
+        if self.tab_history_stamp(t) != Some(owner) { return false; }
+        let p = &self.pages[&t.tab];
+        let (method, parameters) = match entry {
+            Some(id) if id > 0 => ("Page.navigateToHistoryEntry", format!(r#"{{"entryId":{id}}}"#)),
+            Some(_) => return false,
+            None => ("Page.getNavigationHistory", "{}".into()),
+        };
+        let callback = cb(CallDevToolsProtocolMethodCompletedHandler, t.tab, 0);
+        (*(callback.0 as *mut Handler)).find_tag = tag;
+        // Public WebView2 SDK 1.0.2903.40, ICoreWebView2 slot 36.
+        call!(p.v,36,*const u16=>wide(method).as_ptr(),*const u16=>wide(&parameters).as_ptr(),H=>callback.0) >= 0
+    }
+    /// Query the actual targeted WebView's profile, never the cached global
+    /// profile pointer. Fail closed if native visibility cannot be established.
+    unsafe fn site_profile(&self, scope: &site_controls::Scope, stamp: (u64, u64)) -> H {
+        if !self.page_document_matches(&scope.page, stamp) { return 0; }
+        let active = qi(self.pages[&scope.page.tab].v, _13);
+        if active == 0 { return 0; }
+        let profile = obj(active, 105);
+        dropref(active);
+        if profile == 0 { return 0; }
+        let mut private = 1;
+        if call!(profile,4,*mut i32=>&mut private) < 0 || private != 0 {
+            dropref(profile);
+            return 0;
+        }
+        profile
+    }
+    pub(crate) unsafe fn site_capabilities(
+        &self, scope: &site_controls::Scope, stamp: (u64, u64),
+    ) -> Option<bool> {
+        let profile = self.site_profile(scope, stamp);
+        if profile == 0 { return None; }
+        let permissions = qi(profile, Profile4);
+        let support = permissions != 0;
+        dropref(permissions);
+        dropref(profile);
+        Some(support)
+    }
+    pub(crate) unsafe fn read_site_permissions(
+        &self, scope: &site_controls::Scope, stamp: (u64, u64), tag: u64,
+    ) -> bool {
+        let profile = self.site_profile(scope, stamp);
+        if profile == 0 { return false; }
+        let permissions = qi(profile, Profile4);
+        dropref(profile);
+        if permissions == 0 { return false; }
+        let callback = cb(GetNonDefaultPermissionSettingsCompletedHandler, scope.page.tab, 0);
+        let state = &mut *(callback.0 as *mut Handler);
+        state.find_tag = tag;
+        state.origin = Some(scope.origin().to_owned());
+        let ok = call!(permissions,16,H=>callback.0) >= 0;
+        dropref(permissions);
+        ok
+    }
+
+    pub(crate) unsafe fn site_control(
+        &self, scope: &site_controls::Scope, stamp: (u64, u64), cmd: site_controls::Command, tag: u64,
+    ) -> bool {
+        use site_controls::Command;
+        let profile = self.site_profile(scope, stamp);
+        if profile == 0 { return false; }
+        let result = match cmd {
+            Command::ClearStorage => {
+                let callback = cb(CallDevToolsProtocolMethodCompletedHandler, scope.page.tab, 0);
+                let handler = &mut *(callback.0 as *mut Handler);
+                handler.vt[3] = site_storage_result as *const () as H;
+                handler.find_tag = tag;
+                let view = self.pages[&scope.page.tab].v;
+                call!(view,36,*const u16=>wide(site_controls::DATA_METHOD).as_ptr(),
+                    *const u16=>wide(&scope.storage_json()).as_ptr(),H=>callback.0) >= 0
+            }
+            Command::Permission(kind, rule) => {
+                let permissions = qi(profile, Profile4);
+                if permissions == 0 { false }
+                else {
+                    let callback = cb(SetPermissionStateCompletedHandler, scope.page.tab, 0);
+                    (*(callback.0 as *mut Handler)).find_tag = tag;
+                    // SDK 1.0.2903.40 Profile4 slot 15: origin-scoped and async.
+                    let ok = call!(permissions,15,i32=>kind as i32,*const u16=>wide(scope.origin()).as_ptr(),
+                        i32=>rule as i32,H=>callback.0) >= 0;
+                    dropref(permissions);
+                    ok
+                }
+            }
+        };
+        dropref(profile);
+        result
+    }
+    pub(crate) unsafe fn page_document_matches(&self, t: &page_menu::Target, stamp: (u64, u64)) -> bool {
+        self.pages.get(&t.tab).is_some_and(|p| p.find_controller == stamp.0
+            && page_document_stamp(t) == Some(stamp) && strval(p.v, 4) == t.url)
+    }
     pub unsafe fn duplicate_source_matches(&self, id: usize, url: &str) -> bool {
         self.pages.get(&id).is_some_and(|p| strval(p.v,4)==url)
+    }
+    pub unsafe fn shield_source_matches(&self, id: usize, url: &str) -> bool {
+        let Some(site) = privacy::site(url) else { return false; };
+        self.duplicate_source_matches(id, url)
+            && ORIGINS.with(|origins| origins.borrow().get(&id).is_some_and(|live| *live == site))
     }
     /// Recheck the native live page before an explicit duplicate close.
     pub unsafe fn matches_quiet_tab(&self, id:usize, url:&str)->bool {
@@ -1159,6 +1421,7 @@ impl Engine {
         PAUSES.with(|p| p.borrow_mut().close(id));
         HAD_STYLE.with(|h| h.borrow_mut().remove(&id));
         BLOCKED.with(|m| m.borrow_mut().remove(&id));
+        ADDRESS_DOCUMENTS.with(|m| m.borrow_mut().remove(&id));
         self.pages.remove(&id);
         if self.pages.is_empty() && self.ext_manager.is_none() {
             unsafe {

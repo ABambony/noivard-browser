@@ -166,7 +166,8 @@ fn caption(a: &App, act: Act) -> Option<String> {
             Act::FinderOpen(id) => return a.tabs.iter().find(|t| t.id == id).map(|t| t.link.label.clone()),
             Act::CopyPath(_) => "Копировать путь",
             Act::ClearFilter => "Очистить поиск  ·  Esc",
-            Act::FocusFilter => "Поиск  ·  Ctrl+F",
+            Act::Do(46) => "Действия со страницей",
+        Act::FocusFilter => "Поиск  ·  Ctrl+F",
             Act::Bookmark(Some(_)) => "Изменить закладку",
             Act::SaveVisit(i)
                 if a.prefs
@@ -184,6 +185,9 @@ fn caption(a: &App, act: Act) -> Option<String> {
             Act::Tab(i) => {
                 let tab = a.tabs.get(i)?;
                 let title = tab.link.label.as_str();
+                if let Some(n) = tab.group.and_then(|id| a.group_name(id)) {
+                    return Some(format!("{title}\r\nГруппа: {n}"));
+                }
                 return Some(match host(&tab.link.url) {
                     Some(site) if title != site => {
                         format!("{title}\r\n{}", site.chars().take(160).collect::<String>())
@@ -219,11 +223,17 @@ fn caption(a: &App, act: Act) -> Option<String> {
             Act::Panel(READING) => "Список чтения\r\nЧитать позже  ·  Ctrl+Shift+L",
             Act::Panel(SETS) => "Наборы вкладок\r\nСохранить набор  ·  Ctrl+Shift+D",
             Act::Do(6) => "Загрузки  ·  Ctrl+J",
+            Act::LibraryMenu => "Библиотека  ·  Alt+B",
+            Act::Panel(GENERAL) => "Настройки  ·  Ctrl+,",
+            Act::GroupsMenu => "Группы вкладок  ·  Alt+G",
+            Act::RestoreSetWindow(_) => "Открыть набор в отдельном окне",
             Act::Do(21) => "Меню NOIVARD  ·  Alt+F",
             Act::PauseShield => "Только для этой вкладки: до смены сайта или на 10 минут",
             Act::ToggleShield => "Добавить или убрать исключение для сайта",
             Act::UpdateShield => "Проверить EasyList и EasyPrivacy без обновления браузера",
-            Act::Do(26) => "Защита сайта\r\nКопировать ссылку без меток  ·  Ctrl+Shift+C",
+            Act::UtilityRailMode(1) => "Закрепить боковую панель",
+            Act::UtilityRailMode(2) => "Открепить · показать при наведении",
+            Act::Do(26) => "Защита сайта · быстрое меню\r\nКопировать ссылку без меток  ·  Ctrl+Shift+C",
             Act::Dismiss => "Закрыть панель  ·  Esc",
             Act::Set(VERTICAL) if a.prefs.v[VERTICAL] != 0 => "Горизонтальные вкладки  ·  F9",
             Act::Set(VERTICAL) => "Вертикальные вкладки  ·  F9",

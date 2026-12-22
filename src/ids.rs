@@ -36,3 +36,10 @@ pub const FocusChangedEventHandler: u128 = 0x05ea24bd6452492690144b82b498135d;
 pub const HistoryChangedEventHandler: u128 = 0xc79a420cefd9405892953e8b4bcab645;
 pub const _11: u128 = 0x0be78e56c1934051b94323b460c08bdb;
 pub const ContextMenuRequestedEventHandler: u128 = 0x04d3fe1dab8742fba898da241d35b63c;
+
+pub const CallDevToolsProtocolMethodCompletedHandler: u128 = 0x5c4889f05ef64c5a952cd8f1b92d0574;
+
+pub const Profile4: u128 = 0x8f4ae680192e4ec8833a21cfadaef628;
+pub const SetPermissionStateCompletedHandler: u128 = 0xfc77fb309c9e4076b8c77644a703ca1b;
+pub const PermissionRequestedEventArgs3: u128 = 0xe61670bc3dce417786d2c629ae3cb6ac;
+pub const GetNonDefaultPermissionSettingsCompletedHandler: u128 = 0x38274481a15c456394cf990edc9aeb95;

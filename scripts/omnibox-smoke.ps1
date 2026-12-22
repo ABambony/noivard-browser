@@ -119,6 +119,15 @@ try {
     Entry 102 'history sage'
     if($proxy.Attempts -ne $before){throw 'Start suggestions contacted the proxy before activation'}
     Choose 2
+    # Idle address focus surfaces only the seeded Start shortcut. Merely
+    # opening/dismissing the popup cannot navigate or erase the current URL.
+    Keys '^l'
+    $null=Await {[OmniboxFixture]::PopupHeight($owner) -gt 0} 'idle quick access for a loaded page'
+    Check-Requests
+    Escape-Draft 101 ($origin.Url(2))
+    Keys '^l'
+    $null=Await {[OmniboxFixture]::PopupHeight($owner) -gt 0} 'quick access reopened'
+    Choose 7
     Entry 101 'orchid bookmark'
     [ServiceSmoke]::ClickLivePage($owner)
     $null=Await {[OmniboxFixture]::PopupHeight($owner) -eq 0 -and ![OmniboxFixture]::Focused($owner,101)} 'popup closed on page focus'
@@ -175,6 +184,12 @@ try {
             Escape-Draft $id $query
         }
     }
+    # After clearing the edit in a private window, the ordinary Start
+    # shortcut must not appear, even though it is still present on disk.
+    Keys '^l'
+    [OmniboxFixture]::Input($owner,101,'')
+    Start-Sleep -Milliseconds 250
+    if([OmniboxFixture]::PopupHeight($owner) -ne 0){throw 'Quick access exposed ordinary pins in a private window'}
     if($proxy.Attempts -ne $before){throw 'Private suggestion typing triggered outbound proxy traffic'}
     Close-Preview;$p=$null
     if((Get-FileHash -LiteralPath $prefs).Hash -cne $beforePrefs -or (Get-FileHash -LiteralPath $lib).Hash -cne $beforeLib){

@@ -141,6 +141,12 @@ pub const BOOKMARK: Icon = &[
     L(5, 21),
     Z,
 ];
+pub const LIBRARY: Icon = &[
+    M(4, 5), L(8, 5), L(8, 19), L(4, 19), Z,
+    M(11, 5), L(15, 5), L(15, 19), L(11, 19), Z,
+    M(17, 6), L(20, 5), L(23, 18), L(20, 19), Z,
+];
+pub const ELLIPSIS: Icon = &[M(5, 12), L(6, 12), M(11, 12), L(12, 12), M(17, 12), L(18, 12)];
 pub const MENU_LINES: Icon = &[M(3, 6), L(21, 6), M(3, 12), L(21, 12), M(3, 18), L(21, 18)];
 pub const SEARCH: Icon = &[
     M(17, 10),
@@ -238,6 +244,21 @@ pub const READING: Icon = &[
     L(22, 4),
     C(19, 3, 16, 3, 12, 6),
     L(12, 21),
+];
+// Original simple heraldic ornament. Not a state seal: no crown,
+// shield, weapon, lettering, or official proportions.
+pub static TWO_HEADED_EAGLE: Icon = &[
+    M(12, 11), C(11, 9, 10, 8, 9, 9),
+    L(9, 5), L(6, 4), L(4, 6), L(7, 7), L(7, 10),
+    C(4, 9, 2, 7, 1, 5), L(2, 11), L(3, 15),
+    C(5, 17, 7, 18, 10, 18), L(8, 21), L(10, 20), L(12, 22),
+    L(14, 20), L(16, 21), L(14, 18),
+    C(17, 18, 19, 17, 21, 15), L(22, 11), L(23, 5),
+    C(22, 7, 20, 9, 17, 10), L(17, 7), L(20, 6), L(18, 4),
+    L(15, 5), L(15, 9), C(14, 8, 13, 9, 12, 11), Z,
+    M(5, 11), L(7, 14), L(10, 15),
+    M(19, 11), L(17, 14), L(14, 15),
+    M(12, 12), L(12, 18),
 ];
 pub const STACK: Icon = &[
     M(12, 2),

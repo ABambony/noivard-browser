@@ -188,6 +188,8 @@ extern "system" {
     fn GetFocus() -> H;
     fn SetFocus(h: H) -> H;
     fn GetCapture() -> H;
+    fn SetCursor(cursor: H) -> H;
+    fn GetAsyncKeyState(k: i32) -> i16;
     fn SetCapture(h: H) -> H;
     fn ReleaseCapture() -> i32;
     fn GetKeyState(v: i32) -> i16;
@@ -198,6 +200,7 @@ extern "system" {
     fn UpdateWindow(h: H) -> i32;
     fn DrawTextW(dc: H, s: W, len: i32, r: *mut Rect, fmt: u32) -> i32;
     fn ClientToScreen(h: H, p: *mut Point) -> i32;
+    fn ScreenToClient(h: H, p: *mut Point) -> i32;
     fn GetCursorPos(p: *mut Point) -> i32;
 }
 #[link(name = "gdi32")]
@@ -255,6 +258,7 @@ pub enum Event {
     DownloadChoice(H, downloads::FlyAction),
     HideDownloads(H),
     PrepareRestart(H, u32),
+    PrepareQuit(H, u32),
     Key(Act),
     Note(&'static str),
     Update(usize, Link, bool, bool),
@@ -269,8 +273,17 @@ pub enum Event {
     Resize,
     Tick,
     Animate,
+    UtilityPoll,
     NavState(usize, bool, bool),
+    TabHistoryReply(u64, Option<String>),
     TabStripMenu,
+    ShieldPeekAction(shield_peek::View, Act),
+    SiteControlChoice(site_controls::Scope, (u64, u64), site_controls::Command),
+    SiteControlDone(u64, bool),
+    SitePermissionQuery(site_controls::Scope, (u64, u64)),
+    SitePermissionReply(u64, Option<site_controls::PermissionStates>),
+    PageToolsChoice(page_menu::Target, Option<(u64, u64)>, Act),
+    OpenDomainRoot(omnibox_readout::DomainTarget, (u64, u64)),
     EditMenu(H),
     PageMenu(usize, web::context::Request),
     TranslateSelection(usize, Option<String>),
@@ -291,6 +304,7 @@ pub enum Event {
     Esc,
     Change,
     Address,
+    AddressQuick,
     Favicon(usize, String, Vec<u8>),
     Arrow(H, i32),
     Blur(H),
@@ -584,12 +598,14 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
             signal(Event::Change)
         }
         restart::PREPARE => signal(Event::PrepareRestart(w, l as u32)),
+        restart::QUIT_PREPARE => signal(Event::PrepareQuit(w, l as u32)),
         0x10 => signal(Event::Key(Act::Exit)),
         2 => PostQuitMessage(0),
         5 => signal(Event::Resize),
         3 => signal(Event::Move),
         0xa5 if w == 2 => signal(Event::TabStripMenu),
         0x113 if w == 3 => signal(Event::Animate),
+        0x113 if w == 4 => signal(Event::UtilityPoll),
         0x113 if w == 2 => signal(Event::ScrollFrame),
         0x113 => signal(Event::Tick),
         0x201 | 0x204 | 0x207 => signal(Event::Click(dp(x), dp(y), m)),
@@ -612,6 +628,9 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
     0
 }
 pub unsafe fn shortcut(k: i32) -> Option<Event> {
+    if k == 27 && SCENE.with(|s| s.borrow().as_ref().is_some_and(|s| s.utility_window.is_some())) {
+        return Some(Event::Esc);
+    }
     let shift = GetKeyState(16) < 0;
     let act = if GetKeyState(17) < 0 {
         match k {
@@ -622,6 +641,7 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
             76 | 75 => return Some(Event::Loc),
             84 if shift => Act::Do(3),
             84 => Act::New,
+            81 if shift && cfg!(feature = "preview") => Act::ExitAll,
             87 if shift => Act::Exit,
             87 => Act::Close(usize::MAX),
             78 => Act::Do(if shift { 2 } else { 1 }),
@@ -631,7 +651,7 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
             34 => Act::Tab(usize::MAX),
             9 => Act::Tab(if shift { usize::MAX - 1 } else { usize::MAX }),
             57 => Act::Tab(usize::MAX - 2),
-            49..=56 => Act::Tab(k as usize - 49),
+            49..=56 => Act::ViewTab(k as usize - 49),
             68 if shift => Act::SaveSet,
             67 if shift => Act::CopyClean,
             68 => Act::Star,
@@ -652,6 +672,8 @@ pub unsafe fn shortcut(k: i32) -> Option<Event> {
         match k {
             68 => return Some(Event::Loc),
             70 => Act::Do(21),
+            66 => Act::LibraryMenu,
+            71 => Act::GroupsMenu,
             37 => Act::Back,
             39 => Act::Forward,
             36 => Act::Home,
@@ -1034,9 +1056,28 @@ pub(super) fn pane_bounds(a: &App, id: usize, mut r: Rect) -> Rect {
     }
     r
 }
+struct PendingTabHistory {
+    target: tab_history::Target,
+    stamp: (u64, u64),
+    tag: u64,
+    validate: Option<(tab_history::Snapshot, i32)>,
+}
+struct SitePermissionRead {
+    scope: site_controls::Scope,
+    stamp: (u64, u64),
+    tag: u64,
+    since: Instant,
+}
 struct Frame {
+    site_pending: Option<site_controls::Pending>,
+    site_permission_read: Option<SitePermissionRead>,
+    site_sequence: u64,
+    tab_history: Option<PendingTabHistory>,
+    history_seq: u64,
     translation: translate_native::State,
     service: service_host::Panel,
+    utility_layer: service_host::UtilityLayer,
+    utility_timer: bool,
     tips: tips::Tips,
     dividing: bool,
     scroll_grab: Option<i32>,
@@ -1072,6 +1113,39 @@ struct Frame {
     system_motion: bool,
 }
 impl Frame {
+    unsafe fn utility_clock(&mut self, a: &mut App, w: i32, h: i32) {
+        let eligible = a.utility_hover_eligible(w, h) && self.utility_layer.available();
+        if eligible && !self.utility_timer {
+            self.utility_timer = SetTimer(self.h, 4, 42, 0) != 0;
+        } else if !eligible {
+            if self.utility_timer { KillTimer(self.h, 4); }
+            self.utility_timer = false;
+            a.dismiss_utility_peek();
+            self.utility_layer.sync(None);
+        }
+    }
+    unsafe fn poll_utility(&mut self, a: &mut App) {
+        if !self.utility_timer { return; }
+        let mut rc = Rect::default();
+        GetClientRect(self.h, &mut rc);
+        let (w, h) = (dp(rc.r), dp(rc.b));
+        let mut p = Point::default();
+        let pointer = if IsIconic(self.h) == 0 && GetForegroundWindow() == self.h
+            && GetCursorPos(&mut p) != 0
+        {
+            let mut origin = Point::default();
+            if ClientToScreen(self.h, &mut origin) != 0 {
+                Some((dp(p.x - origin.x), dp(p.y - origin.y)))
+            } else { None }
+        } else { None };
+        let dragging = [1, 2, 4].into_iter().any(|key| GetAsyncKeyState(key) < 0) || GetCapture() != 0;
+        if a.update_utility_hover(w, h, pointer, dragging, Instant::now()) {
+            // Only repaint the browser-owned child. Do not run WebView layout,
+            // reset a page edit, or activate another HWND on mere pointer hover.
+            self.animate(a);
+        }
+    }
+
     unsafe fn animation_clock(&mut self, a: &App) {
         let run = a.motion.running() && IsIconic(self.h) == 0;
         if run && !self.animating {
@@ -1090,14 +1164,16 @@ impl Frame {
             return;
         }
         let scene = render(a, dp(rc.r), dp(rc.b));
-        if !a.home() && a.page.is_none() {
+        if !a.home() && a.page.is_none() && a.rail(dp(rc.r)) == 0 {
             rc.b = px(scene.header.1);
         }
         DRAG.with(|d| d.set(scene.drag));
         if !self.animating {
             self.tips.sync(a, &scene);
         }
+        let utility_window = scene.utility_window;
         SCENE.with(|s| s.replace(Some(scene)));
+        self.utility_layer.sync(utility_window);
         self.service.repaint();
         if rc.b > 0 {
             InvalidateRect(self.h, &rc, 0);
@@ -1198,6 +1274,7 @@ impl Frame {
         }
         popup::sync_theme(a);
         if IsIconic(self.h) != 0 {
+            self.utility_clock(a, 0, 0);
             return;
         }
         let mut r = Rect::default();
@@ -1206,7 +1283,8 @@ impl Frame {
             return;
         }
         let (w, h) = (dp(r.r), dp(r.b));
-        if a.rail(w) > 0 {
+        self.utility_clock(a, w, h);
+        if a.vertical_rail(w) > 0 {
             a.rail_start = a.rail_offset(w, h);
             a.rail_anchor = a.tab().id
         }
@@ -1214,19 +1292,14 @@ impl Frame {
         a.shield_paused = a.page_source().is_some_and(|t| {
             privacy::site(&t.link.url).is_some_and(|host| web::paused(t.id, &host))
         });
-        if a.page == Some(SHIELD) {
+        if a.page.is_some_and(|p| p <= ABOUT) {
             let status = shield_updates::status();
             a.shield_summary = status.summary;
             a.shield_versions = status.versions;
             a.shield_busy = status.busy;
         }
         a.tab_blocked = source_id.map(web::blocked).unwrap_or(0);
-        if a.page == Some(SHIELD) {
-            a.report = source_id.map(web::report).unwrap_or_default()
-        } else {
-            a.report.clear()
-        }
-        if a.rail(w) == 0 {
+        if a.vertical_rail(w) == 0 {
             a.fit_tabs(w, h);
         }
         if !a.home() {
@@ -1245,6 +1318,16 @@ impl Frame {
             a.extensions.focus = None;
         }
         a.address_focus = GetFocus() == self.ed[0];
+        let keep_address_draft = self.download_flyout.as_ref()
+            .and_then(|f| f.restore_edit(self.ed)) == Some(self.ed[0]);
+        a.address_title = if omnibox_readout::editable(
+            a.address_focus, composing(self.ed[0]), keep_address_draft, a.page.is_some(),
+        ) {
+            None
+        } else {
+            let t = a.tab();
+            self.web.address_title(t).map(|title| (t.id, Link::new(&title, &t.link.url)))
+        };
         let enabled = a.prefs.v[39] != 0 && self.system_motion;
         popup::ANIMATE.with(|v| v.set(enabled));
         a.finder_focus = GetFocus() == self.ed[1] || (activate && a.home() && !a.customize);
@@ -1269,6 +1352,7 @@ impl Frame {
         if self.dropdown.is_none() { a.suggestions.selected = None; }
         SUGGEST_EDIT.with(|h| h.set(if self.dropdown.is_some() { edit } else { 0 }));
         let service_window = scene.service_window;
+        let utility_window = scene.utility_window;
         let mut regions = [scene.input, scene.field, scene.pin_name];
         if let Some([x, y, w, h]) = service_window {
             // Never float a native page field out of the trusted panel on a small viewport.
@@ -1330,11 +1414,6 @@ impl Frame {
                     set(e, initial);
                     self.field_mode = mode
                 }
-                let keep_address_draft = self
-                    .download_flyout
-                    .as_ref()
-                    .and_then(|f| f.restore_edit(self.ed))
-                    == Some(e);
                 if i == 0 && (activate || GetFocus() != e && !keep_address_draft) {
                     set(e, &a.tab().link.url);
                 }
@@ -1357,6 +1436,7 @@ impl Frame {
         r.t = px(a.top() + a.suggestions.height());
         self.web.layout(a, r, activate && !a.service_overlay());
         self.service.sync(service_window, &self.ed);
+        self.utility_layer.sync(utility_window);
 
         if activate && (a.home() || a.page.is_some()) {
             if regions[1].is_some() {
@@ -1502,7 +1582,7 @@ impl Frame {
                     }
                 }
             }
-            Target::Navigate | Target::Search => {}
+            Target::Navigate | Target::Shortcut | Target::Search => {}
         }
         if !web(&url) { return (false, false); }
         if place == SuggestWhere::Current {
@@ -1538,13 +1618,13 @@ impl Frame {
         if !a.tab().live && !a.tab().crashed && web(&a.tab().link.url) {
             self.go(a, a.tab().link.url.clone());
             if !a.tab().live {
-                a.add(Link::new("Новая вкладка", ""), true)
+                a.add_active(Link::new("Новая вкладка", ""), true)
             }
         }
     }
     unsafe fn wake_layout(&mut self, a: &mut App) {
         self.wake(a);
-        let Some(ids) = a.split.filter(|pair| pair.contains(&a.tab().id)) else {
+        let Some(ids) = a.compatible_split().filter(|pair| pair.contains(&a.tab().id)) else {
             return;
         };
         let other = if ids[0] == a.tab().id { ids[1] } else { ids[0] };
@@ -1759,24 +1839,24 @@ impl Frame {
             (
                 7,
                 "Переместить влево",
-                i > 0 && a.tabs[i - 1].pinned == tab.pinned,
+                a.visible_neighbor(i, -1).is_some_and(|j| a.tabs[j].pinned == tab.pinned),
             ),
             (
                 8,
                 "Переместить вправо",
-                a.tabs.get(i + 1).is_some_and(|v| v.pinned == tab.pinned),
+                a.visible_neighbor(i, 1).is_some_and(|j| a.tabs[j].pinned == tab.pinned),
             ),
             (-1, "", false),
             (9, "Закрыть вкладку", true),
             (
                 10,
                 "Закрыть остальные",
-                a.tabs.iter().any(|t| t.id != id && !t.pinned),
+                a.group_indices(tab.group).any(|j| j != i && !a.tabs[j].pinned),
             ),
             (
                 11,
                 "Закрыть вкладки справа",
-                a.tabs.iter().skip(i + 1).any(|t| !t.pinned),
+                a.group_indices(tab.group).any(|j| j > i && !a.tabs[j].pinned),
             ),
             (12, "Вернуть вкладку\tCtrl+Shift+T", !a.closed.is_empty()),
             (14, "Закрыть дубликаты…", a.has_duplicates(id)),
@@ -1785,6 +1865,20 @@ impl Frame {
             entry.enabled = enabled;
             rows.push(entry);
         }
+        let group_ids: Vec<_> = a.group_rows().into_iter()
+            .filter(|(group, _, _)| Some(*group) != tab.group)
+            .map(|(group, _, _)| group).collect();
+        let mut groups = Entry::new("Группа вкладок", -1);
+        groups.children.push(Entry::new("Создать группу…", 16));
+        if tab.group.is_some() {
+            groups.children.push(Entry::new("Убрать вкладку из группы", 17));
+        }
+        for (pos, group) in group_ids.iter().enumerate() {
+            if let Some(n) = a.group_name(*group) {
+                groups.children.push(Entry::new(&format!("Переместить: {n}"), 100 + pos as i32));
+            }
+        }
+        rows.insert(1, groups);
         let mut pt = Point::default();
         GetCursorPos(&mut pt);
         match popup::tree(self.h, &rows, pt) {
@@ -1796,10 +1890,12 @@ impl Frame {
                 };
                 let zoom = tab.zoom;
                 let muted = tab.muted;
+                let group = tab.group;
                 a.open_child(id, link, true);
                 if k == 1 {
                     a.tabs[a.at].zoom = zoom;
                     a.tabs[a.at].muted = muted;
+                    a.tabs[a.at].group = group;
                 }
                 let dest = (i + 1).max(a.tabs.iter().take_while(|t| t.pinned).count());
                 a.move_tab(a.at, dest);
@@ -1838,8 +1934,7 @@ impl Frame {
             } else {
                 Some(i)
             }))),
-            7 => a.move_tab(i, i.saturating_sub(1)),
-            8 => a.move_tab(i, i + 1),
+            k @ (7 | 8) => if let Some(j) = a.visible_neighbor(i, if k == 7 { -1 } else { 1 }) { a.move_tab(i, j); },
             9 => signal(Event::Key(Act::Close(i))),
             15 => {
                 let ok = guide::selected(a,id).filter(|url| {
@@ -1858,6 +1953,12 @@ impl Frame {
                 };
                 a.note(msg);
                 return false;
+            }
+            16 => return self.name_new_group(a, id),
+            17 => return a.move_to_group(id, None).is_ok(),
+            n if n >= 100 => {
+                return group_ids.get((n - 100) as usize)
+                    .is_some_and(|group| a.move_to_group(id, Some(*group)).is_ok());
             }
             14 => {
                 self.review_duplicates(a,id);
@@ -1977,114 +2078,230 @@ impl Frame {
             _ => {}
         }
     }
+    fn name_new_group(&self, a: &mut App, tab: usize) -> bool {
+        let initial = a.group_default_name();
+        let Some(name) = (unsafe { group_native::prompt(self.h, "Создать группу", &initial) }) else { return false; };
+        match a.create_group(tab, &name) {
+            Ok(_) => true,
+            Err(msg) => { a.note(msg); false }
+        }
+    }
+    unsafe fn groups_menu(&mut self, a: &App) {
+        popup::sync_theme(a);
+        let anchor = self.chrome_anchor(Act::GroupsMenu).unwrap_or_else(|| {
+            let mut at = Point { x: px(30), y: px(a.top().max(32)) };
+            ClientToScreen(self.h, &mut at);
+            Rect { l: at.x, t: at.y - px(28), r: at.x + px(34), b: at.y }
+        });
+        if let Some(act) = popup::shield_deck(self.h, &tab_groups::chooser(a), anchor) {
+            signal(Event::Key(act));
+        }
+    }
+    fn launch_workspace_window(&self, id: u64) -> Result<(), &'static str> {
+        let exe = std::env::current_exe().map_err(|_| "Не удалось найти NOIVARD")?;
+        guide_native::child_command(&exe).arg(workspace_window::argument(id)).spawn()
+            .map(|_| ()).map_err(|_| "Не удалось запустить отдельное окно")
+    }
+    unsafe fn chrome_anchor(&self, needle: Act) -> Option<Rect> {
+        let [x, y, w, h] = SCENE.with(|s| s.borrow().as_ref()?.hits.iter()
+            .find_map(|(r, action)| (*action == needle).then_some(*r)))?;
+        let mut top = Point { x: px(x), y: px(y) };
+        let mut bottom = Point { x: px(x + w), y: px(y + h) };
+        ClientToScreen(self.h, &mut top);
+        ClientToScreen(self.h, &mut bottom);
+        Some(Rect { l: top.x, t: top.y, r: bottom.x, b: bottom.y })
+    }
+    unsafe fn shield_peek(&self, a: &App) {
+        popup::sync_theme(a);
+        let Some(anchor) = self.chrome_anchor(Act::Do(26)) else { return; };
+        let t = a.tab();
+        let view = if a.page.is_none() && t.live && !t.busy && self.web.shield_source_matches(t.id, &t.link.url) {
+            privacy::site(&t.link.url).and_then(|site| {
+                shield_peek::view(a, web::paused(t.id, &site), web::blocked(t.id))
+            })
+        } else { None };
+        let report = if view.is_some() { web::report(t.id) } else { vec![] };
+        let controls = if view.is_some() {
+            site_controls::Scope::current(a).and_then(|scope| {
+                let stamp = web::page_document_stamp(&scope.page)?;
+                let permits = self.web.site_capabilities(&scope, stamp)?;
+                Some((scope, stamp, permits))
+            })
+        } else { None };
+        let rows = shield_peek::rows(a, view.as_ref(), &report,
+            controls.as_ref().map(|(scope, _, permits)| (scope, *permits)));
+
+        match popup::site_deck(self.h, &rows, anchor) {
+            Some(Act::SitePermissionStatus) => {
+                if let Some((scope, stamp, true)) = controls { signal(Event::SitePermissionQuery(scope, stamp)); }
+            }
+            Some(Act::SiteControl(cmd)) => {
+                if let Some((scope, stamp, _)) = controls { signal(Event::SiteControlChoice(scope, stamp, cmd)); }
+            }
+            Some(act @ (Act::PauseShield | Act::ToggleShield | Act::CopyClean | Act::CopyAddress)) => {
+                if let Some(view) = view { signal(Event::ShieldPeekAction(view, act)); }
+            }
+            Some(act @ Act::Panel(PRIV | RULES)) => signal(Event::Key(act)),
+            _ => {}
+        }
+    }
+    unsafe fn site_saved_permissions(
+        &mut self, a: &mut App, scope: site_controls::Scope, stamp: (u64, u64),
+        states: Option<site_controls::PermissionStates>,
+    ) {
+        if GetForegroundWindow() != self.h || !scope.matches(a)
+            || self.web.site_capabilities(&scope, stamp) != Some(true) { return; }
+        let Some(at) = self.chrome_anchor(Act::Do(26)) else { return; };
+        popup::sync_theme(a);
+        let states = states.unwrap_or_else(site_controls::PermissionStates::unavailable);
+        match popup::site_deck(self.h, &states.rows(a, &scope), at) {
+            Some(Act::SiteControl(cmd)) => signal(Event::SiteControlChoice(scope, stamp, cmd)),
+            Some(Act::ShieldBack) if scope.matches(a) && self.web.page_document_matches(&scope.page, stamp)
+                && GetForegroundWindow() == self.h => self.shield_peek(a),
+            _ => {}
+        }
+    }
+    unsafe fn run_site_control(
+        &mut self, a: &mut App, scope: site_controls::Scope, stamp: (u64, u64),
+        cmd: site_controls::Command,
+    ) {
+        use site_controls::Command;
+        if self.site_pending.is_some() {
+            a.note("Дождитесь ответа WebView2 на текущее действие");
+            return;
+        }
+        let supported = |support: Option<bool>| match cmd {
+            Command::ClearStorage => support.is_some(),
+            Command::Permission(..) => support == Some(true),
+        };
+        if GetForegroundWindow() != self.h || !scope.matches(a)
+            || !supported(self.web.site_capabilities(&scope, stamp)) {
+            a.note("Страница изменилась или действие недоступно в WebView2");
+            return;
+        }
+        if !confirm(self.h, &scope.confirmation(cmd)) { return; }
+        // The modal confirmation pumps messages. Native navigation may have
+        // advanced, or a queued focus/selection event may be about to swap tabs.
+        let queued = QUEUE.with(|q| q.borrow().iter().any(|e| match e {
+            Event::Key(Act::Tab(_) | Act::ViewTab(_) | Act::GroupView(_) | Act::Close(_) | Act::New
+                | Act::Panel(_) | Act::FinderOpen(_) | Act::Exit | Act::ExitAll) => true,
+            Event::Open(_, select, _) => *select,
+            Event::PaneFocus(id) => *id != scope.page.tab,
+            Event::Busy(id, true) => *id == scope.page.tab,
+            Event::Crashed(id, all) => *all || *id == scope.page.tab,
+            Event::Update(id, link, _, _) => *id == scope.page.tab && link.url != scope.page.url,
+            _ => false,
+        }));
+        if queued || GetForegroundWindow() != self.h || !scope.matches(a)
+            || !self.web.page_document_matches(&scope.page, stamp) {
+            a.note("Страница изменилась. Действие отменено");
+            return;
+        }
+        self.site_sequence = self.site_sequence.saturating_add(1);
+        let tag = self.site_sequence;
+        if self.web.site_control(&scope, stamp, cmd, tag) {
+            self.site_pending = Some(site_controls::Pending { scope, command: cmd, tag, since: Instant::now() });
+            a.note("Ожидаем подтверждение WebView2");
+        } else {
+            a.note("WebView2 не принял действие для этого адреса");
+        }
+    }
+    unsafe fn tab_history_menu(&mut self, a: &mut App, direction: tab_history::Direction) {
+        let Some(target) = tab_history::Target::current(a, direction) else { return; };
+        if GetForegroundWindow() != self.h || self.chrome_anchor(direction.act()).is_none() { return; }
+        let Some(stamp) = self.web.tab_history_stamp(&target) else { return; };
+        self.history_seq = self.history_seq.saturating_add(1);
+        let tag = self.history_seq;
+        if self.web.tab_history_call(&target, stamp, tag, None) {
+            self.tab_history = Some(PendingTabHistory { target, stamp, tag, validate: None });
+        } else {
+            a.note("История вкладки недоступна в этой версии WebView2");
+        }
+    }
+    unsafe fn tab_history_reply(&mut self, a: &mut App, tag: u64, raw: Option<String>) {
+        if !self.tab_history.as_ref().is_some_and(|p| p.tag == tag) { return; }
+        let Some(PendingTabHistory { target, stamp, validate, .. }) = self.tab_history.take() else { return; };
+        if GetForegroundWindow() != self.h || !target.valid(a) || self.web.tab_history_stamp(&target) != Some(stamp) { return; }
+        let Some(snapshot) = raw.as_deref().and_then(|json| tab_history::Snapshot::parse(json, &target)) else {
+            a.note("История вкладки недоступна в этой версии WebView2");
+            return;
+        };
+        if let Some((initial, id)) = validate {
+            if initial.still_offers(&snapshot, id) {
+                if !self.web.tab_history_call(&target, stamp, 0, Some(id)) {
+                    a.note("Не удалось вернуться к странице из истории");
+                }
+            } else {
+                a.note("История вкладки изменилась");
+            }
+            return;
+        }
+        if !snapshot.has_entries() { return; }
+        let Some(at) = self.chrome_anchor(target.direction.act()) else { return; };
+        popup::sync_theme(a);
+        let Some(Act::HistoryEntry(id)) = popup::shield_deck(self.h, &snapshot.menu(target.direction), at)
+            else { return; };
+        if GetForegroundWindow() != self.h || !target.valid(a) || self.web.tab_history_stamp(&target) != Some(stamp) { return; }
+        self.history_seq = self.history_seq.saturating_add(1);
+        let tag = self.history_seq;
+        if self.web.tab_history_call(&target, stamp, tag, None) {
+            self.tab_history = Some(PendingTabHistory { target, stamp, tag, validate: Some((snapshot, id)) });
+        }
+    }
+    unsafe fn page_tools(&self, a: &App) {
+        popup::sync_theme(a);
+        let Some(target) = page_menu::Target::current(a) else { return; };
+        if !self.web.duplicate_source_matches(target.tab, &target.url) { return; }
+        let Some(anchor) = self.chrome_anchor(Act::Do(46)) else { return; };
+        let stamp = web::page_document_stamp(&target).filter(|&s| self.web.page_document_matches(&target, s));
+        if let Some(act) = popup::browser_deck(self.h, &page_menu::rows(a, stamp.is_some()), anchor) {
+            signal(Event::PageToolsChoice(target, stamp, act));
+        }
+    }
+    unsafe fn library_menu(&mut self, a: &App) {
+        popup::sync_theme(a);
+        let choices = workspace_window::utilities(a.private);
+        let entries: Vec<_> = choices.iter().enumerate()
+            .map(|(i, (label, _))| popup::Entry::new(label, i as i32)).collect();
+        let anchor = SCENE.with(|s| {
+            s.borrow().as_ref()?.hits.iter().find_map(|(r, act)| (*act == Act::LibraryMenu).then_some(*r))
+        });
+        let mut rc = Rect::default();
+        GetClientRect(self.h, &mut rc);
+        let overlay = a.utility_overlay(dp(rc.r), dp(rc.b)).map_or(0, |r| r[2]);
+        let rail = a.utility_rail(dp(rc.r)).max(overlay);
+        let mut at = anchor.map_or(
+            Point { x: rc.r - px(320), y: px(a.top()) },
+            |[x, y, w, h]| if x + w <= rail {
+                Point { x: px(rail + 6), y: px(y) }
+            } else {
+                Point { x: px(x + w - 290), y: px(y + h + 5) }
+            },
+        );
+        ClientToScreen(self.h, &mut at);
+        if let Some((_, act)) = choices.get(popup::tree(self.h, &entries, at) as usize) {
+            signal(Event::Key(*act));
+        }
+    }
     unsafe fn browser_menu(&mut self, a: &mut App) {
         popup::sync_theme(a);
-        let zoom = format!("Масштаб  {}%\tCtrl+0", a.tab().zoom);
-        let opts = [
-            ("Новая вкладка\tCtrl+T", Act::New),
-            ("Новое окно\tCtrl+N", Act::Do(1)),
-            ("Приватное окно\tCtrl+Shift+N", Act::Do(2)),
-            ("Вернуть вкладку\tCtrl+Shift+T", Act::Do(3)),
-            ("", Act::Do(99)),
-            ("Две страницы рядом\tF8", Act::Split(None)),
-            ("Вертикальные вкладки\tF9", Act::Set(VERTICAL)),
-            ("Сохранить набор вкладок\tCtrl+Shift+D", Act::SaveSet),
-            ("Наборы вкладок", Act::Panel(SETS)),
-            ("Поиск по вкладкам\tCtrl+Shift+A", Act::Panel(TABS)),
-            ("Читать позже\tCtrl+Shift+L", Act::SaveArticle),
-            ("Список чтения", Act::Panel(READING)),
-            ("Копировать ссылку без меток\tCtrl+Shift+C", Act::CopyClean),
-            ("История\tCtrl+H", Act::Panel(HIST)),
-            ("Загрузки\tCtrl+J", Act::Do(6)),
-            ("Закладки\tCtrl+B", Act::Panel(BOOK)),
-            (
-                if a.prefs.v[10] == 0 {
-                    "Показать панель закладок\tCtrl+Shift+B"
-                } else {
-                    "Скрыть панель закладок\tCtrl+Shift+B"
-                },
-                Act::Set(10),
-            ),
-            ("", Act::Do(99)),
-            (zoom.as_str(), Act::Do(23)),
-            ("Увеличить\tCtrl++", Act::Do(24)),
-            ("Уменьшить\tCtrl+−", Act::Do(25)),
-            ("Полный экран\tF11", Act::Do(5)),
-            ("Печать\tCtrl+P", Act::Do(4)),
-            ("Снимок страницы\tCtrl+Shift+S", Act::Do(7)),
-            ("", Act::Do(99)),
-            ("Расширения", Act::Panel(EXTENSIONS)),
-            (
-                if !a.game_mode_available() {
-                    "Режим для игр\tНедоступен"
-                } else if a.game_mode_active() {
-                    "Режим для игр\tВкл."
-                } else {
-                    "Режим для игр\tВыкл."
-                },
-                Act::Do(43),
-            ),
-            ("Настройки\tCtrl+,", Act::Panel(GENERAL)),
-            ("Производительность", Act::Panel(SMART)),
-            ("О NOIVARD и обновления", Act::Panel(ABOUT)),
-            ("Выход", Act::Exit),
-            ("Поиск по открытым страницам	Ctrl+Shift+F", Act::Do(44)),
-        ];
-        use popup::Entry;
-        let row = |i: usize| {
-            let mut entry = Entry::new(opts[i].0, i as i32);
-            if opts[i].1 == Act::Do(43) {
-                entry.enabled = a.game_mode_available();
-                entry.checked = a.game_mode_active();
-                entry.name = "browser:game-mode".into();
-            } else if opts[i].1 == Act::Do(44) {
-                entry.enabled = !a.private;
-            }
-            entry
+        let rows = crate::browser_menu::rows(a);
+        let mut r = Rect::default();
+        GetClientRect(self.h, &mut r);
+        let hit = SCENE.with(|s| s.borrow().as_ref()
+            .and_then(|s| s.hits.iter().find_map(|(r, op)| (*op == Act::Do(21)).then_some(*r))));
+        let button = if let Some([x, y, w, h]) = hit {
+            let mut at = Point { x: px(x), y: px(y) };
+            ClientToScreen(self.h, &mut at);
+            Rect { l: at.x, t: at.y, r: at.x + px(w), b: at.y + px(h) }
+        } else {
+            // Alt+F remains available without painted chrome, e.g. F11.
+            let mut at = Point { x: r.r - px(14), y: px(6) };
+            ClientToScreen(self.h, &mut at);
+            Rect { l: at.x - px(28), t: at.y, r: at.x, b: at.y + px(28) }
         };
-        let group = |label: &str, ids: &[usize]| {
-            let mut parent = Entry::new(label, -1);
-            parent.children = ids.iter().map(|&i| row(i)).collect();
-            parent
-        };
-        let find_row = opts.iter().position(|(_, act)| *act == Act::Do(44)).unwrap();
-        let mut entries = vec![
-            row(0),
-            row(1),
-            row(2),
-            row(3),
-            row(4),
-            group("Вкладки и наборы", &[9, find_row, 5, 6, 7, 8]),
-            row(13),
-            row(14),
-            row(15),
-            row(11),
-            row(4),
-            group(&format!("Масштаб   {}%", a.tab().zoom), &[18, 19, 20, 21]),
-            group("Действия со страницей", &[10, 12, 16, 22, 23]),
-            row(4),
-        ];
-        // Exit is the last root item. The Find command is already in the
-        // tabs submenu; it must not appear a second time in this service tail.
-        let exit_row = opts.iter().position(|(_, act)| *act == Act::Exit).unwrap();
-        entries.extend((25..=exit_row).filter(|&i| i != find_row).map(row));
-        debug_assert_eq!(entries.last().map(|v| v.command), Some(exit_row as i32));
-        debug_assert!(entries.iter().all(|v| v.command != find_row as i32));
-        debug_assert_eq!(
-            entries.iter().flat_map(|v| &v.children).filter(|v| v.command == find_row as i32).count(),
-            1
-        );
-        entries[3].enabled = !a.closed.is_empty();
-        let mut rect = Rect::default();
-        GetClientRect(self.h, &mut rect);
-        let mut at = Point {
-            x: rect.r - px(15),
-            y: px(a.top() - 4 - if a.prefs.v[10] > 0 { 30 } else { 0 }),
-        };
-        ClientToScreen(self.h, &mut at);
-        let choice = popup::tree(self.h, &entries, at);
-        if let Some((_, act)) = opts.get(choice as usize) {
-            signal(Event::Key(*act))
+        if let Some(act) = popup::browser_deck(self.h, &rows, button) {
+            signal(Event::Key(act));
         }
     }
     unsafe fn op(&mut self, a: &mut App, k: usize) {
@@ -2194,6 +2411,10 @@ impl Frame {
             }
             12 => self.unload(a, true),
             44 => self.find_window(a, page_find_native::Command::Open),
+            45 => if let Some(t) = page_menu::Target::current(a) {
+                self.find_window(a, page_find_native::Command::OpenCurrent(t.tab, t.url));
+            },
+            46 => self.page_tools(a),
             43 => {
                 if !a.game_mode_available() {
                     a.note("Режим для игр доступен только в обычном окне");
@@ -2314,13 +2535,7 @@ impl Frame {
                     a.note("Настройки сброшены")
                 }
             }
-            26 => {
-                if a.page == Some(SHIELD) {
-                    signal(Event::Key(Act::Dismiss))
-                } else {
-                    a.open_panel(SHIELD)
-                }
-            }
+            26 => self.shield_peek(a),
             32 => a.open_panel(RULES),
             34 => {
                 self.action(a, Act::SwitchEngine);
@@ -2553,9 +2768,11 @@ impl Frame {
                 Act::New
                     | Act::Close(_)
                     | Act::Do(6 | 26 | 32)
+                    | Act::LibraryMenu
+                    | Act::GroupsMenu
                     | Act::Panel(_)
                     | Act::Home
-                    | Act::Tab(_)
+                    | Act::Tab(_) | Act::ViewTab(_) | Act::GroupView(_)
                     | Act::Split(_)
                     | Act::Set(VERTICAL)
             )
@@ -2573,7 +2790,8 @@ impl Frame {
             | Act::Article(_)
             | Act::SaveSet
             | Act::RemoveSet(_)
-            | Act::RestoreSet(_) => self.library_action(a, act),
+            | Act::RestoreSet(_)
+            | Act::RestoreSetWindow(_) => self.library_action(a, act),
             Act::PauseShield
             | Act::UpdateShield
             | Act::ToggleShield
@@ -2593,10 +2811,14 @@ impl Frame {
             }
             Act::RailScroll(d) => a.rail_start = a.rail_start.saturating_add_signed(d as isize),
             Act::Divider => (),
-            Act::AddressFocus => focus(self.ed[0]),
+            Act::AddressFocus => {
+                focus(self.ed[0]);
+                signal(Event::AddressQuick);
+            }
             Act::ClearAddress => {
                 set(self.ed[0], "");
                 focus(self.ed[0]);
+                signal(Event::AddressQuick);
             }
             Act::FinderFilter => {
                 self.stop_scroll();
@@ -2615,7 +2837,7 @@ impl Frame {
             }
             Act::Move(d) => {
                 let at = a.at;
-                a.move_tab(at, at.saturating_add_signed(d as isize));
+                if let Some(to) = a.visible_neighbor(at, d) { a.move_tab(at, to); }
             }
             Act::SwitchEngine => {
                 let k = choose(h, &ENGINES, Some((usize::MAX, a.prefs.v[0])));
@@ -2624,6 +2846,20 @@ impl Frame {
                 }
             }
             Act::Transfer(id, cmd) => self.transfer(a, id, cmd),
+            Act::ExitAll => {
+                if a.ordinary.is_none() { return true; }
+                if !self.transfers.is_empty() || a.downloads.iter().any(|d| d.active()) {
+                    a.note("Дождись завершения загрузок перед выходом из всех окон");
+                    return true;
+                }
+                if !confirm(h, "Сохранить вкладки и закрыть все обычные окна? Приватные окна останутся открытыми. Несохранённый текст на сайтах не восстановится.") {
+                    return true;
+                }
+                match restart::quit_all(h, a) {
+                    Ok(()) => return false,
+                    Err(s) => a.note(s),
+                }
+            }
             Act::Exit => {
                 if a.updating && !confirm(h, "При выходе обновление отменится. Закрыть окно?")
                 {
@@ -2652,18 +2888,21 @@ impl Frame {
                 ShowWindow(h, if IsZoomed(h) != 0 { 9 } else { 3 });
             }
             Act::Tab(i) => {
-                let n = a.tabs.len();
-                a.select(if i == usize::MAX {
-                    (a.at + 1) % n
-                } else if i == usize::MAX - 1 {
-                    (a.at + n - 1) % n
+                if i >= usize::MAX - 2 {
+                    if let Some(to) = a.visible_tab(i) { a.select(to); }
                 } else {
-                    i.min(n - 1)
-                });
+                    a.select(i);
+                }
                 self.wake_layout(a)
             }
+            Act::ViewTab(i) => {
+                if let Some(to) = a.visible_tab(i) {
+                    a.select(to);
+                    self.wake_layout(a);
+                }
+            }
             Act::New => {
-                a.add(Link::new("Новая вкладка", ""), true);
+                a.add_active(Link::new("Новая вкладка", ""), true);
                 set(self.ed[1], "")
             }
             Act::Close(i) => {
@@ -2698,6 +2937,10 @@ impl Frame {
                     a.mark_explicit_tab_close();
                 }
             }
+            Act::Back | Act::Forward if a.service_travel(act == Act::Forward) => {
+                self.field_mode = 1000;
+            }
+            Act::Forward if a.page.is_some() => {}
             Act::Dismiss | Act::Back if a.page == Some(ADD) && a.from == Some(BOOK) => {
                 a.open_panel(BOOK)
             }
@@ -2705,7 +2948,13 @@ impl Frame {
                 if a.service_overlay() || a.page == Some(ADD) {
                     a.reset_surface();
                 } else if service_page(&a.tab().link.url).is_some() {
-                    return self.action(a, Act::Close(a.at));
+                    let origin = if act == Act::Back { a.tab().invoker } else { None };
+                    let keep_running = self.action(a, Act::Close(a.at));
+                    if let Some(i) = origin.and_then(|id| a.tabs.iter().position(|t| t.id == id)) {
+                        a.select(i);
+                        self.wake(a);
+                    }
+                    return keep_running;
                 } else {
                     a.reset_surface();
                 }
@@ -2719,11 +2968,26 @@ impl Frame {
                     self.field_mode = 1000
                 }
             }
+            Act::LibraryMenu => self.library_menu(a),
+            Act::UtilityRailMode(mode) => a.set_utility_mode(mode),
+            Act::HistoryEntry(_) | Act::PinToTableau | Act::SiteControl(_) | Act::SitePermissionStatus
+            | Act::ShieldBack | Act::ShieldClose => (),
+            Act::GroupsMenu => self.groups_menu(a),
+            Act::GroupView(group) => if a.switch_group(group) { self.wake_layout(a); },
+            Act::GroupCreate(id) => { self.name_new_group(a, id); }
+            Act::GroupRename(id) => {
+                if let Some(initial) = a.group_name(id) {
+                    if let Some(name) = group_native::prompt(self.h, "Переименовать группу", initial) {
+                        if let Err(msg) = a.rename_group(id, &name) { a.note(msg); }
+                    }
+                }
+            }
+            Act::GroupDisband(id) => if a.disband_group(id) { self.wake_layout(a); },
             Act::Home => {
                 if a.prefs.v[4] == 1 {
                     self.go(a, a.prefs.home.clone())
                 } else if !a.home() {
-                    a.add(Link::new("Новая вкладка", ""), true)
+                    a.add_active(Link::new("Новая вкладка", ""), true)
                 }
             }
             Act::Reload if a.tab().crashed => self.op(a, 29),
@@ -2750,7 +3014,7 @@ impl Frame {
                 a.customize = !a.customize;
             }
             Act::Style(i, v) => {
-                a.prefs.v[i] = v;
+                if i == UTILITY_RAIL { a.set_utility_mode(v); } else { a.prefs.v[i] = v; }
                 if i == 6 {
                     a.prefs.wallpaper.clear();
                 }
@@ -2970,7 +3234,9 @@ impl Frame {
         let scene = render(a, dp(r.r), dp(r.b));
         a.scroll = offset.min(scene.maxscroll);
         self.tips.sync(a, &scene);
+        let utility_window = scene.utility_window;
         SCENE.with(|s| s.replace(Some(scene)));
+        self.utility_layer.sync(utility_window);
         self.service.repaint();
         InvalidateRect(self.h, std::ptr::null(), 0);
     }
@@ -2986,6 +3252,10 @@ impl Frame {
                 }
                 continue;
             };
+            if matches!(e, Event::Click(..) | Event::Key(_) | Event::Enter(_) | Event::Esc | Event::Resize | Event::PaneFocus(_)) {
+                self.tab_history = None;
+                self.site_permission_read = None;
+            }
             let mut focus = false;
             let mut save = false;
             if matches!(
@@ -3072,6 +3342,11 @@ impl Frame {
                     }
                     continue;
                 }
+                Event::PrepareQuit(owner, pid) => {
+                    if self.transfers.is_empty() && self.package.is_none()
+                        && restart::quit_peer(self.h, a, owner, pid) { break; }
+                    continue;
+                }
                 Event::PrepareRestart(owner, pid) => {
                     if self.transfers.is_empty()
                         && self.package.is_none()
@@ -3085,10 +3360,106 @@ impl Frame {
                     self.animate(a);
                     continue;
                 }
+                Event::UtilityPoll => {
+                    self.poll_utility(a);
+                    continue;
+                }
+                Event::TabHistoryReply(tag, json) => {
+                    self.tab_history_reply(a, tag, json);
+                }
                 Event::NavState(id, back, fwd) => {
                     if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id && t.live) {
                         t.can_back = back;
                         t.can_forward = fwd;
+                    }
+                }
+                Event::SitePermissionQuery(scope, stamp) => {
+                    if GetForegroundWindow() == self.h && scope.matches(a)
+                        && self.web.site_capabilities(&scope, stamp) == Some(true) {
+                        self.site_sequence = self.site_sequence.saturating_add(1);
+                        let tag = self.site_sequence;
+                        if self.web.read_site_permissions(&scope, stamp, tag) {
+                            self.site_permission_read = Some(SitePermissionRead { scope, stamp, tag, since: Instant::now() });
+                        } else {
+                            self.site_saved_permissions(a, scope, stamp, None);
+                        }
+                    }
+                }
+                Event::SitePermissionReply(tag, states) => {
+                    if !self.site_permission_read.as_ref().is_some_and(|req| req.tag == tag) { continue; }
+                    let Some(read) = self.site_permission_read.take() else { continue; };
+                    self.site_saved_permissions(a, read.scope, read.stamp, states);
+                }
+                Event::SiteControlChoice(scope, stamp, cmd) => {
+                    self.run_site_control(a, scope, stamp, cmd);
+                }
+                Event::SiteControlDone(tag, ok) => {
+                    let result = self.site_pending.as_ref().and_then(|p| p.result(tag, ok));
+                    if let Some(result) = result {
+                        self.site_pending = None;
+                        a.note(&result);
+                    } else {
+                        continue;
+                    }
+                }
+                Event::ShieldPeekAction(view, act) => {
+                    let paused = web::paused(a.tab().id, &view.site);
+                    let valid = if act == Act::PauseShield { view.can_apply_pause(a, paused) }
+                        else { view.matches(a, paused) };
+                    if valid && self.web.shield_source_matches(a.tab().id, &a.tab().link.url) {
+                        self.protection(a, act);
+                        save = act == Act::ToggleShield && !a.private;
+                    } else {
+                        a.note("Страница или защита уже изменилась; откройте щит заново");
+                    }
+                }
+                Event::OpenDomainRoot(target, stamp) => {
+                    let still_painted = SCENE.with(|sc| sc.borrow().as_ref().and_then(|s| s.address_readout.as_ref())
+                        .and_then(|r| r.domain_target.as_ref()).is_some_and(|t| t == &target));
+                    if GetForegroundWindow() == self.h && GetFocus() != self.ed[0] && !composing(self.ed[0])
+                        && still_painted && target.matches(a)
+                        && self.web.page_document_matches(&target.page, stamp) {
+                        self.go(a, target.root);
+                        focus = true;
+                        save = true;
+                    }
+                }
+                Event::PageToolsChoice(target, stamp, act) => {
+                    if !target.matches(a) || !self.web.duplicate_source_matches(target.tab, &target.url) {
+                        a.note("Страница изменилась; откройте меню заново");
+                    } else {
+                        match act {
+                            Act::PinToTableau => {
+                                if !stamp.is_some_and(|s| self.web.page_document_matches(&target, s)) {
+                                    a.note("Страница изменилась; откройте меню заново");
+                                } else {
+                                    let result = a.pin_page_to_tableau(&target);
+                                    a.note(result.err().unwrap_or("Страница добавлена на Табло"));
+                                }
+                            }
+                            Act::Do(n @ 23..=25) => {
+                                let zoom = if n == 23 { ZOOMS[a.prefs.v[19]] } else {
+                                    (a.tab().zoom + if n == 24 { 10 } else { -10 }).clamp(30, 400)
+                                };
+                                a.tabs[a.at].zoom = zoom;
+                                a.note(&format!("Масштаб: {zoom}%"));
+                                save = !a.private;
+                            }
+                            Act::Do(4) => {
+                                if !self.web.action(target.tab, 114) { a.note("Печать недоступна"); }
+                            }
+                            Act::Do(7) => if let Some(path) = dialog(self.h, true, "Page.png", "png") {
+                                if !target.matches(a) || !self.web.duplicate_source_matches(target.tab, &target.url) {
+                                    a.note("Страница изменилась, снимок не сохранён");
+                                } else if !self.web.capture(target.tab, &path) {
+                                    a.note("Не удалось сохранить снимок");
+                                }
+                            },
+                            _ => {
+                                self.action(a, act);
+                                save = act == Act::Star && !a.private;
+                            }
+                        }
                     }
                 }
                 Event::TabStripMenu => {
@@ -3372,8 +3743,12 @@ impl Frame {
                     }
                     focus = !background_close && !matches!(
                         act,
-                        Act::Do(6 | 16 | 40..=44)
+                        Act::Do(6 | 16 | 21 | 26 | 40..=46)
                             | Act::AddressFocus
+                            | Act::LibraryMenu
+                            | Act::UtilityRailMode(_)
+                            | Act::GroupsMenu
+                            | Act::RestoreSetWindow(_)
                             | Act::FinderMute(_)
                             | Act::FinderFilter
                             | Act::ClearAddress
@@ -3400,6 +3775,9 @@ impl Frame {
                         && !matches!(
                             act,
                             Act::AddressFocus
+                                | Act::LibraryMenu
+                                | Act::GroupsMenu
+                                | Act::RestoreSetWindow(_)
                                 | Act::Do(43 | 44)
                                 | Act::ClearAddress
                                 | Act::FinderFilter
@@ -3415,10 +3793,10 @@ impl Frame {
                                 | Act::CopyClean
                                 | Act::CopyAddress
                                 | Act::Collapse
-                                | Act::Do(6 | 16 | 40..=42)
+                                | Act::Do(6 | 16 | 21 | 26 | 40..=42 | 45..=46)
                                 | Act::Min
                                 | Act::Max
-                                | Act::Exit
+                                | Act::Exit | Act::ExitAll
                         );
                 }
                 Event::Release(pos) => {
@@ -3496,7 +3874,7 @@ impl Frame {
                         // can otherwise send the same drag back and forth.
                         let mut rect = Rect::default();
                         GetClientRect(self.h, &mut rect);
-                        let dest = if a.rail(dp(rect.r)) == 0 {
+                        let dest = if a.vertical_rail(dp(rect.r)) == 0 {
                             ui::chrome::tabs(a, dp(rect.r), dp(rect.b))
                                 .into_iter()
                                 .find_map(|(i, r)| inside(r, x, y).then_some(i))
@@ -3676,7 +4054,7 @@ impl Frame {
                         let mut rc = Rect::default();
                         GetCursorPos(&mut pt);
                         GetWindowRect(self.h, &mut rc);
-                        if dp(pt.x - rc.l) < a.rail(dp(rc.r - rc.l)) && dp(pt.y - rc.t) > a.top() {
+                        if dp(pt.x - rc.l) < a.vertical_rail(dp(rc.r - rc.l)) && dp(pt.y - rc.t) > a.top() {
                             signal(Event::Key(Act::RailScroll(d * 2)));
                         } else if dp(pt.y - rc.t) < chrome::metrics(a).strip {
                             signal(Event::Key(Act::Tab(if d < 0 {
@@ -3788,21 +4166,10 @@ impl Frame {
                                 save = self.tab_menu(a, i);
                             }
                             Act::Panel(READING) => signal(Event::Key(Act::SaveArticle)),
-                            Act::Do(26) => {
-                                match menu(
-                                    self.h,
-                                    &[
-                                        "Копировать ссылку без меток",
-                                        "Копировать исходную ссылку",
-                                        "Свой фильтр",
-                                    ],
-                                ) {
-                                    0 => signal(Event::Key(Act::CopyClean)),
-                                    1 => signal(Event::Key(Act::CopyAddress)),
-                                    2 => signal(Event::Key(Act::Panel(RULES))),
-                                    _ => {}
-                                }
-                            }
+                            Act::Back if m == 0x204 => self.tab_history_menu(a, tab_history::Direction::Back),
+                            Act::Forward if m == 0x204 => self.tab_history_menu(a, tab_history::Direction::Forward),
+                            Act::Do(26) => self.shield_peek(a),
+                            Act::Do(46) => self.page_tools(a),
                             Act::Open(p, i) => {
                                 let selection = if m == 0x204 {
                                     if p == ADD {
@@ -3903,6 +4270,17 @@ impl Frame {
                     }
                 }
                 Event::Tick => {
+                    if self.site_permission_read.as_ref().is_some_and(|r| r.since.elapsed() >= site_controls::TIMEOUT) {
+                        if let Some(read) = self.site_permission_read.take() {
+                            self.site_saved_permissions(a, read.scope, read.stamp, None);
+                        }
+                    }
+                    if self.site_pending.as_ref().is_some_and(|p| p.since.elapsed() >= site_controls::TIMEOUT) {
+                        if let Some(pending) = self.site_pending.take() {
+                            if let Some(result) = pending.result(pending.tag, false) { a.note(&result); }
+                        }
+                        self.show(a, false);
+                    }
                     self.find_tick(a);
                     if a.motion.copied.is_some_and(|v| a.motion.now - v > 1.5) {
                         a.motion.copied = None;
@@ -3927,7 +4305,7 @@ impl Frame {
                         self.shield_generation = generation;
                         self.web.refresh_lists();
                     }
-                    let changed = (lists_changed && a.page == Some(SHIELD))
+                    let changed = (lists_changed && a.page == Some(PRIV))
                         | self.web.expire_pauses()
                         | self.poll_bookmarks(a)
                         | self.tick_translate(a)
@@ -3960,7 +4338,19 @@ impl Frame {
                         self.show(a, false)
                     }
                     focus_edit(self.ed[0]);
+                    signal(Event::AddressQuick);
                     continue;
+                }
+                Event::AddressQuick => {
+                    if GetFocus() != self.ed[0] || composing(self.ed[0]) {
+                        continue;
+                    }
+                    let input = text(self.ed[0]);
+                    // A click into a draft must not close its existing matches.
+                    if !input.is_empty() && input != a.tab().link.url {
+                        continue;
+                    }
+                    a.address_shortcuts(&input);
                 }
                 Event::Address => {
                     if GetFocus() != self.ed[0] || composing(self.ed[0]) {
@@ -4011,6 +4401,11 @@ impl Frame {
                     }
                 }
                 Event::Esc => {
+                    if a.utility_revealed {
+                        a.dismiss_utility_peek();
+                        self.animate(a);
+                        continue;
+                    }
                     self.translation.cancel();
                     if let Some(m)=a.organizer.as_ref().filter(|_|a.page==Some(BOOK)){
                         let cmd=if m.mode==bookmark_manager::Mode::Browse{bookmark_manager::Cmd::Exit}else{bookmark_manager::Cmd::Cancel};
@@ -4071,14 +4466,6 @@ impl Frame {
                         }
                         continue;
                     }
-                    if e == self.ed[0] {
-                        if let Some(page) = service_page(text(e).trim()) {
-                            a.open_panel(page);
-                            self.show(a, true);
-                            a.save();
-                            continue;
-                        }
-                    }
                     let field = a.suggestions.field;
                     if e == self.suggestion_edit(field) && self.active_suggestions(a, field) {
                         if let Some(i) = a.suggestions.selected {
@@ -4087,6 +4474,14 @@ impl Frame {
                                 if save { self.pending_save = false; a.save(); }
                                 self.show(a, focus);
                             }
+                            continue;
+                        }
+                    }
+                    if e == self.ed[0] {
+                        if let Some(page) = service_page(text(e).trim()) {
+                            a.open_panel(page);
+                            self.show(a, true);
+                            a.save();
                             continue;
                         }
                     }
@@ -4188,9 +4583,132 @@ extern "system" {
     fn DefSubclassProc(h: H, m: u32, w: H, l: H) -> H;
 }
 thread_local! {static CUES:RefCell<[String;3]>=Default::default();}
-// Native cue banners have a fixed low-contrast colour in dark mode. Keep
-// all actual editing, IME, selection and accessibility on the EDIT control.
+#[derive(PartialEq, Eq)]
+struct DomainHit {
+    target: omnibox_readout::DomainTarget,
+    box_dip: ui::R,
+    edit_dip: ui::R,
+    stamp: (u64, u64),
+}
+struct DomainPress { owner: H, hit: DomainHit, at: (i32, i32), moved: bool }
+thread_local! { static DOMAIN_PRESS: RefCell<Option<DomainPress>> = const { RefCell::new(None) }; }
+fn domain_modifiers() -> bool {
+    unsafe { [16, 17, 18].iter().any(|&k| GetKeyState(k) < 0) }
+}
+unsafe fn domain_at(h: H, point: (i32, i32)) -> Option<DomainHit> {
+    if GetFocus() == h || composing(h) || domain_modifiers() { return None; }
+    SCENE.with(|sc| {
+        let scene = sc.borrow();
+        let scene = scene.as_ref()?;
+        let input = scene.input?.0;
+        let readout = scene.address_readout.as_ref()?;
+        let target = readout.domain_target.as_ref()?;
+        if !omnibox_readout::edit_hit(readout.origin_box, input, point, px) { return None; }
+        let stamp = web::page_document_stamp(&target.page)?;
+        Some(DomainHit { target: target.clone(), box_dip: readout.origin_box, edit_dip: input, stamp })
+    })
+}
+fn domain_point(l: H) -> (i32, i32) { (l as i16 as i32, (l >> 16) as i16 as i32) }
+// Native EDIT still owns focus, typing, selection, right click and IME.
+// Consume only a real same-rect left press + release while idle.
 unsafe extern "system" fn edit_proc(h: H, m: u32, w: H, l: H, i: usize, _data: usize) -> H {
+    if i == 0 {
+        match m {
+            0x201 => if let Some(hit) = domain_at(h, domain_point(l)) {
+                SetCapture(h);
+                if GetCapture() == h {
+                    DOMAIN_PRESS.with(|p| {
+                        *p.borrow_mut() = Some(DomainPress { owner: h, hit, at: domain_point(l), moved: false });
+                    });
+                    return 0;
+                }
+            }
+            0x203 if domain_at(h, domain_point(l)).is_some() => return 0, // Do not arm a second jump.
+            0x200 => {
+                let (x, y) = domain_point(l);
+                DOMAIN_PRESS.with(|p| {
+                    if let Some(s) = p.borrow_mut().as_mut().filter(|s| s.owner == h) {
+                        let edge = px(5).max(1);
+                        s.moved |= (x - s.at.0).abs() > edge || (y - s.at.1).abs() > edge;
+                    }
+                });
+            }
+            0x202 => {
+                let press = DOMAIN_PRESS.with(|p| p.borrow_mut().take().filter(|s| s.owner == h));
+                if let Some(press) = press {
+                    let point = domain_point(l);
+                    let edge = px(5).max(1);
+                    let still_click = GetCapture() == h && !press.moved
+                        && (point.0 - press.at.0).abs() <= edge && (point.1 - press.at.1).abs() <= edge
+                        && domain_at(h, point).as_ref() == Some(&press.hit);
+                    if GetCapture() == h { ReleaseCapture(); }
+                    if still_click { signal(Event::OpenDomainRoot(press.hit.target, press.hit.stamp)); }
+                    return 0;
+                }
+            }
+            0x215 | 0x001f | 0x0007 | 0x0008 | 0x0082 | 0x10d => {
+                let cancelled = DOMAIN_PRESS.with(|p| p.borrow_mut().take().is_some());
+                if cancelled && m != 0x215 && GetCapture() == h { ReleaseCapture(); }
+            }
+            0x20 => { // WM_SETCURSOR: communicate the opted-in link.
+                let mut pt = Point::default();
+                if GetCursorPos(&mut pt) != 0 && ScreenToClient(h, &mut pt) != 0
+                    && domain_at(h, (pt.x, pt.y)).is_some()
+                {
+                    SetCursor(LoadCursorW(0, 32649 as W));
+                    return 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if i == 0 && m == 0x0007 { // WM_SETFOCUS: invalidate the idle projection immediately.
+        let result = DefSubclassProc(h, m, w, l);
+        InvalidateRect(h, std::ptr::null(), 1);
+        return result;
+    }
+    if i == 0 && matches!(m, 0xf | 0x318)
+        && !omnibox_readout::editable(GetFocus() == h, composing(h), false, false)
+    {
+        let idle = SCENE.with(|sc| {
+            let sc = sc.borrow();
+            let s = sc.as_ref()?;
+            Some((s.input?, s.address_readout.clone()?))
+        });
+        if let Some((([x, y, _, _], fill, _), view)) = idle {
+            let mut ps: Paint = std::mem::zeroed();
+            let dc = if m == 0xf { BeginPaint(h, &mut ps) } else { w };
+            if dc != 0 {
+                let mut rc = Rect::default();
+                GetClientRect(h, &mut rc);
+                let state = SaveDC(dc);
+                SetDCBrushColor(dc, rgb(fill));
+                FillRect(dc, &rc, GetStockObject(18));
+                SetBkMode(dc, 1);
+                for ([left, top, width, height], label, size, weight, ink, center) in [
+                    (view.origin_box, view.origin, 13, 600, view.origin_ink, false),
+                    (view.title_box, view.title, 14, 400, view.title_ink, true),
+                ] {
+                    let area = [px(left - x), px(top - y), px(width), px(height)];
+                    SelectObject(dc, font(size, weight));
+                    if !graphics::label(dc, area, &label, ink, center) {
+                        SetTextColor(dc, rgb(ink));
+                        let mut rect = Rect { l: area[0], t: area[1], r: area[0] + area[2], b: area[1] + area[3] };
+                        DrawTextW(dc, wide(&label).as_ptr(), -1, &mut rect,
+                            4 | 0x20 | 0x800 | 0x8000 | u32::from(center));
+                    }
+                }
+                RestoreDC(dc, state);
+            }
+            if m == 0xf { EndPaint(h, &ps); }
+            return 0;
+        }
+    }
+    if i == 0 && m == 0x202 { // WM_LBUTTONUP; preserve native EDIT selection.
+        let result = DefSubclassProc(h, m, w, l);
+        signal(Event::AddressQuick);
+        return result;
+    }
     if m == 0x10d { // WM_IME_STARTCOMPOSITION
         IME_EDIT.with(|tracked| tracked.set(h));
         signal(Event::ImeEdit(h));
@@ -4288,6 +4806,8 @@ impl SHBrowse {
 }
 #[path = "guide_native.rs"]
 mod guide_native;
+#[path = "group_native.rs"]
+mod group_native;
 pub(crate) fn guide_window_live(h:H)->bool{guide_native::live(h)}
 pub unsafe fn start() {
     if !cfg!(feature = "preview") && !installed() {
@@ -4414,27 +4934,35 @@ pub unsafe fn start() {
         if std::env::var_os(key).is_none() { guide_native::mark_app_cache_args(&args); }
         std::env::set_var(key, args);
     }
-    let mut a = restart::startup(prefs, private, dir);
+    let args: Vec<String> = std::env::args_os().skip(1).filter_map(|s| s.into_string().ok()).collect();
+    let set_window = workspace_window::parse(&args);
+    let Some(mut a) = restart::startup(h, prefs, private, dir, &args, set_window) else {
+        DestroyWindow(h);
+        return;
+    };
     shield_updates::load_cached(&a.dir);
     if private {
         a.cache_info = "Приватное окно".into();
     }
-    if let Some(url) = std::env::args_os()
-        .skip(1)
-        .filter_map(|s| s.into_string().ok())
-        .find(|s| web(s))
-    {
+    if let Some(url) = args.iter().find(|s| set_window.is_none() && web(s)) {
         let fresh = a.private
             || a.secondary
             || a.prefs.session.is_empty()
             || std::env::args_os().any(|arg| arg == "--new-window");
-        a.startup_link(&url, fresh);
+        a.startup_link(url, fresh);
     }
     restart::busy(h, a.private);
     now(&mut a);
     let mut f = Frame {
+        site_pending: None,
+        site_permission_read: None,
+        site_sequence: 0,
+        tab_history: None,
+        history_seq: 0,
         translation: Default::default(),
         service: service_host::Panel::new(h, inst),
+        utility_layer: service_host::UtilityLayer::new(h, inst),
+        utility_timer: false,
         tips: tips::Tips::new(h),
         dividing: false,
         scroll_grab: None,
@@ -4477,6 +5005,7 @@ pub unsafe fn start() {
     f.show(&mut a, true);
     a.timing = format!("{:.2} мс", since.elapsed().as_secs_f64() * 1000.);
     SetTimer(h, 1, 1000, 0);
+    if a.ordinary.is_some() { a.save(); }
     if !a.home() {
         f.wake_layout(&mut a);
         f.show(&mut a, true)

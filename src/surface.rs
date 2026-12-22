@@ -129,6 +129,29 @@ pub(super) unsafe fn backdrop(
                 for c in surface.pixels() {
                     *c = crate::motion::mix(*c, base, if light { 0.83 } else { 0.23 });
                 }
+            } else if style == 0 {
+                let [top, mid, bottom] = crate::studio_theme::start_stops(light, theme);
+                let pools = crate::studio_theme::start_pools(light, theme);
+                let hh = h.saturating_sub(1).max(1) as f32;
+                let ww = w.saturating_sub(1).max(1) as f32;
+                let terms: Vec<_> = (0..w).map(|x| {
+                    let u = x as f32 / ww;
+                    pools.map(|p| (u - p.x).powi(2))
+                }).collect();
+                for (y, row) in surface.pixels().chunks_exact_mut(w as usize).enumerate() {
+                    let v = y as f32 / hh;
+                    let base = if v <= 0.5 { crate::motion::mix(top, mid, v * 2.) }
+                        else { crate::motion::mix(mid, bottom, (v - 0.5) * 2.) };
+                    let above = pools.map(|p| (v - p.y).powi(2));
+                    for (pixel, dx) in row.iter_mut().zip(&terms) {
+                        let mut c = base;
+                        for (i, p) in pools.iter().enumerate() {
+                            let d = (dx[i] + above[i]).sqrt() / p.radius;
+                            c = crate::motion::mix(c, p.color, p.strength * (1. - d).max(0.));
+                        }
+                        *pixel = c;
+                    }
+                }
             } else if theme != 3 {
                 aurora(&mut surface, theme, light);
                 if style == 2 {
@@ -202,6 +225,38 @@ unsafe fn aurora(s: &mut Surface, theme: usize, light: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrome_join_has_no_dark_pixels_at_native_monitor_scales() {
+        let mut a = App::new(Prefs::default(), false, std::path::PathBuf::new());
+        a.tabs[0].link = Link::new("Reference", "https://example.org/");
+        let prior = SCALE.with(Cell::get);
+        for dpi in [96, 120, 144, 168, 192] {
+            SCALE.with(|s| s.set(dpi));
+            for light in [0, 1] {
+                a.prefs.v[5] = light;
+                for compact in [0, 1] {
+                    a.prefs.v[7] = compact;
+                    let width = 1176;
+                    let scene = crate::ui::render(&a, width, 766);
+                    let strip = crate::ui::chrome::metrics(&a).strip;
+                    let color = crate::ui::chrome::shell_color(&a);
+                    unsafe {
+                        let stride = px(width) as usize;
+                        let mut target = Surface::new(px(width), px(a.top())).unwrap();
+                        draw(target.dc, &scene, true);
+                        let pixels = target.pixels();
+                        for y in px(strip + 1)..px(strip + 3) {
+                            let row = &pixels[y as usize * stride..(y as usize + 1) * stride];
+                            assert!(row.iter().all(|p| p & 0xffffff == color),
+                                "seam at native y={y}; DPI={dpi}; light={light}; compact={compact}");
+                        }
+                    }
+                }
+            }
+        }
+        SCALE.with(|s| s.set(prior));
+    }
 
     #[test]
     fn native_toolbar_and_menu_match_physical_glyph_raster_at_each_monitor_scale() {
