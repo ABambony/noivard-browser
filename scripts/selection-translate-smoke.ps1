@@ -114,10 +114,17 @@ function Preview-Selection([string]$name,[string]$phase) {
     Set-TranslationNativeStage "$phase-popup"
     Click-FixturePage .36 .16 $true
     $popup=Menu
+    Set-TranslationNativeStage "$phase-menu-identity"
+    if(![PageToolsFixture]::IsTranslationMenu($owner,$p.Id,$popup)){
+        throw 'The native page context did not offer the verified first translation command'
+    }
     Set-TranslationNativeStage "$phase-dispatch"
-    Keys '{HOME}{ENTER}' $popup
-    Set-TranslationNativeStage "$phase-dialog"
+    [PageToolsFixture]::SelectTranslation($owner,$p.Id,$popup)
+    Set-TranslationNativeStage "$phase-menu-dismiss"
+    Menu-Gone
+    Set-TranslationNativeStage "$phase-dialog-discovery"
     $dlg=Modal
+    Set-TranslationNativeStage "$phase-dialog-foreground"
     $null=Await {[ServiceSmoke]::GetForegroundWindow() -eq $dlg} 'foreground consent only'
     Assert-FixtureConsent $dlg
     Set-TranslationNativeStage "$phase-text"
@@ -385,7 +392,10 @@ try{
     Set-TranslationNativeStage 'editable-refusal'
     Click-FixturePage .4 .64 $true
     $popup=Menu
-    Keys '{ESC}' $popup
+    if([PageToolsFixture]::IsTranslationMenu($owner,$p.Id,$popup)){
+        throw 'Translation was offered in a prohibited page context'
+    }
+    [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone
     if([ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero){throw 'Editable context automatically created a translation prompt'}
     Close-Browser;$p=$null
@@ -406,7 +416,10 @@ try{
     Click-FixturePage .36 .16 $false
     Click-FixturePage .36 .16 $true
     $popup=Menu
-    Keys '{ESC}' $popup
+    if([PageToolsFixture]::IsTranslationMenu($owner,$p.Id,$popup)){
+        throw 'Translation was offered in a prohibited page context'
+    }
+    [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone
     if([ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero -or
        @(Provider-Children).Count -ne 0 -or $trip.Attempts -ne $privateProxy -or

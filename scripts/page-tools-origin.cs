@@ -59,7 +59,7 @@ public sealed class PageToolsOrigin : IDisposable {
                 }
                 if(path!="/a"&&path!="/b"&&path!="/sleep"&&path!="/translate"){Reply(s,"404 Not Found","");return;}
                 lock(gate){int n;docs.TryGetValue(path,out n);docs[path]=n+1;}
-                const string page="<!doctype html><meta charset=utf-8><link rel=icon href='data:,'><style>body{margin:0;font:22px Segoe UI}#jump{margin-top:1700px}#box,#typed{height:46vh;width:100%;display:block;box-sizing:border-box;margin:0}#box{position:relative}#snippet{position:absolute;left:30%;top:15vh;white-space:nowrap}#box small{position:absolute;left:32%;bottom:10%}</style>";
+                const string page="<!doctype html><meta charset=utf-8><link rel=icon href='data:,'><style>body{margin:0;font:22px Segoe UI}#jump{margin-top:1700px}#box,#typed{height:46vh;width:100%;display:block;box-sizing:border-box;margin:0}#box{position:relative}#snippet{position:absolute;left:36%;top:16vh;transform:translate(-50%,-50%);white-space:nowrap}#box small{position:absolute;left:32%;bottom:10%}</style>";
                 string body;
                 switch(path){
                     case "/a":body="<title>Probe-A</title><p>Ordinary local page</p><p hidden>Hidden Thistle</p><input value='Form Acorn'><textarea>Editable Hemlock</textarea><div contenteditable>Editor Maple</div><span aria-hidden='true' style='display:none'>Hidden Lilac</span>";break;

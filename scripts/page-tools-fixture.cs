@@ -57,6 +57,29 @@ public static class PageToolsFixture {
             if(GetWindow(h,4)==owner && IsWindowVisible(h))return h;
         return IntPtr.Zero;
     }
+    static bool VerifiedPopup(IntPtr owner,int pid,IntPtr popup) {
+        uint actual;
+        return popup!=IntPtr.Zero && ReadyBrowserFrame(pid)==owner &&
+            ServiceSmoke.GetForegroundWindow()==owner && Owned(owner,"NOIVARDPopup")==popup &&
+            GetWindowThreadProcessId(popup,out actual)!=0 && actual==(uint)pid;
+    }
+    public static bool IsTranslationMenu(IntPtr owner,int pid,IntPtr popup) {
+        return VerifiedPopup(owner,pid,popup) &&
+            ServiceSmoke.Title(popup)=="NOIVARD — Меню: Перевести выделенное…";
+    }
+    public static void SelectTranslation(IntPtr owner,int pid,IntPtr popup) {
+        // The menu does not activate. Foreground SendKeys can land in the
+        // WebView's queue, and Home/Enter in a generic menu could invoke Copy.
+        if(!IsTranslationMenu(owner,pid,popup) ||
+           !PostMessage(popup,0x0100,(IntPtr)0x24,IntPtr.Zero) ||
+           !VerifiedPopup(owner,pid,popup) ||
+           !PostMessage(popup,0x0100,(IntPtr)0x0D,IntPtr.Zero))
+            throw new Exception("Could not dispatch to the verified translation menu");
+    }
+    public static void DismissPageMenu(IntPtr owner,int pid,IntPtr popup) {
+        if(!VerifiedPopup(owner,pid,popup) || !PostMessage(popup,0x0100,(IntPtr)0x1B,IntPtr.Zero))
+            throw new Exception("Could not dismiss the verified page menu");
+    }
     public static string Status(IntPtr find){return ServiceSmoke.Title(GetDlgItem(find,705));}
     public static string[] Rows(IntPtr find) {
         IntPtr list=GetDlgItem(find,702);UIntPtr n;

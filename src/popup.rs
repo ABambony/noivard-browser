@@ -966,10 +966,20 @@ unsafe fn run_mode(
         dirty: true,
     };
     p.keep_visible();
+    // Give the native window a useful accessible name only when the
+    // browser-owned translation command is its first enabled action.
+    let caption = if p.items.first().is_some_and(|row|
+        row.enabled && row.children.is_empty() && row.name == "browser:translate"
+            && row.command == translate_native::COMMAND
+    ) {
+        "NOIVARD — Меню: Перевести выделенное…"
+    } else {
+        "NOIVARD — Меню"
+    };
     let h = CreateWindowExW(
         0x08080080,
         name.as_ptr(),
-        wide("NOIVARD — Меню").as_ptr(),
+        wide(caption).as_ptr(),
         0x80000000,
         x,
         y,
