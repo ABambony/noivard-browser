@@ -24,8 +24,25 @@ function Await([scriptblock]$probe,[string]$what,[int]$seconds=22) {
     }while($d.Elapsed.TotalSeconds -lt $seconds)
     throw "Timed out: $what"
 }
-function Keys([string]$text) {
-    if(![ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner)){throw 'Refusing keys outside verified fixture browser'}
+function Keys([string]$text,[string]$phase) {
+    # WebView2/controller setup can change activation after the frame appears.
+    # Wait for this exact launched frame, never send a key to acquire focus.
+    $activation=[Diagnostics.Stopwatch]::StartNew()
+    $null=Await {
+        if([PageToolsFixture]::Window($p.Id,'NOIVARDWindow') -ne $owner){
+            throw "Lost verified browser frame before ${phase}"
+        }
+        if([ServiceSmoke]::GetForegroundWindow() -eq $owner){return $true}
+        if($activation.ElapsedMilliseconds -ge 240){
+            $null=$shell.AppActivate($p.Id)
+            $activation.Restart()
+        }
+        return $false
+    } ("verified browser foreground before " + $phase) 8
+    if([PageToolsFixture]::Window($p.Id,'NOIVARDWindow') -ne $owner -or
+       [ServiceSmoke]::GetForegroundWindow() -ne $owner){
+        throw "Refusing keys outside verified fixture browser: ${phase}"
+    }
     $shell.SendKeys($text)
 }
 function Search([string]$terms,[int]$number) {
@@ -79,13 +96,16 @@ try{
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--disable-background-networking --disable-component-update --proxy-server='+$trip.Url+
         ' --proxy-bypass-list=127.0.0.1;localhost --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"'
     $p=Start-Process -FilePath $exe -PassThru
-    $owner=Await {if($p.MainWindowHandle){$p.MainWindowHandle}} 'browser frame'
-    $shell=New-Object -ComObject WScript.Shell;$null=$shell.AppActivate($p.Id)
+    $owner=Await {
+        $h=[PageToolsFixture]::Window($p.Id,'NOIVARDWindow')
+        if($h -ne [IntPtr]::Zero){$h}
+    } 'verified browser frame'
+    $shell=New-Object -ComObject WScript.Shell
     $null=Await {$p.MainWindowTitle -like 'Probe-A*' -and $s.Loads('/a') -eq 1} 'initial document A is live'
-    Keys '^2';$null=Await {$p.MainWindowTitle -like 'Probe-B*' -and $s.ListeningForFlip} 'background candidate B was opened explicitly'
-    Keys '^1';$null=Await {$p.MainWindowTitle -like 'Probe-A*'} 'A active before search'
+    Keys '^2' 'selecting B';$null=Await {$p.MainWindowTitle -like 'Probe-B*' -and $s.ListeningForFlip} 'background candidate B was opened explicitly'
+    Keys '^1' 'returning to A';$null=Await {$p.MainWindowTitle -like 'Probe-A*'} 'A active before search'
     $proxyBase=$trip.Attempts
-    Keys '^+f'
+    Keys '^+f' 'opening Page Find'
     $find=Await {$h=[PageToolsFixture]::Window($p.Id,'NOIVARDPageFind');if($h -ne [IntPtr]::Zero){$h}} 'native Page Find surface'
     $null=Await {[ServiceSmoke]::GetForegroundWindow() -eq $find} 'search surface foreground'
     Search 'Cobble Prism' 1
@@ -101,7 +121,7 @@ try{
     Check-Network
 
     if([PageToolsFixture]::Window($p.Id,'NOIVARDPageFind') -eq [IntPtr]::Zero){
-        $null=$shell.AppActivate($p.Id);Keys '^+f'
+        Keys '^+f' 'reopening Page Find'
         $find=Await {$h=[PageToolsFixture]::Window($p.Id,'NOIVARDPageFind');if($h -ne [IntPtr]::Zero){$h}} 'Page Find reopened'
     }
     $null=Await {[ServiceSmoke]::GetForegroundWindow() -eq $find} 'active find window again'
@@ -119,10 +139,12 @@ try{
     $hash=(Get-FileHash -LiteralPath $file).Hash
     # Private tab opens the same explicitly local test document, not the regular session.
     $p=Start-Process -FilePath $exe -ArgumentList @('--private',"$($s.Url)/a") -PassThru
-    $owner=Await {if($p.MainWindowHandle){$p.MainWindowHandle}} 'private browser frame'
-    $null=$shell.AppActivate($p.Id)
+    $owner=Await {
+        $h=[PageToolsFixture]::Window($p.Id,'NOIVARDWindow')
+        if($h -ne [IntPtr]::Zero){$h}
+    } 'verified private browser frame'
     $null=Await {$p.MainWindowTitle -like '*Приватно*' -and $s.Loads('/a') -eq 2} 'private fixture document'
-    Keys '^+f';Start-Sleep -Milliseconds 500
+    Keys '^+f' 'checking private refusal';Start-Sleep -Milliseconds 500
     if([PageToolsFixture]::Window($p.Id,'NOIVARDPageFind') -ne [IntPtr]::Zero){throw 'Private text search unexpectedly opened'}
     Close-Browser;$p=$null
     if((Get-FileHash -LiteralPath $file).Hash -cne $hash){throw 'Private attempt changed ordinary browser profile'}
