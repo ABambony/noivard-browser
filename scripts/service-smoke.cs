@@ -573,6 +573,23 @@ public static class ServiceSmoke {
             finally {keybd_event(0xbc,0,2,UIntPtr.Zero);}
         } finally {keybd_event(0x11,0,2,UIntPtr.Zero);}
     }
+    public static void PressTranslationShortcut(IntPtr owner,int pid) {
+        if(pid<=0 || !SettingsShortcutForeground(owner,pid) || GetAsyncKeyState(0x11)<0 ||
+           GetAsyncKeyState(0x10)<0 || GetAsyncKeyState(0x12)<0)
+            throw new Exception("Translation chord needs the foreground browser and released modifiers");
+        keybd_event(0xa2,0x1d,0,UIntPtr.Zero);
+        try {
+            keybd_event(0xa4,0x38,0,UIntPtr.Zero);
+            try {
+                System.Threading.Thread.Sleep(35);
+                if(!SettingsShortcutForeground(owner,pid))
+                    throw new Exception("Browser lost the foreground before the translation chord");
+                keybd_event(0x59,0x15,0,UIntPtr.Zero);
+                try {System.Threading.Thread.Sleep(70);}
+                finally {keybd_event(0x59,0x15,2,UIntPtr.Zero);}
+            } finally {keybd_event(0xa4,0x38,2,UIntPtr.Zero);}
+        } finally {keybd_event(0xa2,0x1d,2,UIntPtr.Zero);}
+    }
     public static void SelectFirstSettingsResult(IntPtr owner) {
         var previous=SetThreadDpiAwarenessContext((IntPtr)(-4));
         try {

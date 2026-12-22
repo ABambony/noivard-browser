@@ -190,22 +190,87 @@ unsafe fn copy_local(h: H, text: &str) -> bool {
 pub(super) struct State {
     sequence: usize,
     pending: Option<Pending>,
+    owned: Option<OwnedPending>,
 }
 struct Pending {
     sequence: usize,
     deadline: Instant,
     ticket: page_find::Ticket,
 }
+struct OwnedPending {
+    sequence: u64,
+    deadline: Instant,
+    ticket: page_find::Ticket,
+    pressed: u64,
+    sent_read: bool,
+}
 impl State {
     pub(super) fn cancel(&mut self) {
         self.pending = None;
+        self.owned = None;
     }
 }
 impl Frame {
+    unsafe fn visible_translation_source(&self, a: &App, ticket: &page_find::Ticket) -> bool {
+        !a.private && a.page.is_none() && a.tab().id == ticket.tab && a.pane(ticket.tab).is_some()
+            && GetForegroundWindow() == self.h && self.web.find_valid(ticket, a)
+    }
+
+    pub(super) unsafe fn begin_owned_translation(
+        &mut self, a: &mut App, id: usize, controller: u64, generation: u64, pressed: u64
+    ) {
+        if a.private || a.page.is_some() || a.tab().id != id || composing(self.ed[0]) {
+            return;
+        }
+        let Some(ticket) = self.web.find_ticket(a.tab()) else { return; };
+        if ticket.controller != controller || ticket.generation != generation ||
+            !self.visible_translation_source(a, &ticket) { return; }
+        let Some(sequence) = self.translation.sequence.checked_add(1) else { return; };
+        self.translation.cancel();
+        self.translation.sequence = sequence;
+        if self.web.translation_root(&ticket, sequence as u64, a) {
+            self.translation.owned = Some(OwnedPending { sequence: sequence as u64,
+                deadline: Instant::now() + Duration::from_secs(2), ticket, pressed, sent_read: false });
+        } else {
+            a.note("Перевод недоступен для этой страницы или версии WebView2");
+        }
+    }
+
+    pub(super) unsafe fn finish_owned_translation(
+        &mut self, a: &mut App, id: usize, sequence: u64, phase: H, result: Option<&str>
+    ) -> bool {
+        if !self.translation.owned.as_ref().is_some_and(|p| p.sequence == sequence && p.ticket.tab == id) {
+            return false;
+        }
+        let mut pending = self.translation.owned.take().unwrap();
+        if Instant::now() >= pending.deadline || !self.visible_translation_source(a, &pending.ticket) {
+            return false;
+        }
+        if phase == 2 && !pending.sent_read {
+            if let Some(frame) = result.and_then(|r| translate_owned::root(r, &pending.ticket.url)) {
+                if self.web.translation_read(&pending.ticket, sequence, &frame, pending.pressed, a) {
+                    pending.sent_read = true;
+                    self.translation.owned = Some(pending);
+                    return false;
+                }
+            }
+            a.note("Перевод недоступен для встроенного содержимого");
+        } else if phase == 3 && pending.sent_read {
+            match result.ok_or(translate::EMPTY).and_then(translate_owned::reply) {
+                Ok(text) => self.translate_selected(a, text, &pending.ticket),
+                Err(message) => a.note(message),
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub(super) unsafe fn request_translation(&mut self, a: &mut App, ticket: page_find::Ticket) {
         let Some(sequence) = self.translation.sequence.checked_add(1) else {
             return;
         };
+        self.translation.cancel();
         self.translation.sequence = sequence;
         self.translation.pending = Some(Pending {
             sequence,
@@ -260,6 +325,7 @@ impl Frame {
             .pending
             .as_ref()
             .is_some_and(|p| Instant::now() >= p.deadline)
+            && !self.translation.owned.as_ref().is_some_and(|p| Instant::now() >= p.deadline)
         {
             return false;
         }
@@ -277,7 +343,7 @@ impl Frame {
         text: String,
         ticket: &page_find::Ticket,
     ) {
-        if !self.web.find_valid(ticket, a) {
+        if !self.visible_translation_source(a, ticket) {
             a.note("Страница изменилась. Выделите текст ещё раз.");
             return;
         }
@@ -286,7 +352,17 @@ impl Frame {
         if !matches!(choice, COPY_OPEN | OPEN_ONLY) {
             return;
         }
-        if !self.web.find_valid(ticket, a) {
+        let changed = QUEUE.with(|q| q.borrow().iter().any(|e| match e {
+            Event::Key(Act::Tab(_) | Act::ViewTab(_) | Act::GroupView(_) | Act::Close(_) |
+                Act::New | Act::Panel(_) | Act::FinderOpen(_) | Act::Exit | Act::ExitAll) => true,
+            Event::Open(_, select, _) => *select,
+            Event::PaneFocus(id) => *id != ticket.tab,
+            Event::Busy(id, true) => *id == ticket.tab,
+            Event::Crashed(id, all) => *all || *id == ticket.tab,
+            Event::Update(id, link, _, _) => *id == ticket.tab && link.url != ticket.url,
+            _ => false,
+        }));
+        if changed || !self.visible_translation_source(a, ticket) {
             a.note("Страница изменилась. Выделите текст ещё раз.");
             return;
         }

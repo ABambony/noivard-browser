@@ -56,13 +56,14 @@ public sealed class PageToolsOrigin : IDisposable {
                     if(header.Equals("Sec-Fetch-Dest: iframe",StringComparison.OrdinalIgnoreCase))iframe=true;
                 }
                 string path=request[1];
-                string child=path=="/typed-same"&&!iframe?"/typed-same":
-                    path=="/typed-nested"?"/typed-middle":path=="/typed-middle"?"/translate":null;
-                if(child!=null){
-                    Reply(s,"200 OK","<!doctype html><title>Probe-Host</title><style>body{margin:0}iframe{display:block;width:100vw;height:100vh;border:0}</style><iframe src='"+child+"'></iframe>");
+                if(path=="/translate-frame-shell"){
+                    Reply(s,"200 OK","<!doctype html><style>body{margin:0}iframe{display:block;border:0;width:100vw;height:100vh}</style><iframe src='/translate-frame-same'></iframe>");
                     return;
                 }
-                if(path=="/typed-same" && iframe)path="/translate";
+                if(path=="/translate-frame-same" && iframe){
+                    Reply(s,"200 OK","<!doctype html><style>body{margin:0;font:22px Segoe UI}span{position:absolute;left:18%;width:36%;top:20.8333vh;transform:translateY(-50%);text-align:center;user-select:all}</style><span id='child'>Synthetic child fern</span><script>child.onmouseup=()=>requestAnimationFrame(()=>{if(getSelection().toString()===child.textContent)top.document.title='Probe-Child-Selected';});</script>");
+                    return;
+                }
                 if(path=="/changed"){Interlocked.Increment(ref changed);Reply(s,"204 No Content","");return;}
                 if(System.Text.RegularExpressions.Regex.IsMatch(path,@"\A/translate-context-[1-4]-(ready|hit|range-count|collapsed|mismatch)\z")){
                     lock(gate){int n;docs.TryGetValue(path,out n);docs[path]=n+1;}
@@ -74,7 +75,8 @@ public sealed class PageToolsOrigin : IDisposable {
                     if(flip.Wait(115000)&&!ending)Write(s,"data: apply\n\n");
                     return;
                 }
-                if(path!="/a"&&path!="/b"&&path!="/sleep"&&path!="/translate"){Reply(s,"404 Not Found","");return;}
+                if(path!="/a"&&path!="/b"&&path!="/sleep"&&path!="/translate" &&
+                   path!="/translate-frame-same"&&path!="/translate-frame-nested"){Reply(s,"404 Not Found","");return;}
                 lock(gate){int n;docs.TryGetValue(path,out n);docs[path]=n+1;}
                 const string page="<!doctype html><meta charset=utf-8><link rel=icon href='data:,'><style>body{margin:0;font:22px Segoe UI}#jump{margin-top:1700px}#box,#typed{height:46vh;width:100%;display:block;box-sizing:border-box;margin:0}#box{position:relative}#snippet{position:absolute;left:18%;width:36%;top:16vh;transform:translateY(-50%);text-align:center;white-space:nowrap;user-select:all}#box small{position:absolute;left:32%;bottom:10%}</style>";
                 string body;
@@ -83,6 +85,10 @@ public sealed class PageToolsOrigin : IDisposable {
                     case "/b":body="<title>Probe-B</title><p id='stale'>Stale Eucalyptus</p><p id='jump'>Cobble Prism</p><div style='height:900px'></div><script>const e=new EventSource('/flip');e.onmessage=()=>{stale.textContent='Updated document';document.title='Probe-B-Changed';fetch('/changed');e.close();};addEventListener('scroll',()=>{if(scrollY>1000)document.title='Probe-B-Jump';});</script>";break;
                     case "/sleep":body="<title>Probe-Sleep</title><p>Unloaded Citron</p>";break;
                     default:body="<title>Probe-Translate</title><p id='box'><span id='snippet'>Ordinary selected thyme</span><small>Neighbor Cedar</small></p><textarea id='typed'>Editable Amber</textarea><span hidden>Hidden Rowan</span><script>let gestures=0;const selectionState=()=>{const s=getSelection();return !s||s.rangeCount!==1?'range-count':s.isCollapsed?'collapsed':s.toString()!==snippet.textContent?'mismatch':'ready';};snippet.addEventListener('mousedown',e=>{if(e.button===0)++gestures;});snippet.addEventListener('mouseup',e=>{if(e.button!==0||gestures<1||gestures>4)return;const n=gestures;requestAnimationFrame(()=>{if(n===gestures){const state=selectionState();document.title=(state==='ready'?'Probe-Selected-':'Probe-Selection-'+state+'-')+n;}});});typed.onfocus=()=>{typed.select();document.title='Probe-Editable';};addEventListener('contextmenu',e=>{const category=e.target!==snippet?'hit':selectionState();if(gestures>=1&&gestures<=4)fetch('/translate-context-'+gestures+'-'+category,{cache:'no-store'}).catch(()=>{});});</script>";break;
+                }
+                if(path=="/translate-frame-same" || path=="/translate-frame-nested"){
+                    string frame=path=="/translate-frame-same"?"/translate-frame-same":"/translate-frame-shell";
+                    body+="<iframe style='position:absolute;top:50vh;left:0;width:100vw;height:48vh;border:0' src='"+frame+"'></iframe>";
                 }
                 Reply(s,"200 OK",page+body);
             }catch(IOException){}catch(SocketException){}

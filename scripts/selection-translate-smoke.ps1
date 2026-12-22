@@ -144,42 +144,12 @@ function Context-Witness([int]$sequence) {
     return 'no-witness'
 }
 function Preview-Selection([string]$name,[string]$phase) {
-    for($attempt=0;$attempt -lt 2;$attempt++){
-        Set-TranslationNativeStage "$phase-foreground"
-        Focus-FixtureBrowser
-        $sequence=Select-FixtureSnippet $phase
-        Set-TranslationNativeStage "$phase-popup"
-        foreach($category in 'ready','hit','range-count','collapsed','mismatch'){
-            if($s.Loads("/translate-context-$sequence-$category") -ne 0){throw 'Unexpected preexisting context witness'}
-        }
-        Click-FixturePage .36 .16 $true
-        $popup=Menu
-        $identity=[PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup,$true)
-        if($identity -ceq 'translation'){break}
-        $veto=$null
-        if($identity.StartsWith('native-')){$veto=$identity;$identity='generic'}
-        if($identity -cne 'generic'){
-            Set-TranslationNativeStage "$phase-menu-$identity"
-            throw 'Could not verify the native fixture popup and its exact caption'
-        }
-
-        # The verified generic menu is safe to dismiss, never to activate.
-        # Retry once only if no command has been executed.
-        Set-TranslationNativeStage "$phase-menu-dismiss"
-        [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
-        Menu-Gone
-        $witness=Context-Witness $sequence
-        if($attempt -eq 1){
-            if($witness -ceq 'ready' -and $veto){Set-TranslationNativeStage "$phase-context-$veto"}
-            elseif($witness -ceq 'ready'){Set-TranslationNativeStage "$phase-context-native-ineligible"}
-            else{Set-TranslationNativeStage "$phase-context-$witness"}
-            throw 'The native context did not offer the first translation command'
-        }
-    }
-    Set-TranslationNativeStage "$phase-dispatch"
-    [PageToolsFixture]::SelectTranslation($owner,$p.Id,$popup)
-    Set-TranslationNativeStage "$phase-menu-dismiss"
-    Menu-Gone
+    Set-TranslationNativeStage "$phase-foreground"
+    Focus-FixtureBrowser
+    $null=Select-FixtureSnippet $phase
+    Set-TranslationNativeStage "$phase-shortcut"
+    Assert-FixtureForeground
+    [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
     Set-TranslationNativeStage "$phase-dialog-discovery"
     $dlg=Modal
     Set-TranslationNativeStage "$phase-dialog-foreground"
@@ -209,6 +179,42 @@ function Get-ConsentText([IntPtr]$h) {
 function Provider-Children {
     @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$($p.Id)" |
         Where-Object {$_.ExecutablePath -eq $exe})
+}
+function Assert-NoTranslation([string]$Stage,[int]$BeforeProxy,[uint32]$BeforeClip) {
+    Set-TranslationNativeStage $Stage
+    $wait=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        if([ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero -or
+            @(Provider-Children).Count -ne 0 -or $trip.Attempts -ne $BeforeProxy -or
+            [PageToolsFixture]::GetClipboardSequenceNumber() -ne $BeforeClip){
+            throw 'A prohibited shortcut produced a consent or handoff'
+        }
+        Start-Sleep -Milliseconds 80
+    }while($wait.ElapsedMilliseconds -lt 2200)
+}
+function Assert-FrameShortcut([string]$Route,[uint32]$BeforeClip) {
+    Set-TranslationNativeStage 'frame-navigation'
+    Focus-FixtureBrowser
+    Keys '^l'
+    Keys ($s.Url+'/'+$Route+'{ENTER}')
+    $null=Await {$p.MainWindowTitle -like 'Probe-Translate*' -and $s.Loads('/'+$Route) -eq 1} 'top document with a synthetic frame'
+    Focus-FixtureBrowser
+    $null=Select-FixtureSnippet 'frame'
+    Set-TranslationNativeStage 'frame-selection'
+    Click-FixturePage .36 .60 $false
+    $null=Await {$p.MainWindowTitle -like 'Probe-Child-Selected*'} 'child document focus and selection'
+    Assert-FixtureForeground
+    $beforeProxy=$trip.Attempts
+    Click-FixturePage .36 .60 $true
+    $popup=Menu
+    if([PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup) -cne 'generic'){
+        throw 'A child context offered an unverified translation action'
+    }
+    [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
+    Menu-Gone
+    Assert-FixtureForeground
+    [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
+    Assert-NoTranslation 'frame-shortcut' $beforeProxy $BeforeClip
 }
 function Close-Browser {
     if(!$p.CloseMainWindow() -or !$p.WaitForExit(12000) -or $p.ExitCode -ne 0){throw 'Graceful browser close failed'}
@@ -360,11 +366,6 @@ try{
     $shell=New-Object -ComObject WScript.Shell
     Set-TranslationNativeStage 'ordinary-ready'
     $null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'synthetic local article'
-    if($InstalledDisposableRunner -and $TranslationBroker){
-        . (Join-Path $PSScriptRoot 'translation-typed-context.ps1')
-        Invoke-TypedTranslationProbe $TranslationBroker $root $runtimeImage (Join-Path $profile 'Web') $trip.Url
-        Set-TranslationNativeStage 'ordinary-ready'
-    }
     $clip=[PageToolsFixture]::GetClipboardSequenceNumber()
     $base=$trip.Attempts
     $dlg=Preview-Selection 'Google Translate' 'default-consent'
@@ -386,6 +387,24 @@ try{
     if($trip.Attempts -ne $base){throw 'Cancel touched the proxy'}
     Set-TranslationNativeStage 'default-cancel-clipboard'
     if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Cancel changed Clipboard sequence'}
+
+    Set-TranslationNativeStage 'native-right-click-before'
+    Focus-FixtureBrowser
+    $nativeSequence=Select-FixtureSnippet 'default-consent'
+    Set-TranslationNativeStage 'native-right-click-before'
+    Click-FixturePage .36 .16 $true
+    $popup=Menu
+    $nativeIdentity=[PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup,$true)
+    if($nativeIdentity -notin 'native-callback-selected-post-selected-not-main','translation'){
+        throw 'Known selected native context did not return its expected classified menu'
+    }
+    [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
+    Menu-Gone
+    if((Context-Witness $nativeSequence) -cne 'ready' -or $trip.Attempts -ne $base -or
+        [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip -or
+        [ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero){
+        throw 'The verified right-click witness was not isolated'
+    }
 
     # Pick a service in normal Settings; no provider is opened by changing it.
     Set-TranslationNativeStage 'provider-settings-open'
@@ -471,7 +490,12 @@ try{
     }
     [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone
-    if([ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero){throw 'Editable context automatically created a translation prompt'}
+    Assert-FixtureForeground
+    $editProxy=$trip.Attempts
+    [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
+    Assert-NoTranslation 'editable-shortcut' $editProxy $clip
+    Assert-FrameShortcut 'translate-frame-same' $clip
+    Assert-FrameShortcut 'translate-frame-nested' $clip
     Close-Browser;$p=$null
     $plain=[IO.File]::ReadAllText($file)
     if($plain.Contains('Ordinary selected thyme') -or $plain.Contains($landing)){throw 'Ordinary browser profile retained translation payload/destination'}
@@ -495,9 +519,9 @@ try{
     }
     [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone
-    if([ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -ne [IntPtr]::Zero -or
-       @(Provider-Children).Count -ne 0 -or $trip.Attempts -ne $privateProxy -or
-       [PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Private selection caused a handoff'}
+    Assert-FixtureForeground
+    [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
+    Assert-NoTranslation 'private-shortcut' $privateProxy $clip
     Close-Browser;$p=$null
     Set-TranslationNativeStage 'profile-isolation'
     if((Get-FileHash -LiteralPath $file).Hash -cne $hash){throw 'Private attempt changed the ordinary profile'}

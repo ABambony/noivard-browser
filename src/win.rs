@@ -287,6 +287,8 @@ pub enum Event {
     EditMenu(H),
     PageMenu(usize, web::context::Request),
     TranslateSelection(usize, Option<String>),
+    TranslateChord(usize, u64, u64, u64),
+    TranslateCdp(usize, u64, H, Option<String>),
     OpenTypedTab(H),
     Move,
     Click(i32, i32, u32),
@@ -626,6 +628,10 @@ unsafe extern "system" fn proc(h: H, m: u32, w: H, l: H) -> H {
         _ => return DefWindowProcW(h, m, w, l),
     }
     0
+}
+pub unsafe fn translate_chord(k: i32) -> bool {
+    k == 89 && GetKeyState(17) < 0 && GetKeyState(18) < 0 && GetKeyState(16) >= 0
+        && GetKeyState(0xa5) >= 0 && GetKeyState(0x5b) >= 0 && GetKeyState(0x5c) >= 0
 }
 pub unsafe fn shortcut(k: i32) -> Option<Event> {
     if k == 27 && SCENE.with(|s| s.borrow().as_ref().is_some_and(|s| s.utility_window.is_some())) {
@@ -3549,6 +3555,18 @@ impl Frame {
                         }
                     }
                     continue;
+                }
+                Event::TranslateChord(tab, controller, document, at) => {
+                    self.begin_owned_translation(a, tab, controller, document, at);
+                }
+                Event::TranslateCdp(tab, tag, phase, result) => {
+                    if matches!(phase, 0 | 1 | 4) {
+                        if let Some(raw) = result {
+                            self.web.translation_setup(tab, tag, phase, &raw);
+                        }
+                        continue;
+                    }
+                    if !self.finish_owned_translation(a, tab, tag, phase, result.as_deref()) { continue; }
                 }
                 Event::TranslateSelection(sequence, result) => {
                     if !self.finish_translation(a, sequence, result) {

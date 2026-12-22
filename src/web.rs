@@ -96,6 +96,7 @@ unsafe fn strval(p: H, i: usize) -> String {
 }
 thread_local! {
  static FIND_DOCUMENTS:RefCell<HashMap<usize,u64>>=Default::default();
+ static TRANSLATE_CONTEXTS:RefCell<HashMap<u64,HashMap<String,String>>>=Default::default();
  static ADDRESS_DOCUMENTS:RefCell<HashMap<usize,(u64,omnibox_readout::Document)>>=Default::default();
  static FIND_EPOCH:Cell<u64>=const{Cell::new(0)};
  static READY:Cell<Option<H>>=const{Cell::new(None)};
@@ -310,6 +311,66 @@ unsafe extern "system" fn translate_selection_result(
     }
     signal(Event::TranslateSelection((*handler).env as usize, result));
     0
+}
+unsafe fn bounded_protocol_json(raw: *const u16, max: usize) -> Option<String> {
+    if raw.is_null() { return None; }
+    let mut n = 0;
+    while n <= max && *raw.add(n) != 0 { n += 1; }
+    if n > max { return None; }
+    String::from_utf16(std::slice::from_raw_parts(raw, n)).ok()
+}
+unsafe extern "system" fn translation_world(h: *mut Handler, _: H, args: H) -> i32 {
+    if args == 0 { return 0; }
+    let mut raw: H = 0;
+    let result = call!(args,3,*mut H=>&mut raw);
+    let context = if result >= 0 {
+        bounded_protocol_json(raw as _, 2048).as_deref().and_then(translate_owned::context)
+    } else { None };
+    if raw != 0 { CoTaskMemFree(raw); }
+    if let Some((frame, unique)) = context {
+        TRANSLATE_CONTEXTS.with(|m| {
+            if let Some(owner) = m.borrow_mut().get_mut(&(*h).address_owner) {
+                if owner.len() < 32 || owner.contains_key(&frame) { owner.insert(frame, unique); }
+            }
+        });
+    }
+    0
+}
+unsafe extern "system" fn translation_cdp_reply(h: *mut Handler, hr: i32, raw: *const u16) -> i32 {
+    let result = if hr >= 0 { bounded_protocol_json(raw, translate_owned::MAX_FRAME) } else { None };
+    signal(Event::TranslateCdp((*h).tab, (*h).find_tag, (*h).env, result));
+    0
+}
+struct TranslationEvents(H, i64, u64);
+impl Drop for TranslationEvents {
+    fn drop(&mut self) {
+        TRANSLATE_CONTEXTS.with(|m| { m.borrow_mut().remove(&self.2); });
+        unsafe { call!(self.0,4,i64=>self.1); dropref(self.0); }
+    }
+}
+unsafe fn translation_listen(page: H, id: usize, owner: u64) -> Option<TranslationEvents> {
+    // WebView2 SDK 1.0.2903.40: receiver factory slot 42, add/remove 3/4.
+    let mut receiver: H = 0;
+    let hr = call!(page,42,*const u16=>wide("Runtime.executionContextCreated").as_ptr(),*mut H=>&mut receiver);
+    if hr < 0 || receiver == 0 { dropref(receiver); return None; }
+    let cb = cb(0xe2fda4be5456406ca2613d452138362c, id, 0);
+    let handler = &mut *(cb.0 as *mut Handler);
+    handler.vt[3] = translation_world as *const () as H;
+    handler.address_owner = owner;
+    let mut token = 0i64;
+    if call!(receiver,3,H=>cb.0,*mut i64=>&mut token) < 0 {
+        dropref(receiver);
+        return None;
+    }
+    TRANSLATE_CONTEXTS.with(|m| { m.borrow_mut().insert(owner, HashMap::new()); });
+    Some(TranslationEvents(receiver, token, owner))
+}
+unsafe fn translation_cdp(page: H, id: usize, tag: u64, phase: H, method: &str, params: &str) -> bool {
+    let callback = cb(CallDevToolsProtocolMethodCompletedHandler, id, phase);
+    let handler = &mut *(callback.0 as *mut Handler);
+    handler.vt[3] = translation_cdp_reply as *const () as H;
+    handler.find_tag = tag;
+    call!(page,36,*const u16=>wide(method).as_ptr(),*const u16=>wide(params).as_ptr(),H=>callback.0) >= 0
 }
 unsafe extern "system" fn suspended(s: *mut Handler, _: i32, _: i32) -> i32 {
     if let Some(pending) = (*s).suspend_pending.as_ref().and_then(Weak::upgrade) {
@@ -606,7 +667,20 @@ unsafe extern "system" fn invoke(s: *mut Handler, v: H, a: H) -> i32 {
             }
         } else if h.kind == AcceleratorKeyPressedEventHandler {
             if matches!(get(a, 3), 0 | 2) {
-                if let Some(e) = win::shortcut(get(a, 4)) {
+                let key = get(a, 4);
+                if h.env != 0 && win::translate_chord(key) {
+                    // COREWEBVIEW2_PHYSICAL_KEY_STATUS, SDK slot 6.
+                    // Do not handle this key: the renderer must witness the
+                    // same trusted nonrepeat event in its isolated root.
+                    let mut physical = [0i32; 6];
+                    if call!(a,6,*mut i32=>physical.as_mut_ptr()) >= 0
+                        && physical[0] == 1 && physical[4] == 0 && physical[5] == 0 {
+                        if let (Some(generation), Ok(at)) =
+                            (find_document(id), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)) {
+                            signal(Event::TranslateChord(id, h.address_owner, generation, at.as_millis() as u64));
+                        }
+                    }
+                } else if let Some(e) = win::shortcut(key) {
                     call!(a,8,i32=>1);
                     signal(e)
                 }
@@ -752,7 +826,7 @@ pub unsafe fn save_as(a: H, d: H, path: Option<&str>, ask: bool) -> Option<Opera
 unsafe fn listen(p: H, idx: usize, kind: u128, id: usize, env: H) {
     let c = cb(kind, id, env);
     if [NavigationStartingEventHandler, NavigationCompletedEventHandler,
-        SourceChangedEventHandler, DocumentTitleChangedEventHandler].contains(&kind)
+        SourceChangedEventHandler, DocumentTitleChangedEventHandler, AcceleratorKeyPressedEventHandler].contains(&kind)
     {
         let owner = ADDRESS_DOCUMENTS.with(|m| m.borrow().get(&id).map_or(0, |x| x.0));
         (*(c.0 as *mut Handler)).address_owner = owner;
@@ -775,6 +849,8 @@ unsafe fn wait(hr: i32) -> H {
 }
 struct Page {
     find_controller: u64,
+    translation_events: Option<TranslationEvents>,
+    translation_ready: bool,
     host: win::service_host::WebHost,
     c: H,
     v: H,
@@ -790,6 +866,7 @@ struct Page {
 }
 impl Drop for Page {
     fn drop(&mut self) {
+        self.translation_events.take();
         unsafe {
             if self.memory_policy.low && self.memory != 0 && !self.suspend_pending.get() {
                 // Best-effort only; a user-requested close is never blocked by a hint.
@@ -1028,7 +1105,12 @@ impl Engine {
         let controller = new_find_document(id);
         ADDRESS_DOCUMENTS.with(|m| m.borrow_mut().insert(id, (controller, Default::default())));
         listen(c, 15, FocusChangedEventHandler, id, 0);
-        listen(c, 19, AcceleratorKeyPressedEventHandler, id, self.env);
+        let translation_events = if a.private { None } else { translation_listen(v, id, controller) };
+        if translation_events.is_some() {
+            // Runtime.enable reply is processed before installing the script.
+            translation_cdp(v, id, controller, 0, "Runtime.enable", "{}");
+        }
+        listen(c, 19, AcceleratorKeyPressedEventHandler, id, if translation_events.is_some() { 1 } else { 0 });
         for (idx, kind) in [
             (7, NavigationStartingEventHandler),
             (9, ContentLoadingEventHandler),
@@ -1091,6 +1173,8 @@ impl Engine {
             id,
             Page {
                 find_controller: controller,
+                translation_events,
+                translation_ready: false,
                 host,
                 c,
                 v,
@@ -1164,6 +1248,31 @@ impl Engine {
             // playback from muted documents; this is not an output peak meter.
             p.audio != 0 && get(p.audio, 87) != 0
         })
+    }
+    pub(crate) unsafe fn translation_setup(&mut self, id: usize, controller: u64, phase: H, raw: &str) {
+        let Some(p) = self.pages.get_mut(&id).filter(|p| p.find_controller == controller && p.translation_events.is_some()) else { return; };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else { return; };
+        let empty = parsed.as_object().is_some_and(|m| m.is_empty());
+        if phase == 0 && empty {
+            translation_cdp(p.v, id, controller, 1, "Page.enable", "{}");
+        } else if phase == 1 && empty {
+            translation_cdp(p.v, id, controller, 4, "Page.addScriptToEvaluateOnNewDocument", &translate_owned::install_script().to_string());
+        } else if phase == 4 && parsed.get("identifier").and_then(serde_json::Value::as_str).is_some_and(|t| !t.is_empty() && t.len() <= 128) {
+            p.translation_ready = true;
+        }
+    }
+    pub(crate) unsafe fn translation_root(&self, ticket: &page_find::Ticket, tag: u64, a: &App) -> bool {
+        if !self.find_valid(ticket, a) { return false; }
+        let Some(p) = self.pages.get(&ticket.tab).filter(|p| p.translation_ready) else { return false; };
+        translation_cdp(p.v, ticket.tab, tag, 2, "Page.getFrameTree", "{}")
+    }
+    pub(crate) unsafe fn translation_read(&self, ticket: &page_find::Ticket, tag: u64, frame: &str, at: u64, a: &App) -> bool {
+        if !self.find_valid(ticket, a) { return false; }
+        let Some(p) = self.pages.get(&ticket.tab).filter(|p| p.translation_ready) else { return false; };
+        let world = TRANSLATE_CONTEXTS.with(|m| m.borrow().get(&ticket.controller).and_then(|c| c.get(frame)).cloned());
+        let Some(world) = world else { return false; };
+        let request = translate_owned::evaluate(&world, &ticket.url, at);
+        translation_cdp(p.v, ticket.tab, tag, 3, "Runtime.evaluate", &request.to_string())
     }
     pub(crate) unsafe fn probe_translation_selection(
         &self, ticket: &page_find::Ticket, sequence: usize, a: &App,

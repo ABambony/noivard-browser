@@ -43,6 +43,7 @@ mod tab_history;
 mod suggestions;
 mod typography;
 mod translate;
+mod translate_owned;
 mod workspace;
 mod workspace_window;
 mod tab_lineage;

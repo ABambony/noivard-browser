@@ -1,0 +1,104 @@
+//! Fixed browser-driven CDP messages for the ordinary-document shortcut.
+//! Never accept a page message, arbitrary expression, or numeric context ID.
+use serde_json::{json, Value};
+
+pub const WORLD: &str = "NOIVARD.main.selection.v1";
+pub const MAX_FRAME: usize = 16 * 1024;
+pub const MAX_RESULT: usize = crate::translate::MAX_BRIDGE_RESULT + 512;
+
+pub fn install_script() -> Value {
+    json!({
+        "source": include_str!("translate_witness.js").replace("/* SELECTION */", include_str!("translate_selection.js")),
+        "worldName": WORLD,
+        "runImmediately": true
+    })
+}
+
+fn ident(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+pub fn root(raw: &str, source: &str) -> Option<String> {
+    if raw.len() > MAX_FRAME { return None; }
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let tree = v.get("frameTree")?.as_object()?;
+    // Deliberately only frame-free pages in the first version. The private
+    // world also requires a real key delivered to the very same root document.
+    if tree.get("childFrames").is_some_and(|c| !c.as_array().is_some_and(Vec::is_empty)) { return None; }
+    let f = tree.get("frame")?.as_object()?;
+    if f.contains_key("parentId") { return None; }
+    let url = f.get("url")?.as_str()?;
+    let fragment = match f.get("urlFragment") {
+        Some(x) => x.as_str().filter(|x| x.is_empty() || x.starts_with('#'))?,
+        None => "",
+    };
+    if url.len() > 8192 || fragment.len() > 8192 || format!("{url}{fragment}") != source { return None; }
+    f.get("id")?.as_str().filter(|s| ident(s)).map(str::to_owned)
+}
+
+pub fn context(raw: &str) -> Option<(String, String)> {
+    if raw.len() > 2048 { return None; }
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let c = v.get("context")?;
+    if c.get("name")?.as_str()? != WORLD { return None; }
+    let aux = c.get("auxData")?;
+    if aux.get("isDefault")?.as_bool()? || aux.get("type")?.as_str()? != "isolated" { return None; }
+    let frame = aux.get("frameId")?.as_str().filter(|s| ident(s))?;
+    let unique = c.get("uniqueId")?.as_str().filter(|s| ident(s))?;
+    Some((frame.to_owned(), unique.to_owned()))
+}
+
+pub fn evaluate(context: &str, source: &str, after_ms: u64) -> Value {
+    // The only dynamic parameters are inert JSON string and integer data
+    // inside a fixed call to the isolated world's private, frozen capability.
+    json!({
+        "expression": format!("globalThis.noivardMainSelectionV1?.take({}, {}) ?? null", json!(source), after_ms),
+        "uniqueContextId": context, "returnByValue": true, "awaitPromise": true,
+        "silent": true, "userGesture": false, "includeCommandLineAPI": false
+    })
+}
+
+pub fn reply(raw: &str) -> Result<String, &'static str> {
+    let no = crate::translate::EMPTY;
+    if raw.len() > MAX_RESULT * 3 { return Err(no); }
+    let outer: Value = serde_json::from_str(raw).map_err(|_| no)?;
+    if outer.get("exceptionDetails").is_some() { return Err(no); }
+    let result = outer.get("result").ok_or(no)?;
+    if result.get("type").and_then(Value::as_str) != Some("object") ||
+        result.get("subtype").is_some() || result.get("objectId").is_some() { return Err(no); }
+    let value = result.get("value").ok_or(no)?;
+    crate::translate::decode_probe(&value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn root_matches_exact_document_never_child_or_same_url_frame() {
+        const SOURCE: &str = "https://a.test/";
+        let tree = |kids: Value, url: &str| json!({"frameTree":{"frame":{"id":"R1","url":url}, "childFrames":kids}}).to_string();
+        assert_eq!(root(&tree(json!([]), SOURCE),SOURCE).as_deref(),Some("R1"));
+        assert!(root(&tree(json!([{"frame":{"id":"same","url":SOURCE}}]), SOURCE),SOURCE).is_none());
+        assert!(root(&tree(Value::Null,SOURCE),SOURCE).is_none());
+        assert!(root(&tree(json!([]),"https://b.test/"),SOURCE).is_none());
+        let f = json!({"frameTree":{"frame":{"id":"R1","url":SOURCE,"urlFragment":"#a"}}}).to_string();
+        assert_eq!(root(&f,"https://a.test/#a").as_deref(),Some("R1"));
+        assert!(root(&f,SOURCE).is_none());
+    }
+    #[test]
+    fn no_plain_context_or_exception_possible() {
+        let context_json = |aux: Value| json!({"context":{"id":4,"name":WORLD,"uniqueId":"-123.5","auxData":aux}}).to_string();
+        assert_eq!(context(&context_json(json!({"isDefault":false,"type":"isolated","frameId":"A"}))),
+            Some(("A".into(),"-123.5".into())));
+        assert!(context(&context_json(json!({"isDefault":true,"type":"default","frameId":"A"}))).is_none());
+        assert!(context(&context_json(json!({"isDefault":false,"type":"isolated","frameId":5}))).is_none());
+        assert_eq!(evaluate("-123.5","https://a.test/?s=%22",120)["uniqueContextId"],"-123.5");
+        assert!(evaluate("-123.5","https://a.test/",0).get("contextId").is_none());
+        assert_eq!(reply(r#"{"result":{"type":"object","value":{"status":"ok","text":"hello"}}}"#),Ok("hello".into()));
+        for invalid in [r#"{"result":{"type":"object","subtype":"null","value":null}}"#,
+            r#"{"result":{"type":"object","objectId":"A"}}"#,
+            r#"{"exceptionDetails":{},"result":{"type":"object","value":{"status":"ok","text":"bad"}}}"#] {
+            assert!(reply(invalid).is_err());
+        }
+    }
+}

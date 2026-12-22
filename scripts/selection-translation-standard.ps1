@@ -4,7 +4,6 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'smoke-standard-user.ps1')
 . (Join-Path $PSScriptRoot 'selection-translation-broker.ps1')
 . (Join-Path $PSScriptRoot 'selection-translation-egress.ps1')
-. (Join-Path $PSScriptRoot 'translation-fixed-context.ps1')
 Assert-SmokeHostedController
 if(!$env:RUNNER_TEMP -or $env:EXPECTED_SOURCE -cnotmatch '\A[0-9a-f]{40}\z' -or $env:EXPECTED_SOURCE -cne $env:GITHUB_SHA -or
    $env:EXPECTED_VERSION -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or
@@ -27,11 +26,10 @@ $session=[Diagnostics.Process]::GetCurrentProcess().SessionId
 $nonce=[guid]::NewGuid().ToString('N')
 $planned=Join-Path $public.FullName ('NoivardTranslation-'+$nonce)
 $account=$null;$child=$null;$stage=$null;$results=$null;$fence=$null;$knownPrivateWeb=$null;$armed=$null;$positive=$false
-$fencedImage=$null;$fixtureExecutable=$null;$fixedContext=$null
-$fixedRules=[Collections.Generic.List[object]]::new()
+$fencedImage=$null;$fixtureExecutable=$null
 $pinnedDirectories=[Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
 
-function Read-TranslationWorkerEvidence([ValidateSet('arm-request.json','positive-request.json','worker-result.json','typed-context-result.json','fixed-context-result.json')][string]$Leaf) {
+function Read-TranslationWorkerEvidence([ValidateSet('arm-request.json','positive-request.json','worker-result.json')][string]$Leaf) {
     # The elevated controller never replays the worker log or opens a path
     # supplied by its records: the common reader uses a single native handle,
     # a stable protected directory, no reparse/link and a strict size limit.
@@ -138,27 +136,11 @@ try{
     }
     $files=@('selection-translation-standard-worker.ps1','selection-translation-broker.ps1','selection-translation-egress.ps1',
         'selection-translate-smoke.ps1','page-tools-profile.ps1','smoke-medium-browser.ps1','smoke-medium-browser.cs',
-        'service-smoke.cs','browser-import-fixture.cs','omnibox-fixture.cs','page-tools-fixture.cs','page-tools-origin.cs',
-        'translation-typed-context.ps1','translation-typed-context.cs')
+        'service-smoke.cs','browser-import-fixture.cs','omnibox-fixture.cs','page-tools-fixture.cs','page-tools-origin.cs')
     foreach($name in $files){
         $file=Get-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Force
         if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Translation source staging refused a redirected file'}
         Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $stage $name)
-    }
-    . (Join-Path $stage 'translation-typed-context.ps1')
-    try{
-        Install-TypedTranslationProbe $stage (Join-Path $stage 'translation-typed-context.cs')
-    }catch{
-        Write-Warning 'Typed WebView2 diagnostic FAIL: preparation or pinned SDK unavailable. Mandatory translation qualification still runs.'
-    }
-    if(Test-Path -LiteralPath (Join-Path $stage 'NOIVARD.TypedContext.exe') -PathType Leaf){
-        $script:fixedContextStage='setup'
-        try{
-            $fixedContext=Install-FixedTranslationProbe $stage $root $pinnedDirectories $fixedRules $nonce
-            Write-Host 'Prepared Microsoft Fixed Version 159.0.4402.78 with six independently verified, universal outbound fences.'
-        }catch{
-            Write-Warning "Fixed Version typed comparison unavailable at $fixedContextStage. Mandatory translation still runs."
-        }
     }
     $stagedSetup=Join-Path $stage 'NOIVARD-Setup.exe'
     Copy-Item -LiteralPath $setup.FullName -Destination $stagedSetup
@@ -199,60 +181,6 @@ try{
     if(!$child.WaitForExit(0)){throw 'Ordinary-user translation smoke exceeded its bounded runtime'}
     $workerExit=$child.ReadExitCode()
     if($null -eq $workerExit){throw 'No verified ordinary-user translation exit code'}
-    # This observation is independent of and cannot grant qualification.
-    # Neither runtime paths nor raw worker output are reported here.
-    try{
-        $typed=Read-TranslationWorkerEvidence 'typed-context-result.json'
-        if($armed -and $typed -and $typed.Count -eq 7 -and $typed.nonce -ceq $nonce -and
-           $typed.status -ceq 'observed' -and $typed.version -cmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\z' -and
-           $typed.imageHash -cmatch '\A[0-9a-f]{64}\z' -and $typed.top -cmatch '\Am[01]s[01]e[01]k[01]u[012]\z' -and
-           $typed.same -cmatch '\A(?:m[01]s[01]e[01]k[01]u[012]|failed-(?:navigation|document|focus|input|selection|menu))\z' -and
-           $typed.nested -cmatch '\A(?:m[01]s[01]e[01]k[01]u[012]|failed-(?:navigation|document|focus|input|selection|menu))\z'){
-            $signedImage=Get-Item -LiteralPath $armed.Runtime.ExecutablePath
-            if($signedImage.VersionInfo.FileVersion -cne $typed.version -or
-               ($signedImage.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-               (Get-FileHash -LiteralPath $signedImage.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $typed.imageHash){
-                throw 'Typed runtime identity differs from certified image'
-            }
-            Write-Host "Typed SDK 1.0.2903.40 runtime $($typed.version) sha256 $($typed.imageHash): top=$($typed.top), same-url-iframe=$($typed.same), nested-iframe=$($typed.nested) (m=main,s=selection,e=editable,k=selected-text,u=frame-URI absent/equal/different)"
-        }elseif($typed -and $typed.nonce -ceq $nonce -and $typed.status -cin
-            'unavailable','typed-runtime-path','typed-runtime-signature','typed-runtime-version','typed-runtime-hash',
-            'ordinary-image-mismatch','typed-environment-override','typed-registry-override','typed-staged-executable',
-            'typed-scratch-directory','typed-local-origin','typed-host-launch','typed-host-identity','typed-host-supervision',
-            'typed-host-failed','typed-record-invalid','typed-cleanup-failed'){
-            Write-Warning "Typed WebView2 diagnostic FAIL: $($typed.status)."
-        }else{
-            Write-Warning 'Typed WebView2 diagnostic FAIL: no verified typed evidence.'
-        }
-    }catch{
-        Write-Warning 'Typed WebView2 diagnostic FAIL: rejected typed evidence.'
-    }
-    if($fixedContext){
-        try{
-            $fixed=Read-TranslationWorkerEvidence 'fixed-context-result.json'
-            if($fixed -and $fixed.Count -eq 7 -and $fixed.nonce -ceq $nonce -and $fixed.status -ceq 'observed' -and
-               $fixed.version -ceq $fixedContext.version -and $fixed.imageHash -ceq $fixedContext.sha256 -and
-               $fixed.top -cmatch '\Am[01]s[01]e[01]k[01]u[012]\z' -and
-               $fixed.same -cmatch '\A(?:m[01]s[01]e[01]k[01]u[012]|failed-(?:navigation|document|focus|input|selection|menu))\z' -and
-               $fixed.nested -cmatch '\A(?:m[01]s[01]e[01]k[01]u[012]|failed-(?:navigation|document|focus|input|selection|menu))\z'){
-                foreach($rule in $fixedRules){Test-TranslationEgressPolicy $rule.Name $rule.Image}
-                if([TranslationControllerFile]::Sha256($fixedContext.image) -cne $fixed.imageHash){
-                    throw 'Fixed runtime image changed after proof'
-                }
-                Write-Host "Typed SDK 1.0.2903.40 independently fenced FIXED runtime $($fixed.version) sha256 $($fixed.imageHash): top=$($fixed.top), same-url-iframe=$($fixed.same), nested-iframe=$($fixed.nested)"
-            }elseif($fixed -and $fixed.nonce -ceq $nonce -and $fixed.status -cin
-              'typed-runtime-path','typed-runtime-signature','typed-runtime-version','typed-runtime-hash','fixed-permit-mismatch',
-              'typed-environment-override','typed-registry-override','typed-staged-executable','typed-scratch-directory',
-              'typed-local-origin','typed-host-launch','typed-host-identity','typed-host-supervision',
-              'typed-host-failed','typed-record-invalid','typed-cleanup-failed'){
-                Write-Warning "Fixed Version typed comparison failed at $($fixed.status)."
-            }else{
-                Write-Warning 'Fixed Version typed comparison returned no verified evidence.'
-            }
-        }catch{
-            Write-Warning 'Fixed Version typed comparison rejected the evidence or the effective fence.'
-        }
-    }
     $complete=Read-TranslationWorkerEvidence 'worker-result.json'
     if($workerExit -ne 0 -or !$armed -or !$positive -or !$complete -or
        $complete.nonce -cne $nonce -or $complete.status -cne 'passed' -or $complete.checkpoint -cne 'native'){
@@ -288,6 +216,9 @@ try{
             'provider-handoff-connect','provider-handoff-clipboard','provider-handoff-close',
             'editable-foreground','editable-select','editable-refusal','private-ready','private-foreground',
             'private-select','private-select-range-count','private-select-collapsed','private-select-mismatch',
+            'default-consent-shortcut','provider-consent-shortcut','native-right-click-before',
+            'editable-shortcut','private-shortcut','frame-navigation','frame-select',
+            'frame-select-range-count','frame-select-collapsed','frame-select-mismatch','frame-selection','frame-shortcut',
             'private-refusal','profile-isolation','native-proof'))){
             $detail=$complete.detail
         }
@@ -313,7 +244,6 @@ try{
         # SID, including independent provider children not returned to the UI
         # worker. If cleanup cannot be verified, do not remove the fence.
         if($account){Remove-SmokeStandardAccount -Account $account}
-        if($fixedRules.Count){Remove-FixedTranslationProbeFences $fixedRules $account.Sid.Value}
         if($fence){
             if(Get-TranslationPrivateRuntime $knownPrivateWeb){throw 'Private runtime still active; leaving the outbound fence in place'}
             Assert-TranslationImagesStopped $account.Sid.Value $fixtureExecutable $fencedImage
