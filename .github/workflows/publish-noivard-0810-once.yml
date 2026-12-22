@@ -1,0 +1,230 @@
+name: Publish qualified NOIVARD 0.8.10 once
+
+on:
+  push:
+    branches: [release-noivard-0810-once]
+    paths: ['.github/workflows/publish-noivard-0810-once.yml']
+
+permissions: {}
+concurrency:
+  group: noivard-0810-single-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'ABambony/noivard-browser' &&
+      github.repository_id == '1503862716' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/release-noivard-0810-once' &&
+      github.event.before == '3f3c6ff380b32daf37ad848f3b4f860c0ee3f79e' &&
+      github.event.created == false && github.event.deleted == false &&
+      github.event.forced == false && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      SOURCE: 3f3c6ff380b32daf37ad848f3b4f860c0ee3f79e
+      QUALIFY_BRANCH: noivard-qualify-0.8.10
+      BUILD_RUN: '51142425974'
+      WORKFLOW_ID: '460921566'
+      WORKFLOW_FILE: .github/workflows/publish-noivard-0810-once.yml
+      INSTALLER_ID: '17581698380'
+      EXPECTED_ZIP: sha256:f922ad731528d0960dd0b8a731ef52d919f4f7e731080d5b42d5ffc7ac3f5dee
+      EXPECTED_EXE: 6662230c0a5637cff5ca18c58873765646edcd59e9ec551033f01940be13b209
+      CAPTURE_ID: '17583187157'
+      CAPTURE_ZIP: sha256:dce067b9eb9c7a849501335eb0aa1589177a70f3cb0e575bcb017941257d0ece
+      TAG: v0.8.10
+      ASSET: NOIVARD-Setup.exe
+      TITLE: NOIVARD Browser 0.8.10 · Windows x64
+
+    steps:
+      - name: Verify the branch delta and full immutable Windows qualification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/commits/$GITHUB_SHA" |
+            jq -e --arg before "$SOURCE" --arg sha "$GITHUB_SHA" --arg file "$WORKFLOW_FILE" '
+              .sha == $sha and (.parents | length) == 1 and .parents[0].sha == $before and
+              (.files | length) == 1 and .files[0].filename == $file and .files[0].status == "added"' >/dev/null
+          gh api "$repo/git/ref/heads/main" |
+            jq -e --arg sha "$SOURCE" '.ref == "refs/heads/main" and .object.type == "commit" and .object.sha == $sha' >/dev/null
+          gh api "$repo/actions/workflows/$WORKFLOW_ID" |
+            jq -e --argjson id "$WORKFLOW_ID" '.id == $id and .path == ".github/workflows/release.yml"' >/dev/null
+          gh api "$repo/actions/runs/$BUILD_RUN" |
+            jq -e --arg sha "$SOURCE" --arg branch "$QUALIFY_BRANCH" --arg repo "$GITHUB_REPOSITORY" \
+              --argjson id "$BUILD_RUN" --argjson workflow "$WORKFLOW_ID" '
+              .id == $id and .workflow_id == $workflow and .repository.full_name == $repo and
+              .head_repository.full_name == $repo and .head_sha == $sha and .head_branch == $branch and
+              .event == "push" and .run_attempt == 1 and .status == "completed" and .conclusion == "success"' >/dev/null
+          gh api "$repo/actions/runs/$BUILD_RUN/attempts/1/jobs?per_page=100" |
+            jq -e --argjson run "$BUILD_RUN" '
+              def job($id; $name; $checks):
+                [.jobs[] | select(.id == $id and .run_id == $run and .name == $name and
+                  .status == "completed" and .conclusion == "success")] |
+                length == 1 and
+                (.[0].steps as $steps | all($checks[]; . as $check |
+                  any($steps[]; .name == $check and .status == "completed" and .conclusion == "success")));
+              job(157941383754; "build"; [
+                "Check local page script boundaries", "Test and package", "Run actions/upload-artifact@v4",
+                "Require the immutable installer artifact ID"
+              ]) and job(157941383158; "Native Windows session regression"; [
+                "Verify last-window session ownership and native Cyrillic Settings fonts"
+              ]) and job(157943517019; "smoke"; [
+                "Verify source and downloaded installer before launching it",
+                "Exercise interactive setup, upgrade, repair and removal",
+                "Check browser menus and toolbar preferences",
+                "Install, open JavaScript page, reinstall and uninstall as a standard user",
+                "Record the exact installer that passed all Windows smoke tests"
+              ]) and job(157943517117; "qualify-private-candidate"; [
+                "Verify exact candidate and pinned source before use",
+                "Migrate a real disposable 0.8.7 installation",
+                "Verify the installed Stable executable used by native qualification",
+                "Exercise regular and private theme pairs on the installed candidate",
+                "Test harmless extension in isolated WebView2 profile",
+                "Exercise local page search on the installed candidate",
+                "Check native translation consent as a standard user behind a non-forwarding loopback proxy",
+                "Check installed Guide native refusal without public navigation",
+                "Record the exact installer that passed expanded qualification"
+              ])' >/dev/null
+          gh api "$repo/actions/runs/$BUILD_RUN/artifacts?per_page=100" |
+            jq -e --arg sha "$SOURCE" --arg branch "$QUALIFY_BRANCH" --argjson run "$BUILD_RUN" \
+              --argjson rid "$GITHUB_REPOSITORY_ID" --argjson installer "$INSTALLER_ID" --arg zip "$EXPECTED_ZIP" \
+              --argjson capture "$CAPTURE_ID" --arg capture_zip "$CAPTURE_ZIP" '
+              def exact($id; $name; $digest; $size):
+                [.artifacts[] | select(.id == $id and .name == $name and .expired == false and
+                  .digest == $digest and .size_in_bytes == $size and .workflow_run.id == $run and
+                  .workflow_run.repository_id == $rid and .workflow_run.head_repository_id == $rid and
+                  .workflow_run.head_branch == $branch and .workflow_run.head_sha == $sha)] | length == 1;
+              exact($installer; "windows-installer-1"; $zip; 12560785) and
+              exact($capture; "qualification-windows-1"; $capture_zip; 2992079)' >/dev/null
+
+      - name: Verify the exact installer archive bytes before extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive=$(mktemp)
+          trap 'rm -f "$archive"' EXIT
+          curl --silent --show-error --fail --location --max-redirs 3 --max-time 90 --max-filesize 20000000 \
+            --proto '=https' --proto-redir '=https' --header 'Accept: application/vnd.github+json' \
+            --header "Authorization: Bearer $GH_TOKEN" --output "$archive" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$INSTALLER_ID/zip"
+          printf '%s  %s\n' "${EXPECTED_ZIP#sha256:}" "$archive" | sha256sum --check --strict
+          python3 - "$archive" "$EXPECTED_EXE" "$ASSET" <<'PY'
+          import hashlib, stat, sys, zipfile
+          path, sha, expected = sys.argv[1:]
+          with zipfile.ZipFile(path) as archive:
+              entries = archive.infolist()
+              if len(entries) != 1 or entries[0].filename != expected:
+                  sys.exit("Installer archive must contain only the exact installer")
+              entry = entries[0]
+              if entry.is_dir() or stat.S_ISLNK(entry.external_attr >> 16) or not 0 < entry.file_size <= 20_000_000:
+                  sys.exit("Unexpected installer archive member")
+              with archive.open(entry) as installer:
+                  if hashlib.file_digest(installer, "sha256").hexdigest() != sha:
+                      sys.exit("Installer digest differs from full qualification")
+          PY
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          repository: ABambony/noivard-browser
+          run-id: '51142425974'
+          artifact-ids: '17581698380'
+          path: dist
+          merge-multiple: true
+
+      - name: Publish only the verified installer and prove the live release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          installer="dist/$ASSET"
+          [[ -f "$installer" && ! -L "$installer" ]]
+          printf '%s  %s\n' "$EXPECTED_EXE" "$installer" | sha256sum --check --strict
+          size=$(stat -c '%s' "$installer")
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          api_absent() {
+            local status
+            status=$(curl --silent --show-error --max-time 25 --output /dev/null --write-out '%{http_code}' \
+              --proto '=https' --header 'Accept: application/vnd.github+json' --header "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/$repo/$1")
+            [[ "$status" == 404 ]] || { echo "::error::Expected absent $1, got HTTP $status"; return 1; }
+          }
+          assert_main() {
+            gh api "$repo/git/ref/heads/main" |
+              jq -e --arg sha "$SOURCE" '.ref == "refs/heads/main" and .object.type == "commit" and .object.sha == $sha' >/dev/null
+          }
+          assert_tag() {
+            gh api "$repo/git/ref/tags/$TAG" |
+              jq -e --arg sha "$SOURCE" --arg ref "refs/tags/$TAG" '.ref == $ref and .object.type == "commit" and .object.sha == $sha' >/dev/null
+          }
+          assert_asset() {
+            jq -e --arg tag "$TAG" --arg title "$TITLE" --arg asset "$ASSET" \
+              --arg digest "sha256:$EXPECTED_EXE" --argjson size "$size" --argjson draft "$1" '
+                .tag_name == $tag and .name == $title and
+                .draft == $draft and .prerelease == false and (.assets | length) == 1 and
+                .assets[0].name == $asset and .assets[0].state == "uploaded" and
+                .assets[0].size == $size and .assets[0].digest == $digest' >/dev/null
+          }
+          assert_main
+          api_absent "releases/tags/$TAG"
+          api_absent "git/ref/tags/$TAG"
+          gh api --paginate "$repo/releases?per_page=100" |
+            jq -se --arg tag "$TAG" 'map(.[]) | all(.[]; .tag_name != $tag)' >/dev/null
+          cat > "$scratch/notes.md" <<'NOTES'
+          ### Что нового
+          - Переработаны настройки, адресная строка, меню, Табло и боковая панель инструментов. Панель можно закрепить, показывать у левого края или выключить.
+          - Добавлены живые группы вкладок со своим селектором и восстановлением в обычной сессии. Восстановление всех окон остаётся в Preview. Есть новая тема «НАШИНСКАЯ».
+          - Щит переехал в адресную строку. На поддерживаемом WebView2 можно очистить данные текущего сайта без cookies и управлять отдельными сохранёнными разрешениями.
+          - Перевод выделения открывается по Ctrl+Alt+Y (физическая Y в QWERTY). Сначала появляется подтверждение; NOIVARD не отправляет текст автоматически. В приватных окнах перевод отключён.
+
+          ### Установка
+          Скачайте `NOIVARD-Setup.exe` для Windows 10/11 x64. При обновлении закройте браузер и запустите установщик поверх прежней версии; профиль удалять не нужно. Для открытия сайтов нужен Microsoft Edge WebView2 Runtime. Установщик не подписан: Windows может показать SmartScreen.
+
+          [Проверки точной Windows-сборки](https://github.com/ABambony/noivard-browser/actions/runs/51142425974) · [Возможности и сочетания клавиш](https://github.com/ABambony/noivard-browser/blob/v0.8.10/README.md)
+          NOTES
+
+          # Claim the verified commit as an exact new tag. A racing existing
+          # tag causes this atomic create to fail, never silently redirect.
+          assert_main
+          gh api --method POST "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$SOURCE" |
+            jq -e --arg sha "$SOURCE" --arg ref "refs/tags/$TAG" '.ref == $ref and .object.type == "commit" and .object.sha == $sha' >/dev/null
+          assert_tag
+
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --target "$SOURCE" --draft \
+            --title "$TITLE" --notes-file "$scratch/notes.md" "$installer"
+          release_id=$(gh api --paginate "$repo/releases?per_page=100" |
+            jq -ser --arg tag "$TAG" '
+              map(.[]) | map(select(.tag_name == $tag)) |
+              if length == 1 and .[0].draft == true then .[0].id else error("Expected one draft") end')
+          [[ "$release_id" =~ ^[1-9][0-9]*$ ]]
+          for attempt in 1 2 3 4 5; do
+            gh api "$repo/releases/$release_id" > "$scratch/draft.json"
+            if assert_asset true < "$scratch/draft.json"; then break; fi
+            [[ "$attempt" != 5 ]] || { echo "::error::The draft installer did not match qualification."; exit 1; }
+            sleep 2
+          done
+
+          assert_main
+          assert_tag
+          gh api --method PATCH "$repo/releases/$release_id" -F draft=false -f make_latest=true |
+            jq -e --argjson id "$release_id" --arg tag "$TAG" '.id == $id and .tag_name == $tag and .draft == false' >/dev/null
+          for attempt in 1 2 3 4 5; do
+            if gh api "$repo/releases/tags/$TAG" | assert_asset false &&
+               gh api "$repo/releases/latest" | assert_asset false; then break; fi
+            [[ "$attempt" != 5 ]] || { echo "::error::Published release or latest installer did not match qualification."; exit 1; }
+            sleep 2
+          done
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --output "$scratch/live.exe"
+          printf '%s  %s\n' "$EXPECTED_EXE" "$scratch/live.exe" | sha256sum --check --strict
+          assert_main
+          assert_tag
+          printf 'Verified live release %s, exact tag %s and installer SHA-256 %s.\n' "$TAG" "$SOURCE" "$EXPECTED_EXE"
