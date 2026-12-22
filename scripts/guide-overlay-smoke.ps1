@@ -24,13 +24,21 @@ if($env:OS -ne 'Windows_NT' -or !$PreviewExe -or ![Environment]::UserInteractive
     throw 'Use -PreviewExe on a disposable interactive Windows desktop'
 }
 $exe=(Resolve-Path -LiteralPath $PreviewExe).Path
+$installedLocal=$null
 if($NativeRefusalsOnly){
     # Do not accept arbitrary page input for CI. RFC-reserved .example is a
     # public-shaped string for the guard, never an actual service to load.
-    $installed=[IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs/NOIVARD Browser/NOIVARD.exe'))
     if($GuideUrl -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
-       (Get-Process NOIVARD -ErrorAction SilentlyContinue) -or
-       ![StringComparer]::OrdinalIgnoreCase.Equals($exe,$installed) -or
+       !$env:RUNNER_TEMP -or !$env:LOCALAPPDATA -or (Get-Process NOIVARD -ErrorAction SilentlyContinue)){
+        throw 'Native refusal-only mode requires the exact installed payload on an idle GitHub-hosted Windows runner'
+    }
+    $localItem=Get-Item -LiteralPath $env:LOCALAPPDATA -Force
+    if(!$localItem.PSIsContainer -or ($localItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+        throw 'Native refusal-only mode requires the unredirected installed runner root'
+    }
+    $installedLocal=$localItem.FullName
+    $installed=[IO.Path]::GetFullPath((Join-Path $installedLocal 'Programs/NOIVARD Browser/NOIVARD.exe'))
+    if(![StringComparer]::OrdinalIgnoreCase.Equals($exe,$installed) -or
        $ExpectedExeSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
        (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedExeSha256){
         throw 'Native refusal-only mode requires the exact installed payload on an idle GitHub-hosted Windows runner'
@@ -64,7 +72,10 @@ function Run-Guide([string]$address,[bool]$blockOverride=$false) {
     $pinfo.UseShellExecute=$false;$pinfo.RedirectStandardInput=$true
     if($pinfo.PSObject.Properties['StandardInputEncoding']){$pinfo.StandardInputEncoding=$encoding}
     $pinfo.EnvironmentVariables['TEMP']=$tmp;$pinfo.EnvironmentVariables['TMP']=$tmp
-    $pinfo.EnvironmentVariables['LOCALAPPDATA']=$local
+    # Stable verifies that the candidate is in LOCALAPPDATA/Programs before
+    # dispatching the Guide flag. A fake root tests the installation prompt,
+    # not the Guide. Keep the real verified runner install root in CI only.
+    $pinfo.EnvironmentVariables['LOCALAPPDATA']=if($NativeRefusalsOnly){$installedLocal}else{$local}
     foreach($key in @($pinfo.EnvironmentVariables.Keys)){
         if($key -like 'WEBVIEW2_*'){$pinfo.EnvironmentVariables.Remove($key)}
     }
@@ -78,6 +89,7 @@ function Run-Guide([string]$address,[bool]$blockOverride=$false) {
         }
     }
     $p=[Diagnostics.Process]::Start($pinfo);$runs.Add($p)
+    $null=$p.Handle # Retain this child for its exit-code assertion.
     $inputStream=$p.StandardInput.BaseStream
     $bytes=$encoding.GetBytes($address)
     $header=[BitConverter]::GetBytes([uint32]$bytes.Length)
@@ -87,23 +99,51 @@ function Run-Guide([string]$address,[bool]$blockOverride=$false) {
     # exiting and must close the guide even if its window is currently hidden.
     return $p
 }
-function Assert-Refusal([string]$address,[bool]$overrideCase=$false) {
+function Read-GuideInstalledProfileWitness([string]$Root) {
+    # Read only bounded app-state fingerprints on the disposable runner. A
+    # missing directory/file is itself evidence; never create or write one.
+    $results=[Collections.Generic.List[string]]::new()
+    foreach($relative in 'NOIVARD Studio','NOIVARD Studio/Browser','NOIVARD Studio/Browser/Web',
+        'NOIVARD Studio/Browser/PrivateWeb','NOIVARD Studio/Browser/profile.txt',
+        'NOIVARD Studio/Browser/library.json','NOIVARD Studio/Browser/preferences.json',
+        'ValeBrowser','ValeBrowser/profile.txt','ValeBrowser/library.json'){
+        $path=Join-Path $Root $relative
+        if(!(Test-Path -LiteralPath $path -ErrorAction Stop)){$results.Add("$relative|absent");continue}
+        $item=Get-Item -LiteralPath $path -Force
+        $expectedFile=$relative.EndsWith('.txt') -or $relative.EndsWith('.json')
+        if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($item.PSIsContainer -eq $expectedFile)){
+            throw 'Refusing an unexpected app-profile witness path'
+        }
+        if($item.PSIsContainer){$results.Add("$relative|directory|$($item.LastWriteTimeUtc.Ticks)");continue}
+        if($item.Length -gt 16777216){throw 'App-profile witness exceeded its synthetic snapshot bound'}
+        $results.Add("$relative|$((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)")
+    }
+    return ($results -join "`n")
+}
+function Assert-Refusal([ValidateSet('local-http','local-file','webview-override')][string]$Case,[string]$address) {
+    $overrideCase=$Case -ceq 'webview-override'
     $p=Run-Guide $address $overrideCase
+    $guide=[IntPtr]::Zero
     if($overrideCase){
-        $null=Await {
+        $guide=Await {
             $h=[GuideOverlayFixture]::Guide($p.Id)
-            $h -ne [IntPtr]::Zero -and [GuideOverlayFixture]::Caption($h) -ceq 'Гайд недоступен' -and
-                [GuideOverlayFixture]::ShowsReason($h,'Изоляцию профиля нельзя гарантировать')
-        } 'specific protective WebView override warning without loading a page' 10
+            if([GuideOverlayFixture]::UnexpectedVisibleWindow($p.Id,$h)){throw "Unexpected startup UI in Guide case: $Case"}
+            if($p.WaitForExit(0)){throw "Guide exited before showing the protective warning: $Case"}
+            if($h -ne [IntPtr]::Zero -and [GuideOverlayFixture]::Caption($h) -ceq 'Гайд недоступен' -and
+               [GuideOverlayFixture]::ShowsReason($h,'Изоляцию профиля нельзя гарантировать')){$h}
+        } "specific protective warning without loading a page ($Case)" 10
         $p.StandardInput.BaseStream.Close()
     }
     $null=Await {
-        if(!$overrideCase -and [GuideOverlayFixture]::Guide($p.Id) -ne [IntPtr]::Zero){throw 'Forbidden input created a guide window'}
-        $p.HasExited
-    } 'standalone viewer refused forbidden startup' 10
+        if(!$overrideCase -and [GuideOverlayFixture]::Guide($p.Id) -ne [IntPtr]::Zero){throw "Forbidden input created a guide window: $Case"}
+        if([GuideOverlayFixture]::UnexpectedVisibleWindow($p.Id,$guide)){throw "Unexpected startup UI in Guide case: $Case"}
+        $p.WaitForExit(0)
+    } "standalone viewer refused forbidden startup ($Case)" 10
+    if($p.ExitCode -ne 0){throw "Guide ended abnormally during refusal: $Case"}
     if(@(Get-ChildItem -Directory -LiteralPath $tmp -Filter 'NoivardGuide-*').Count){
-        throw 'Refused input created a guide profile'
+        throw "Refused input created a guide profile: $Case"
     }
+    if($NativeRefusalsOnly){Write-Host "Verified native Guide refusal: $Case"}
 }
 try {
     if($NativeRefusalsOnly){
@@ -117,10 +157,14 @@ try {
     foreach($path in $profile,$library,$canary){[IO.File]::WriteAllText($path,'synthetic-candidate-probe',$encoding)}
     $saved=@{}
     foreach($path in $profile,$library,$canary){$saved[$path]=(Get-FileHash -LiteralPath $path).Hash}
-    Assert-Refusal 'http://127.0.0.1/'
-    Assert-Refusal 'file:///synthetic-guide.txt'
-    Assert-Refusal $GuideUrl $true
+    if($NativeRefusalsOnly){$stableProfileBefore=Read-GuideInstalledProfileWitness $installedLocal}
+    Assert-Refusal 'local-http' 'http://127.0.0.1/'
+    Assert-Refusal 'local-file' 'file:///synthetic-guide.txt'
+    Assert-Refusal 'webview-override' $GuideUrl
     if($NativeRefusalsOnly){
+        if((Read-GuideInstalledProfileWitness $installedLocal) -cne $stableProfileBefore){
+            throw 'Installed app-profile witness changed during refusal-only Guide smoke'
+        }
         foreach($path in $saved.Keys){if((Get-FileHash -LiteralPath $path).Hash -cne $saved[$path]){throw 'Profile canary changed'}}
         if(@(Get-ChildItem -Force -LiteralPath $override).Count -ne 1 -or $blockedListener.Pending()){
             throw 'Guide started profile use or a navigation connection despite native refusal'

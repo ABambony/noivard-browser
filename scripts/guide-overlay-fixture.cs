@@ -36,6 +36,16 @@ public static class GuideOverlayFixture {
         }
         return IntPtr.Zero;
     }
+    public static bool UnexpectedVisibleWindow(int pid,IntPtr allowed) {
+        // Enumerate only the child's exact PID. Never inspect or dismiss the
+        // text of an installation prompt or any other unexpected window.
+        var h=IntPtr.Zero;
+        while((h=FindWindowEx(IntPtr.Zero,h,null,null))!=IntPtr.Zero) {
+            uint owner;GetWindowThreadProcessId(h,out owner);
+            if(owner==(uint)pid && h!=allowed && IsWindowVisible(h))return true;
+        }
+        return false;
+    }
     public static bool Compact(Rect window,Rect work) {
         int w=window.R-window.L,h=window.B-window.T;
         return w>=210 && h>=150 && w<work.R-work.L && h<work.B-work.T &&
