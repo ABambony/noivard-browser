@@ -26,6 +26,7 @@ Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs'),(Join-Path $PSScript
 $guardNonce=if($TranslationBroker){[string]$TranslationBroker.nonce}else{[guid]::NewGuid().ToString('N')}
 $guardPath="/translation-guard-$guardNonce"
 $guardProofPath="/translation-guard-proof-$guardNonce"
+$privateTestPath="/translate-private-$guardNonce"
 $s=[PageToolsOrigin]::new($guardNonce);$trip=[ImportTripwire]::new($true)
 $p=$null;$provider=$null;$guard=$null;$loopbackProbe=$null;$runtimeProcess=$null;$ordinaryRuntimeProcess=$null;$ordinaryWorker=$null;$firewallName=$null;$fenceAuthorized=$false;$saved=@{}
 $positiveParentId=0;$positiveStart=$null
@@ -165,6 +166,30 @@ function Select-FixtureSnippet([string]$phase) {
     $serial=[regex]::Match($title,'\AProbe-Selected-([1-4])(?![0-9])')
     if(!$serial.Success){throw 'No bounded fresh synthetic selection identifier'}
     return [int]$serial.Groups[1].Value
+}
+function Get-PrivateFixtureWitness([ValidateSet('selection','context','chord')][string]$Kind) {
+    # One fresh fixture document, one actual first selection serial, only a
+    # fixed categorical receipt. No private document title or content readout.
+    if($s.Loads($privateTestPath) -ne 1){return 'ambiguous'}
+    $observed=$null
+    foreach($serial in 1..4){
+        foreach($category in 'ready','hit','range-count','collapsed','mismatch'){
+            $count=$s.Loads("$privateTestPath/$Kind/$serial/$category")
+            if($count -gt 1 -or ($count -eq 1 -and ($observed -or $serial -ne 1))){return 'ambiguous'}
+            if($count -eq 1){$observed=$category}
+        }
+    }
+    return $observed
+}
+function Assert-PrivateFixtureWitness([ValidateSet('selection','context','chord')][string]$Kind,[switch]$Settled) {
+    Set-TranslationNativeStage "private-witness-$Kind"
+    $observed=if($Settled){Get-PrivateFixtureWitness $Kind}
+        else{Await {Get-PrivateFixtureWitness $Kind} "one fresh synthetic private $Kind receipt"}
+    if($observed -cne 'ready'){
+        $category=if($observed -cin 'hit','range-count','collapsed','mismatch','ambiguous'){$observed}else{'missing'}
+        Set-TranslationNativeStage "private-witness-$Kind-$category"
+        throw 'Private fixture did not prove the exact native selected-text gesture'
+    }
 }
 function Context-Witness([int]$sequence) {
     # This is only a synthetic loopback marker, never selection text or a URL
@@ -346,6 +371,35 @@ try{
                $client.DownloadString($s.Url+$guardProofPath) -cne "NOIVARD-translation-guard-ready-$guardNonce"){
                 throw 'Local-only nonce guard proof was not exact'
             }
+            $privateMarker="$privateTestPath/selection/1/ready"
+            foreach($route in $privateMarker,"$privateTestPath-other"){
+                try{
+                    $null=$client.DownloadString($s.Url+$route)
+                    throw 'Private marker must not be accepted for an absent document or foreign nonce'
+                }catch [Net.WebException]{
+                    if(!$_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404){throw}
+                }
+            }
+            $privateFixture=$client.DownloadString($s.Url+$privateTestPath)
+            if(!$privateFixture.Contains('Probe-Private-Translation') -or $s.Loads($privateTestPath) -ne 1 -or
+               $privateFixture -match '(?i)(?:<iframe|https?://)'){
+                throw 'Private document must be the unique local synthetic article'
+            }
+            foreach($kind in 'selection','context','chord'){
+                $marker="$privateTestPath/$kind/1/ready"
+                $null=$client.DownloadString($s.Url+$marker)
+                if($s.Loads($marker) -ne 1 -or $s.Loads("$privateTestPath/$kind/2/ready") -ne 0){
+                    throw 'Private marker serials and gesture categories must stay independent'
+                }
+            }
+            $null=$client.DownloadString($s.Url+$privateTestPath)
+            try{
+                $null=$client.DownloadString($s.Url+$privateMarker)
+                throw 'Private marker must not be accepted after the document becomes ambiguous'
+            }catch [Net.WebException]{
+                if(!$_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404){throw}
+            }
+            if($s.Loads($privateMarker) -ne 1){throw 'Private marker counter changed after duplicate document'}
             $fixture=$client.DownloadString("$($s.Url)/translate")
             foreach($term in 'Ordinary selected thyme','Neighbor Cedar','Editable Amber','Hidden Rowan'){
                 if(!$fixture.Contains($term)){throw 'Missing a synthetic selection control'}
@@ -729,17 +783,26 @@ try{
     if($plain.Contains('Ordinary selected thyme') -or $plain.Contains($landing)){throw 'Ordinary browser profile retained translation payload/destination'}
     $hash=(Get-FileHash -LiteralPath $file).Hash
     Set-TranslationNativeStage 'private-ready'
-    $expectedPrivateOpen=$s.Loads('/translate')+1
-    $p=New-Browser @('--private',"$($s.Url)/translate")
+    if($s.Loads($privateTestPath) -ne 0){throw 'Private synthetic document was not fresh'}
+    $p=New-Browser @('--private',($s.Url+$privateTestPath))
     $owner=Await {
         $h=[PageToolsFixture]::ReadyBrowserFrame($p.Id)
         if($h -ne [IntPtr]::Zero){$h}
     } 'unique private browser frame'
-    $null=Await {$p.MainWindowTitle -like '*Приватно*' -and $s.Loads('/translate') -eq $expectedPrivateOpen} 'private local fixture document'
+    $null=Await {
+        [ServiceSmoke]::Title($owner) -ceq 'NOIVARD • Приватно' -and $s.Loads($privateTestPath) -eq 1
+    } 'one private local fixture document with a sanitized native caption'
     Set-TranslationNativeStage 'private-foreground'
     Focus-FixtureBrowser
     $privateProxy=Assert-TranslationProxy 'private-shortcut' $postPositive
-    $null=Select-FixtureSnippet 'private'
+    Set-TranslationNativeStage 'private-select'
+    foreach($kind in 'selection','context','chord'){
+        if(Get-PrivateFixtureWitness $kind){throw 'Unexpected private gesture receipt before native input'}
+    }
+    Click-FixturePage .80 .16 $false
+    Start-Sleep -Milliseconds 50
+    Click-FixturePage .36 .16 $false
+    Assert-PrivateFixtureWitness 'selection'
     Set-TranslationNativeStage 'private-refusal'
     Click-FixturePage .36 .16 $true
     $popup=Menu
@@ -748,9 +811,16 @@ try{
     }
     [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone
+    Assert-PrivateFixtureWitness 'context'
     Assert-FixtureForeground
+    if(Get-PrivateFixtureWitness 'chord'){throw 'Unexpected private chord receipt before native input'}
     [ServiceSmoke]::PressTranslationShortcut($owner,$p.Id)
+    Assert-PrivateFixtureWitness 'chord'
     Assert-NoTranslation 'private-shortcut' $privateProxy $clip
+    foreach($kind in 'selection','context','chord'){Assert-PrivateFixtureWitness $kind -Settled}
+    if([ServiceSmoke]::Title($owner) -cne 'NOIVARD • Приватно'){
+        throw 'Private fixture caption unexpectedly disclosed the document title'
+    }
     Close-Browser;$p=$null
     Set-TranslationNativeStage 'profile-isolation'
     if((Get-FileHash -LiteralPath $file).Hash -cne $hash){throw 'Private attempt changed the ordinary profile'}
