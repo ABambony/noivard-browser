@@ -1,120 +1,143 @@
 //! The source tab does not navigate. No text goes into arguments, history,
 //! the provider URL, or a script. Only the user's later paste sends anything.
 use super::*;
-use crate::translate::Provider;
+use crate::translate::{dialog::{self, BUTTONS, CANCEL, COPY_OPEN, EXCERPT, HEADING, OPEN_ONLY, WARNING}, Provider};
 
-const COPY_OPEN: i32 = 100;
-const OPEN_ONLY: i32 = 101;
-const CANCEL: i32 = 2;
-
-#[repr(C, packed)]
-struct Button {
-    id: i32,
-    text: W,
-}
-#[repr(C, packed)]
-struct Dialog {
-    size: u32,
-    owner: H,
-    instance: H,
-    flags: u32,
-    common: u32,
-    title: W,
-    icon: W,
-    instruction: W,
-    content: W,
-    button_count: u32,
-    buttons: *const Button,
-    default_button: i32,
-    radio_count: u32,
-    radio_buttons: *const Button,
-    default_radio: i32,
-    verify: W,
-    expanded: W,
-    expand_text: W,
-    collapse_text: W,
-    footer_icon: W,
-    footer: W,
-    callback: H,
-    data: H,
-    width: u32,
-}
-#[cfg(target_pointer_width = "64")]
-const _: [(); 160] = [(); size_of::<Dialog>()];
-#[cfg(target_pointer_width = "64")]
-const _: [(); 12] = [(); size_of::<Button>()];
-
-#[link(name = "kernel32")]
+type DialogProc = unsafe extern "system" fn(H, u32, H, H) -> H;
+#[link(name = "user32")]
 extern "system" {
-    fn GetProcAddress(module: H, name: *const u8) -> H;
+    fn DialogBoxIndirectParamW(instance: H, template: *const u32, owner: H, proc: DialogProc, data: H) -> H;
+    fn EndDialog(dialog: H, result: H) -> i32;
+    fn GetDlgItem(dialog: H, id: i32) -> H;
+    fn GetWindowLongPtrW(window: H, index: i32) -> H;
+    fn SetWindowLongPtrW(window: H, index: i32, value: H) -> H;
+    fn IsWindowEnabled(window: H) -> i32;
+    fn IsWindowVisible(window: H) -> i32;
+    fn GetDC(window: H) -> H;
+    fn ReleaseDC(window: H, dc: H) -> i32;
 }
-type TaskDialogCall = unsafe extern "system" fn(*const Dialog, *mut i32, *mut i32, *mut i32) -> i32;
-
-unsafe fn consent(h: H, service: Provider, text: &str) -> i32 {
-    let null = std::ptr::null_mut();
-    let title = wide("Перевод выделенного текста");
-    let heading = wide(&format!("Перевод через {}", service.name()));
-    let warning = "NOIVARD не отправляет выделенный текст. Сервис получит его, только если вы вставите его сами. Не копируйте секреты: другие приложения могут читать системный буфер обмена.";
-    let content = wide(&format!(
-        "«{text}»\n\n{warning}\n\nСайт откроется в отдельном приватном окне. Выберите язык на сайте."
-    ));
-    let copy = wide("Скопировать и открыть");
-    let open = wide("Открыть без копирования");
-    let cancel = wide("Отмена");
-    // IDCANCEL is both the explicit default and the first native button.
-    // If a platform falls back to the first button, Enter still cancels.
-    let buttons = [
-        Button {
-            id: CANCEL,
-            text: cancel.as_ptr(),
-        },
-        Button {
-            id: COPY_OPEN,
-            text: copy.as_ptr(),
-        },
-        Button {
-            id: OPEN_ONLY,
-            text: open.as_ptr(),
-        },
-    ];
-    let config = Dialog {
-        size: size_of::<Dialog>() as u32,
-        owner: h,
-        instance: 0,
-        flags: 0x1008, // Relative to owner, Escape/close cancel. No hyperlinks.
-        common: 0,    // All three buttons are explicit; never duplicate IDCANCEL.
-        title: title.as_ptr(),
-        instruction: heading.as_ptr(),
-        content: content.as_ptr(),
-        button_count: buttons.len() as u32,
-        buttons: buttons.as_ptr(),
-        default_button: CANCEL,
-        width: 310,
-        ..std::mem::zeroed()
-    };
-    let mut clicked = CANCEL;
-    // The x64 product manifest activates common controls v6. Resolve the
-    // procedure only if present, so local/MSVC hosts without v6 still start.
-    let controls = GetModuleHandleW(wide("comctl32.dll").as_ptr());
-    if controls != 0 {
-        let entry = GetProcAddress(controls, b"TaskDialogIndirect\0".as_ptr());
-        if entry != 0 {
-            let call: TaskDialogCall = std::mem::transmute(entry);
-            if call(&config, &mut clicked, null, null) >= 0 {
-                return clicked;
-            }
-        }
+const UNAVAILABLE: i32 = 0;
+const DWLP_USER: i32 = (2 * size_of::<H>()) as i32;
+struct ConsentView {
+    owner: H,
+    heading: Vec<u16>,
+    excerpt: Vec<u16>,
+    warning: Vec<u16>,
+}
+impl ConsentView {
+    fn texts(&self) -> [(i32, &[u16]); 3] {
+        [(HEADING, &self.heading), (EXCERPT, &self.excerpt), (WARNING, &self.warning)]
     }
-    // A downlevel dialog implementation may fail; an owned standard message
-    // is still explicit and defaults to No. No copy or open on dialog failure.
-    let message = wide(&format!(
-        "{}\n\n«{text}»\n\n{warning}\n\nСкопировать и открыть сайт в отдельном приватном окне?",
-        service.name()
-    ));
-    if MessageBoxW(h, message.as_ptr(), title.as_ptr(), 0x124) == 6 {
-        COPY_OPEN
-    } else {
-        CANCEL
+}
+unsafe fn text_fits(control: H, expected: &[u16]) -> bool {
+    let mut actual = [0u16; 1024];
+    let n = GetWindowTextW(control, actual.as_mut_ptr(), actual.len() as i32);
+    if n <= 0 || n as usize + 1 != expected.len() || &actual[..expected.len()] != expected {
+        return false;
+    }
+    let mut bounds = Rect::default();
+    if GetClientRect(control, &mut bounds) == 0 || bounds.r <= 4 || bounds.b <= 2 {
+        return false;
+    }
+    let font = SendMessageW(control, 0x31, 0, 0); // WM_GETFONT
+    if font == 0 { return false; }
+    let dc = GetDC(control);
+    if dc == 0 { return false; }
+    let old = SelectObject(dc, font);
+    let mut required = Rect { r: bounds.r - 4, ..Default::default() };
+    let ok = old != 0 && old != -1 &&
+        // DT_CALCRECT | DT_EDITCONTROL | DT_NOPREFIX | DT_WORDBREAK.
+        DrawTextW(dc, expected.as_ptr(), n, &mut required, 0x2c10) > 0 &&
+        required.r <= bounds.r - 4 && required.b <= bounds.b - 2;
+    if old != 0 && old != -1 { SelectObject(dc, old); }
+    ReleaseDC(control, dc);
+    ok
+}
+unsafe fn view_fits(h: H, view: &ConsentView) -> bool {
+    let mut bounds = Rect::default();
+    let work = monitor(view.owner).work;
+    GetWindowRect(h, &mut bounds) != 0 &&
+        bounds.r - bounds.l <= work.r - work.l && bounds.b - bounds.t <= work.b - work.t &&
+        view.texts().iter().all(|&(id, text)| {
+            let control = GetDlgItem(h, id);
+            control != 0 && text_fits(control, text)
+        })
+}
+unsafe extern "system" fn consent_proc(h: H, msg: u32, w: H, l: H) -> H {
+    match msg {
+        0x110 => { // WM_INITDIALOG: template has real controls and no initial text.
+            let Some(view) = (l as *const ConsentView).as_ref() else {
+                EndDialog(h, UNAVAILABLE as H);
+                return 0;
+            };
+            SetWindowLongPtrW(h, DWLP_USER, l);
+            let written = view.texts().iter().all(|&(id, text)| {
+                let control = GetDlgItem(h, id);
+                control != 0 && SetWindowTextW(control, text.as_ptr()) != 0
+            }) && BUTTONS.iter().all(|&(id, label)| {
+                let control = GetDlgItem(h, id);
+                control != 0 && SetWindowTextW(control, wide(label).as_ptr()) != 0
+            });
+            let cancel = GetDlgItem(h, CANCEL);
+            if !written || GetWindowLongPtrW(h, DWLP_USER) != l || cancel == 0 || !view_fits(h, view) {
+                EndDialog(h, UNAVAILABLE as H);
+                return 0;
+            }
+            SendMessageW(h, 0x401, CANCEL as H, 0); // DM_SETDEFID
+            SetFocus(cancel);
+            if GetFocus() != cancel || SendMessageW(h, 0x400, 0, 0) != (0x534b0000 | CANCEL) as H {
+                EndDialog(h, UNAVAILABLE as H);
+            }
+            0 // Focus explicitly set; the dialog manager must not move it.
+        }
+        0x10 => { // WM_CLOSE (title-bar close)
+            EndDialog(h, CANCEL as H);
+            1
+        }
+        0x111 => {
+            let id = (w & 0xffff) as i32;
+            if matches!(id, CANCEL | 1) { // Escape, Cancel or unbound IDOK all decline.
+                EndDialog(h, CANCEL as H);
+                return 1;
+            }
+            if matches!(id, COPY_OPEN | OPEN_ONLY) {
+                // Never accept a bare command ID. Real pointer/keyboard Button
+                // activation carries BN_CLICKED and the exact child HWND.
+                if (w >> 16) == 0 && l != 0 && GetDlgItem(h, id) == l &&
+                    IsWindowEnabled(l) != 0 && IsWindowVisible(l) != 0 &&
+                    GetForegroundWindow() == h {
+                    if (GetWindowLongPtrW(h, DWLP_USER) as *const ConsentView)
+                        .as_ref().is_some_and(|view| view_fits(h, view)) {
+                        EndDialog(h, id as H);
+                    } else {
+                        EndDialog(h, UNAVAILABLE as H);
+                    }
+                }
+                return 1;
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+unsafe fn consent(h: H, service: Provider, text: &str) -> i32 {
+    let view = ConsentView {
+        owner: h,
+        heading: wide(&format!("Перевод через {}", service.name())),
+        excerpt: wide(&format!("«{text}»")),
+        warning: wide(dialog::HELP),
+    };
+    let template=dialog::template();
+    // A blocking native modal owns the borrowed template/view until it exits.
+    // Errors and unexpected results never fall back to an affirmative action.
+    match DialogBoxIndirectParamW(
+        GetModuleHandleW(std::ptr::null()), template.as_ptr(), h, consent_proc,
+        (&view as *const ConsentView) as H,
+    ) {
+        result if result == CANCEL as H => CANCEL,
+        result if result == COPY_OPEN as H => COPY_OPEN,
+        result if result == OPEN_ONLY as H => OPEN_ONLY,
+        _ => UNAVAILABLE,
     }
 }
 
@@ -293,6 +316,9 @@ impl Frame {
         }
         let service = Provider::at(a.prefs.v[translate::PREF]);
         let choice = consent(self.h, service, &text);
+        if choice == UNAVAILABLE {
+            a.note("Не удалось показать весь фрагмент. Попробуйте выделить меньше текста.");
+        }
         if !matches!(choice, COPY_OPEN | OPEN_ONLY) {
             return;
         }

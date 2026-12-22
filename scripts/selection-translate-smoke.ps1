@@ -158,91 +158,30 @@ function Preview-Selection([string]$name,[string]$phase) {
     Assert-FixtureConsent $dlg
     Set-TranslationNativeStage "$phase-mutation"
     $null=Await {$s.Loads("/translate-mutation-$serial") -eq $beforeMutation+1} 'real page selection mutation after the trusted chord'
+    $layout=[ImportUi]::TranslationLayout($owner,$p.Id,$dlg)
+    if($layout -cne 'ready'){
+        Set-TranslationNativeStage "$phase-button-$layout"
+        throw "Consent native control layout could not be verified: $layout"
+    }
     Set-TranslationNativeStage "$phase-text"
-    $text=Get-ConsentText $dlg
-    if(!$text.Contains('Ordinary selected thyme') -or !$text.Contains($name) -or
-       $text.Contains('Neighbor Cedar') -or $text.Contains('Editable Amber') -or
-       $text.Contains('Hidden Rowan')){
-        throw 'Consent preview did not contain only the approved synthetic selection/provider'
+    $text=[ImportUi]::TranslationText($owner,$p.Id,$dlg)
+    if($text.Count -ne 3 -or $text[0] -cne '«Ordinary selected thyme»' -or
+       $text[1] -cne "Перевод через $name" -or
+       !$text[2].Contains('NOIVARD не отправляет выделенный текст.') -or
+       !$text[2].Contains('Сайт откроется в отдельном приватном окне.')){
+        throw 'Consent did not preview exactly the approved synthetic text/provider and disclosure'
     }
     Assert-FixtureConsent $dlg
     return $dlg
 }
-function Get-TaskConsentButtons([IntPtr]$dialog) {
-    Assert-FixtureConsent $dialog
-    if([ServiceSmoke]::Title($dialog) -cne 'Перевод выделенного текста'){return}
-    $rootElement=[System.Windows.Automation.AutomationElement]::FromHandle($dialog)
-    if(!$rootElement -or $rootElement.Current.ProcessId -ne $p.Id -or
-       [IntPtr]$rootElement.Current.NativeWindowHandle -ne $dialog){
-        return
-    }
-    $condition=[System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
-    $nodes=$rootElement.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
-    if($nodes.Count -gt 32){return}
-    $labels=@('Отмена','Скопировать и открыть','Открыть без копирования')
-    $buttons=@{}
-    for($i=0;$i -lt $nodes.Count;$i++){
-        $button=$nodes.Item($i)
-        $current=$button.Current
-        if($current.ProcessId -ne $p.Id -or $current.Name -cnotin $labels){continue}
-        if($buttons.ContainsKey($current.Name) -or !$current.IsEnabled -or $current.IsOffscreen -or
-           $current.BoundingRectangle.IsEmpty){return}
-        $buttons[$current.Name]=$button
-    }
-    if($buttons.Count -eq $labels.Count){
-        Assert-FixtureConsent $dialog
-        return $buttons
-    }
-}
-function Assert-TranslationDefault([IntPtr]$dialog,[string]$phase,[bool]$requireTaskDialog,[switch]$Enter) {
+function Assert-TranslationDefault([IntPtr]$dialog,[string]$phase,[switch]$Enter) {
     Set-TranslationNativeStage "$phase-button"
-    $verification=[ImportUi]::TranslationCancelState($owner,$p.Id,$dialog,$requireTaskDialog)
-    if($verification -cin 'layout','cancel-missing','dm-unknown-no-style'){
-        # TaskDialog may render DirectUI buttons without individual Win32 HWNDs.
-        try {
-            $buttons=Get-TaskConsentButtons $dialog
-            if(!$buttons){$verification='uia-layout'}
-            else{
-                $cancel=$buttons['Отмена']
-                if(!$cancel.Current.HasKeyboardFocus){$verification='uia-focus'}
-                else {
-                    $runtimeId=$cancel.GetRuntimeId()
-                    $verification=[ImportUi]::VerifyTaskCancel($owner,$p.Id,$dialog,$runtimeId,$Enter.IsPresent)
-                }
-            }
-        } catch {$verification='uia-query'}
-    }elseif($Enter -and $verification -cin 'ready-dm','ready-style'){
-        $verification=[ImportUi]::PressTranslationCancelEnter($owner,$p.Id,$dialog)
-    }
-    if($verification -cnotin 'ready-dm','ready-style','ready-uia'){
+    if($Enter){$verification=[ImportUi]::PressTranslationCancelEnter($owner,$p.Id,$dialog)}
+    else{$verification=[ImportUi]::TranslationCancelState($owner,$p.Id,$dialog)}
+    if($verification -cnotin 'ready-dm','ready-style'){
         Set-TranslationNativeStage "$phase-button-$verification"
         throw "Consent default could not be verified: $verification"
     }
-}
-function Invoke-TranslationOpenOnly([IntPtr]$dialog) {
-    $buttons=Get-TaskConsentButtons $dialog
-    if(!$buttons){
-        if([ImportUi]::InvokeNativeTranslationOpenOnly($owner,$p.Id,$dialog)){return}
-        throw 'Missing complete owned TaskDialog button layout'
-    }
-    $open=$buttons['Открыть без копирования']
-    $invoke=$open.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    Assert-FixtureConsent $dialog
-    if($open.Current.ProcessId -ne $p.Id -or $open.Current.Name -cne 'Открыть без копирования' -or
-       !$open.Current.IsEnabled -or $open.Current.IsOffscreen){throw 'Refusing mismatched Open-only control'}
-    $invoke.Invoke()
-}
-function Get-ConsentText([IntPtr]$h) {
-    # Only interrogate the exact modal owned by the fixture browser. TaskDialog
-    # content is sometimes an accessibility Text node rather than a STATIC.
-    $text=[ImportUi]::MessageText($h)
-    $elem=[System.Windows.Automation.AutomationElement]::FromHandle($h)
-    if($elem){
-        $nodes=$elem.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
-        for($i=0;$i -lt [Math]::Min($nodes.Count,100);$i++){$text+=" "+$nodes.Item($i).Current.Name}
-    }
-    return $text
 }
 function Provider-Children {
     @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$($p.Id)" |
@@ -346,7 +285,6 @@ try{
     }
     if($env:OS -ne 'Windows_NT' -or !$PreviewExe){throw 'Supply -PreviewExe on an interactive disposable Windows desktop'}
     Set-TranslationNativeStage 'installed-profile'
-    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
     $exe=(Resolve-Path -LiteralPath $PreviewExe).Path
     if($InstalledDisposableRunner){
         $installedFixture=New-PageToolsInstalledFixture $exe $ExpectedExeSha256
@@ -440,7 +378,7 @@ try{
     $clip=[PageToolsFixture]::GetClipboardSequenceNumber()
     $base=$trip.Attempts
     $dlg=Preview-Selection 'Google Translate' 'default-consent'
-    Assert-TranslationDefault $dlg 'default-consent' $false
+    Assert-TranslationDefault $dlg 'default-consent'
     Set-TranslationNativeStage 'default-consent-proxy'
     if($trip.Attempts -ne $base){throw 'Displaying a preview unexpectedly touched the proxy'}
     Set-TranslationNativeStage 'default-consent-clipboard'
@@ -448,7 +386,7 @@ try{
     Set-TranslationNativeStage 'default-consent-cancel'
     Assert-FixtureConsent $dlg
     # Exercise Enter without changing focus or choosing a button by ID.
-    Assert-TranslationDefault $dlg 'default-consent' $false -Enter
+    Assert-TranslationDefault $dlg 'default-consent' -Enter
     $null=Await {[ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -eq [IntPtr]::Zero} 'consent cancelled'
     Start-Sleep -Milliseconds 400
     Set-TranslationNativeStage 'default-cancel-child'
@@ -505,7 +443,7 @@ try{
     Focus-FixtureBrowser
     Keys '^1';$null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'same reloaded local article after Settings'
     $dlg=Preview-Selection 'DeepL' 'provider-consent'
-    Assert-TranslationDefault $dlg 'provider-consent' $true
+    Assert-TranslationDefault $dlg 'provider-consent'
     Set-TranslationNativeStage 'positive-permit'
     # No actual provider URL may be triggered unless the same private runtime
     # is still pinned under the active, independently verified OS egress block.
@@ -528,7 +466,9 @@ try{
     if($beforeOpen -ne 0){throw 'Provider was contacted before explicit positive fixture action'}
     $positiveParentId=$p.Id
     $positiveStart=[DateTime]::UtcNow.AddSeconds(-1)
-    Invoke-TranslationOpenOnly $dlg # Verified provider permit; never paste or submit text.
+    if(![ImportUi]::InvokeNativeTranslationOpenOnly($owner,$p.Id,$dlg)){
+        throw 'Refusing Open-only without the verified foreground consent button'
+    }
     Set-TranslationNativeStage 'provider-handoff-child'
     $child=Await {$cs=Provider-Children;if($cs.Count -eq 1){$cs[0]}} 'one isolated provider process'
     $provider=Get-Process -Id $child.ProcessId
