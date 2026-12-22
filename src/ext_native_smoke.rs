@@ -113,8 +113,13 @@ unsafe fn phase(e: &mut Engine, a: &App, f: &Fixture, index: u32, expected: &str
     assert_eq!(last, title);
 }
 // The runtime may seed its own entries in an otherwise clean profile.
+#[track_caller]
 fn assert_inventory(rows: &[Entry], baseline: &[Entry], fixture: Option<(Id, &str, bool)>) {
-    assert_eq!(rows.len(), baseline.len() + usize::from(fixture.is_some()));
+    assert_eq!(
+        rows.len(),
+        baseline.len() + usize::from(fixture.is_some()),
+        "extension inventory mismatch: baseline={baseline:?}; current={rows:?}; expected fixture={fixture:?}",
+    );
     for before in baseline {
         let mut entries = rows.iter().filter(|row| row.id == before.id);
         let after = entries.next().expect("baseline extension missing");
