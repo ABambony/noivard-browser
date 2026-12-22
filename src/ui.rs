@@ -359,6 +359,7 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
             && a.page.is_none()
             && !a.home()
             && !a.tab().crashed
+            && !a.tab().stopped_initial_load
         {
             (a.top() + a.suggestions.height()).min(h)
         } else {
@@ -407,14 +408,15 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
     let before = (s.list.len(), s.hits.len());
     let sheet = a.service_overlay();
     let show_home = a.home() || (sheet && a.tab().link.url.is_empty());
-    if (a.page.is_none() || sheet) && a.tab().crashed {
+    let stopped = a.tab().stopped_initial_load;
+    if (a.page.is_none() || sheet) && (a.tab().crashed || stopped) {
         let x = (w + rail) / 2;
         let y = (h + t) / 2;
         s.rect([0, t, w, h - t], 0, bg);
         s.list.push(Item::Image([x - 24, y - 112, 48, 43], "mark"));
         s.text(
             [rail, y - 55, w - rail, 36],
-            "Вкладка перестала отвечать",
+            if stopped { "Загрузка остановлена" } else { "Вкладка перестала отвечать" },
             22,
             600,
             ink,
@@ -422,16 +424,17 @@ pub fn render(a: &App, w: i32, h: i32) -> Scene {
         );
         s.text(
             [rail, y - 11, w - rail, 26],
-            "Можно открыть страницу заново. Несохранённые данные могли пропасть.",
+            if stopped { "Адрес сохранён. Чтобы открыть страницу, нажмите F5." }
+            else { "Можно открыть страницу заново. Несохранённые данные могли пропасть." },
             13,
             400,
             dim,
             true,
         );
         let b = [x - 110, y + 41, 220, 42];
-        s.hitbox(b, Act::Do(29), a);
+        s.hitbox(b, if stopped { Act::Reload } else { Act::Do(29) }, a);
         s.rect(b, 12, accent);
-        s.text(b, "Восстановить вкладку", 14, 600, base, true);
+        s.text(b, if stopped { "Открыть снова" } else { "Восстановить вкладку" }, 14, 600, base, true);
     } else if show_home {
         start::home(&mut s, a, w - rail, h, t, rail);
         if rail > 0 {

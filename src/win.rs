@@ -1613,19 +1613,14 @@ impl Frame {
         if self.web.navigate(a.tab().id, &url) {
             a.overlay_host = None;
             a.page = None;
-            let t = &mut a.tabs[a.at];
-            t.invoker = None;
-            t.live = true;
-            t.crashed = false;
-            t.busy = true;
-            t.link = Link::new(host(&url).unwrap_or("Сайт"), &url);
+            a.tabs[a.at].start_web_load(&url);
             set(self.ed[1], "");
         } else {
             a.note("Сайт не открылся")
         }
     }
     unsafe fn wake(&mut self, a: &mut App) {
-        if !a.tab().live && !a.tab().crashed && web(&a.tab().link.url) {
+        if a.tab().may_auto_wake() {
             self.go(a, a.tab().link.url.clone());
             if !a.tab().live {
                 a.add_active(Link::new("Новая вкладка", ""), true)
@@ -1641,12 +1636,11 @@ impl Frame {
         if let Some(i) = a
             .tabs
             .iter()
-            .position(|t| t.id == other && !t.live && !t.crashed)
+            .position(|t| t.id == other && t.may_auto_wake())
         {
             let url = a.tabs[i].link.url.clone();
             if self.web.create(other, a) && self.web.navigate(other, &url) {
-                a.tabs[i].live = true;
-                a.tabs[i].busy = true;
+                a.tabs[i].start_web_load(&url);
             } else {
                 a.split = None;
                 a.note("Вторую страницу можно открыть из вкладок");
@@ -3001,18 +2995,20 @@ impl Frame {
                 }
             }
             Act::Reload if a.tab().crashed => self.op(a, 29),
+            Act::Reload if a.tab().stopped_retry_url().is_some() => {
+                if let Some(url) = a.tab().stopped_retry_url().map(str::to_owned) {
+                    self.go(a, url);
+                    if a.tab().live { self.wake_layout(a); }
+                }
+            }
             Act::Back | Act::Forward | Act::Reload => {
                 if a.tab().live {
                     a.page = None;
                     if act == Act::Reload && a.tab().busy && self.web.stop_pending_navigation(id) {
-                        // No native request was sent yet. Return the just-
-                        // created blank controller to the genuine Start page;
-                        // neither a stale URL nor a "live about:blank" remains.
+                        // Cancel the exact pending request without erasing
+                        // the tab's link or automatically waking it again.
                         self.web.remove(id);
-                        let tab = &mut a.tabs[a.at];
-                        tab.link = Link::new("Новая вкладка", "");
-                        tab.live = false;
-                        tab.busy = false;
+                        a.tabs[a.at].stop_initial_load();
                     } else {
                         self.web.action(
                             id,

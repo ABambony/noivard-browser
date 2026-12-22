@@ -209,7 +209,7 @@ impl Frame {
         }
         let candidate = target.filter(|i| *i != a.at).or_else(|| {
             a.visible_tabs().map(|i| (i, &a.tabs[i]))
-                .filter(|(_, t)| t.id != primary && web(&t.link.url) && !t.crashed)
+                .filter(|(_, t)| t.id != primary && web(&t.link.url) && !t.crashed && !t.stopped_initial_load)
                 .max_by_key(|(_, t)| t.last)
                 .map(|(i, _)| i)
         });
@@ -219,6 +219,10 @@ impl Frame {
                 a.note("Выберите вкладку с открытым сайтом");
                 return;
             }
+            if t.stopped_initial_load {
+                a.note("Сначала нажмите F5 на остановленной вкладке");
+                return;
+            }
             let other = t.id;
             if !t.live {
                 let link = t.link.url.clone();
@@ -226,8 +230,7 @@ impl Frame {
                     a.note("Не удалось открыть вторую страницу");
                     return;
                 }
-                a.tabs[i].live = true;
-                a.tabs[i].busy = true;
+                a.tabs[i].start_web_load(&link);
             }
             other
         } else {

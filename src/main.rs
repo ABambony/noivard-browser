@@ -705,6 +705,8 @@ struct Tab {
     id: usize,
     link: Link,
     live: bool,
+    // Runtime-only state: retain the saved URL, but don't auto-wake after Stop.
+    stopped_initial_load: bool,
     crashed: bool,
     busy: bool,
     can_back: bool,
@@ -726,6 +728,7 @@ impl Tab {
             service_trail: Default::default(),
             opener: None,
             live: false,
+            stopped_initial_load: false,
             crashed: false,
             busy: false,
             can_back: false,
@@ -738,6 +741,33 @@ impl Tab {
             last: Instant::now(),
             game_load_at: Instant::now(),
         }
+    }
+    fn may_auto_wake(&self) -> bool {
+        !self.live && !self.crashed && !self.stopped_initial_load && web(&self.link.url)
+    }
+    fn stopped_retry_url(&self) -> Option<&str> {
+        (!self.live && self.stopped_initial_load && web(&self.link.url))
+            .then_some(self.link.url.as_str())
+    }
+    fn stop_initial_load(&mut self) {
+        self.live = false;
+        self.busy = false;
+        self.stopped_initial_load = true;
+        self.can_back = false;
+        self.can_forward = false;
+        self.playing = false;
+    }
+    fn start_web_load(&mut self, url: &str) {
+        // A restored/sleeping tab retry must retain its title and invoker
+        // until the engine reports a different document.
+        if self.link.url != url {
+            self.invoker = None;
+            self.link = Link::new(host(url).unwrap_or("Сайт"), url);
+        }
+        self.stopped_initial_load = false;
+        self.live = true;
+        self.crashed = false;
+        self.busy = true;
     }
     fn crashed(&mut self) {
         self.live = false;

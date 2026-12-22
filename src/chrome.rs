@@ -388,7 +388,7 @@ pub fn render(s: &mut Scene, a: &App, w: i32, h: i32) {
         (
             Act::Reload,
             if t.busy { icons::CLOSE } else { icons::RELOAD },
-            t.live || t.crashed,
+            t.live || t.crashed || t.stopped_retry_url().is_some(),
         ),
         (Act::Home, icons::HOME, true),
     ] {

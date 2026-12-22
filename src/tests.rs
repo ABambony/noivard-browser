@@ -86,6 +86,41 @@ fn restore() {
     assert!(a.tabs.iter().all(|t| !t.live));
 }
 #[test]
+fn stopped_first_load_preserves_restored_link_and_split_until_explicit_retry() {
+    let mut p = Prefs::default();
+    p.v[1] = 1;
+    p.session = vec![Link::new("Saved account", "https://example.test/account"),
+                     Link::new("Other page", "https://example.test/other")];
+    p.tab_flags = vec![(true, true), (false, false)];
+    p.tab_zoom = vec![130, 100];
+    p.layout = Some(([0, 1], 64));
+    let mut a = App::new(Prefs::decode(&p.encode()), false, PathBuf::new());
+    let url = a.tab().link.url.clone();
+    let link = a.tab().link.clone();
+    let pair = a.split.expect("restored split");
+    assert!(a.tab().may_auto_wake());
+    a.tabs[a.at].start_web_load(&url);
+    a.tabs[a.at].stop_initial_load();
+    assert_eq!(a.tab().link, link);
+    assert_eq!(a.split, Some(pair));
+    assert!(!a.tab().live && !a.tab().busy && !a.tab().may_auto_wake());
+    assert!(a.tab().pinned && a.tab().muted);
+    assert_eq!(a.tab().zoom, 130);
+    assert_eq!(a.tab().stopped_retry_url(), Some(url.as_str()));
+    assert!(render(&a, 1176, 766).hits.iter().any(|(_, act)| *act == Act::Reload));
+    let mut next = a.prefs.clone();
+    a.capture_tabs(&mut next, false);
+    assert_eq!(next.session, p.session);
+    assert_eq!(next.tab_flags, p.tab_flags);
+    assert_eq!(next.tab_zoom, p.tab_zoom);
+    assert_eq!(next.layout, p.layout);
+    a.tabs[a.at].start_web_load(&url);
+    assert!(a.tab().live && a.tab().busy);
+    assert!(a.tab().stopped_retry_url().is_none());
+    assert_eq!(a.tab().link, link);
+    assert_eq!(a.split, Some(pair));
+}
+#[test]
 fn private() {
     let mut p = Prefs::default();
     p.v[1] = 1;
