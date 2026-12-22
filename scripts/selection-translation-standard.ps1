@@ -45,7 +45,22 @@ function Assert-TranslationProcessOwner($Record,[string]$Sid) {
     if($owner.ReturnValue -ne 0 -or $owner.Sid -cne $Sid){throw 'Translation broker process is not owned by the disposable standard SID'}
 }
 
-function Read-TranslationGuardLocalProof([int]$Port,[string]$Nonce) {
+function Test-TranslationGuardListener([int]$Port,$Worker) {
+    # The port is worker evidence, not authority to fetch a local service.
+    # Keep the real worker handle live and reject any competing listener at
+    # this port, including IPv4/IPv6 wildcard binds.
+    if(!$Worker -or $Port -lt 1 -or $Port -gt 65535){return $false}
+    try{
+        if($Worker.WaitForExit(0)){return $false}
+        $listeners=@(Get-NetTCPConnection -State Listen -LocalPort ([uint16]$Port) -ErrorAction Stop)
+        return ($listeners.Count -eq 1 -and $listeners[0].LocalAddress -ceq '127.0.0.1' -and
+            $listeners[0].LocalPort -eq $Port -and $listeners[0].OwningProcess -eq $Worker.Id -and
+            !$Worker.WaitForExit(0))
+    }catch{return $false}
+}
+
+function Read-TranslationGuardLocalProof([int]$Port,[string]$Nonce,$Worker) {
+    if(!(Test-TranslationGuardListener $Port $Worker)){return $false}
     # Numeric loopback, once-nonce server receipt only; no redirects, proxy,
     # default credentials, cookies, or potentially unbounded response body.
     $handler=[Net.Http.HttpClientHandler]::new()
@@ -58,7 +73,8 @@ function Read-TranslationGuardLocalProof([int]$Port,[string]$Nonce) {
         $client.Timeout=[TimeSpan]::FromSeconds(3)
         $client.MaxResponseContentBufferSize=512
         $url="http://127.0.0.1:${Port}/translation-guard-proof-$Nonce"
-        return $client.GetStringAsync($url).GetAwaiter().GetResult() -ceq "NOIVARD-translation-guard-ready-$Nonce"
+        $body=$client.GetStringAsync($url).GetAwaiter().GetResult()
+        return ((Test-TranslationGuardListener $Port $Worker) -and $body -ceq "NOIVARD-translation-guard-ready-$Nonce")
     }catch{
         return $false
     }finally{
@@ -113,7 +129,7 @@ function Inspect-TranslationRequest($Request,[string]$Phase) {
        !$localGuard.Success -or [int]$localGuard.Groups['port'].Value -gt 65535){
         throw 'Translation broker did not find the exact live private loopback guard launched by its worker'
     }
-    if(!(Read-TranslationGuardLocalProof ([int]$localGuard.Groups['port'].Value) $nonce)){
+    if(!(Read-TranslationGuardLocalProof ([int]$localGuard.Groups['port'].Value) $nonce $child)){
         throw 'Translation broker could not independently witness the one-time inert loopback guard load'
     }
     $runtime=Get-TranslationPrivateRuntime $privateWeb
