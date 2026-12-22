@@ -9,12 +9,13 @@ using System.Threading;
 public sealed class ImportTripwire : IDisposable {
     readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
     readonly Thread thread;
-    int attempts,translationCanaries,translationProviders;
+    int attempts,translationCanaries,translationFencedCanaries,translationProviders;
     readonly bool readTranslationProbe;
     volatile bool stopped;
     public string Url { get; private set; }
     public int Attempts { get { return Volatile.Read(ref attempts); } }
     public int TranslationCanaries { get { return Volatile.Read(ref translationCanaries); } }
+    public int TranslationFencedCanaries { get { return Volatile.Read(ref translationFencedCanaries); } }
     public int TranslationProviders { get { return Volatile.Read(ref translationProviders); } }
 
     public ImportTripwire() : this(false) {}
@@ -43,6 +44,8 @@ public sealed class ImportTripwire : IDisposable {
                             string line=Encoding.ASCII.GetString(raw,0,count).TrimEnd('\r');
                             if(line=="CONNECT noivard-translation-proxy.test:443 HTTP/1.1")
                                 Interlocked.Increment(ref translationCanaries);
+                            if(line=="CONNECT noivard-translation-fenced-proxy.test:443 HTTP/1.1")
+                                Interlocked.Increment(ref translationFencedCanaries);
                             if(line=="CONNECT www.deepl.com:443 HTTP/1.1")
                                 Interlocked.Increment(ref translationProviders);
                         } catch(IOException) {} catch(SocketException) {}

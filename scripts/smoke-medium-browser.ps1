@@ -14,7 +14,8 @@ function Start-VerifiedMediumBrowser {
         $uri=$null
         if(![uri]::TryCreate($arg,[UriKind]::Absolute,[ref]$uri) -or $uri.UserInfo -or
             !(($uri.Scheme -ceq 'http' -and $uri.Host -cin '127.0.0.1','noivard-cosmetic.localhost') -or
-              ($uri.Scheme -ceq 'https' -and $uri.Host -ceq 'noivard-translation-proxy.test' -and $uri.IsDefaultPort))){
+              ($uri.Scheme -ceq 'https' -and $uri.Host -ceq 'noivard-translation-proxy.test' -and $uri.IsDefaultPort) -or
+              ($uri.AbsoluteUri -ceq 'https://noivard-translation-fenced-proxy.test/'))){
             throw 'Medium fixture launch arguments must address the synthetic local fixtures only'
         }
     }

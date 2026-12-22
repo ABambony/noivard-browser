@@ -189,7 +189,9 @@ try{
         $detail='unknown'
         if($where -ceq 'native' -and $complete.detail -is [string] -and $complete.detail -cin @(
             'bootstrap','installed-profile','fixture-seed','canary-launch','canary-connect','runtime-discovery',
-            'guard-exited','arm-permit','armed-loopback','ordinary-launch','ordinary-ready','default-consent','provider-settings','provider-consent',
+            'guard-exited','arm-permit','armed-loopback-launch','armed-loopback-frame','armed-loopback-connect',
+            'armed-loopback-probe-exit','armed-loopback-guard-exit','armed-loopback-runtime','armed-loopback-close',
+            'ordinary-launch','ordinary-ready','default-consent','provider-settings','provider-consent',
             'positive-permit','provider-handoff','editable-refusal','private-refusal','profile-isolation','native-proof')){
             $detail=$complete.detail
         }

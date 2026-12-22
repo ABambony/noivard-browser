@@ -39,6 +39,16 @@ function Keys([string]$text) {
     if(![ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner)){throw 'Refusing keys outside verified fixture window'}
     $shell.SendKeys($text)
 }
+function Assert-ArmedLoopbackLive {
+    if($guard.HasExited -or $runtimeProcess.HasExited){
+        Set-TranslationNativeStage 'armed-loopback-guard-exit'
+        throw 'Attested private guard or runtime exited during the fenced loopback check'
+    }
+    if($loopbackProbe.HasExited){
+        Set-TranslationNativeStage 'armed-loopback-probe-exit'
+        throw 'Synthetic private loopback probe exited before the required checks'
+    }
+}
 function New-Browser([string[]]$options) {
     Start-VerifiedMediumBrowser -Executable $exe -Arguments $options -Installed:$InstalledDisposableRunner `
         -ExpectedExeSha256 $ExpectedExeSha256
@@ -123,7 +133,8 @@ try{
             $conn=[Net.Sockets.TcpClient]::new()
             try{$conn.Connect('127.0.0.1',([uri]$trip.Url).Port);$null=Await {$trip.Attempts -eq 1} 'closed proxy detects local attempts'}
             finally{$conn.Dispose()}
-            foreach($connect in 'unrelated.test','noivard-translation-proxy.test','www.deepl.com'){
+            foreach($connect in 'unrelated.test','noivard-translation-proxy.test','noivard-translation-fenced-proxy.test',
+                'noivard-translation-fenced-proxy.test.invalid','www.deepl.com'){
                 $conn=[Net.Sockets.TcpClient]::new()
                 try{
                     $conn.Connect('127.0.0.1',([uri]$trip.Url).Port)
@@ -131,7 +142,10 @@ try{
                     $conn.GetStream().Write($bytes,0,$bytes.Length)
                 }finally{$conn.Dispose()}
             }
-            $null=Await {$trip.Attempts -eq 4 -and $trip.TranslationCanaries -eq 1 -and $trip.TranslationProviders -eq 1} 'exact fixture CONNECT classifier'
+            $null=Await {
+                $trip.Attempts -eq 6 -and $trip.TranslationCanaries -eq 1 -and
+                    $trip.TranslationFencedCanaries -eq 1 -and $trip.TranslationProviders -eq 1
+            } 'exact and separate fixture CONNECT classifiers'
         }finally{$client.Dispose()}
         'PASS: shared helpers compile, synthetic selection fixture and non-forwarding proxy work. No Windows UI.'
         return
@@ -184,24 +198,32 @@ try{
             Install-TranslationEgressFence $firewallName $runtimeImage
         }
         $fenceAuthorized=$true
-        # Only the reserved synthetic endpoint may be tried now, never the
-        # provider. A fresh post-arm CONNECT must reach the same closed
-        # IPv4 loopback proxy with the same attested private runtime alive.
-        Set-TranslationNativeStage 'armed-loopback'
-        $canaryBefore=$trip.TranslationCanaries
-        $loopbackProbe=New-Browser @('--private','--new-window','https://noivard-translation-proxy.test/')
+        # The post-arm probe has a distinct reserved hostname and counter:
+        # a delayed CONNECT from the original guard cannot satisfy it.
+        Set-TranslationNativeStage 'armed-loopback-launch'
+        if($trip.TranslationFencedCanaries -ne 0){throw 'Unexpected fenced canary before launch'}
+        $loopbackProbe=New-Browser @('--private','--new-window','https://noivard-translation-fenced-proxy.test/')
+        Set-TranslationNativeStage 'armed-loopback-frame'
+        $probeFrame=Await {
+            Assert-ArmedLoopbackLive
+            $h=[PageToolsFixture]::ReadyBrowserFrame($loopbackProbe.Id)
+            if($h -ne [IntPtr]::Zero){$h}
+        } 'visible enabled frame of the exact fenced loopback process'
+        Set-TranslationNativeStage 'armed-loopback-connect'
         $null=Await {
-            if($guard.HasExited -or $runtimeProcess.HasExited -or $loopbackProbe.HasExited){
-                throw 'Private runtime or synthetic loopback probe exited after arming'
-            }
-            $trip.TranslationCanaries -gt $canaryBefore
-        } 'fresh reserved loopback CONNECT under the active egress block'
+            Assert-ArmedLoopbackLive
+            $trip.TranslationFencedCanaries -gt 0
+        } 'fresh distinct reserved loopback CONNECT under the active egress block'
+        Set-TranslationNativeStage 'armed-loopback-runtime'
         $armedRuntime=Get-TranslationPrivateRuntime $privateWeb
         if(!$armedRuntime -or $armedRuntime.ProcessId -ne $runtimeProcess.Id -or
            $armedRuntime.CreationDate -ne $runtime.CreationDate -or $armedRuntime.ExecutablePath -cne $runtimeImage){
             throw 'The attested private runtime changed during the fenced loopback check'
         }
-        if(!$loopbackProbe.CloseMainWindow() -or !$loopbackProbe.WaitForExit(12000) -or $loopbackProbe.ExitCode -ne 0){
+        Assert-ArmedLoopbackLive
+        Set-TranslationNativeStage 'armed-loopback-close'
+        [PageToolsFixture]::CloseBrowserFrame($loopbackProbe.Id,$probeFrame)
+        if(!$loopbackProbe.WaitForExit(12000) -or $loopbackProbe.ExitCode -ne 0){
             throw 'Synthetic fenced loopback browser did not close'
         }
         $loopbackProbe.Dispose();$loopbackProbe=$null

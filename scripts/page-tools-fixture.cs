@@ -32,6 +32,25 @@ public static class PageToolsFixture {
         }
         return IntPtr.Zero;
     }
+    // A fresh test process can send its first CONNECT before a usable top-level
+    // frame is discoverable. Only that exact unique PID/class may be closed.
+    public static IntPtr ReadyBrowserFrame(int pid) {
+        if(pid<=0)return IntPtr.Zero;
+        IntPtr h=IntPtr.Zero,found=IntPtr.Zero;
+        while((h=FindWindowEx(IntPtr.Zero,h,"NOIVARDWindow",null))!=IntPtr.Zero){
+            uint p;
+            if(GetWindowThreadProcessId(h,out p)==0 || p!=(uint)pid ||
+               !IsWindowVisible(h) || GetWindow(h,4)!=IntPtr.Zero)continue;
+            if(found!=IntPtr.Zero)return IntPtr.Zero;
+            found=h;
+        }
+        return found!=IntPtr.Zero && IsWindowEnabled(found) ? found : IntPtr.Zero;
+    }
+    public static void CloseBrowserFrame(int pid,IntPtr frame) {
+        if(frame==IntPtr.Zero || ReadyBrowserFrame(pid)!=frame ||
+           !PostMessage(frame,0x10,IntPtr.Zero,IntPtr.Zero))
+            throw new Exception("Could not close the exact fixture browser frame");
+    }
     public static IntPtr Owned(IntPtr owner,string cls) {
         IntPtr h=IntPtr.Zero;
         while((h=FindWindowEx(IntPtr.Zero,h,cls,null))!=IntPtr.Zero)
