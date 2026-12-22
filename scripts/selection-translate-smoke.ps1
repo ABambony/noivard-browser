@@ -104,19 +104,62 @@ function Assert-FixtureConsent([IntPtr]$dialog) {
         throw 'Refusing to read or click a different consent dialog'
     }
 }
+function Context-Witness([int]$sequence) {
+    # This is only a synthetic loopback marker, never selection text or a URL
+    # read from the browser. A deferred menu can delay the event until dismissal.
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        $ready=$s.Loads("/translate-context-$sequence-ready")
+        $hit=$s.Loads("/translate-context-$sequence-hit")
+        $selection=$s.Loads("/translate-context-$sequence-selection")
+        $total=$ready+$hit+$selection
+        if($total -gt 1){return 'witness-ambiguous'}
+        if($total -eq 1){
+            if($ready -eq 1){return 'ready'}
+            if($hit -eq 1){return 'hit'}
+            return 'selection'
+        }
+        Start-Sleep -Milliseconds 80
+    }while($clock.Elapsed.TotalSeconds -lt 3)
+    return 'no-witness'
+}
 function Preview-Selection([string]$name,[string]$phase) {
-    Set-TranslationNativeStage "$phase-foreground"
-    Focus-FixtureBrowser
-    # The disposable test page selects exactly one span on a physical click.
-    Set-TranslationNativeStage "$phase-select"
-    Click-FixturePage .36 .16 $false
-    $null=Await {$p.MainWindowTitle -like 'Probe-Selected*'} 'synthetic selected span'
-    Set-TranslationNativeStage "$phase-popup"
-    Click-FixturePage .36 .16 $true
-    $popup=Menu
-    Set-TranslationNativeStage "$phase-menu-identity"
-    if(![PageToolsFixture]::IsTranslationMenu($owner,$p.Id,$popup)){
-        throw 'The native page context did not offer the verified first translation command'
+    for($attempt=0;$attempt -lt 2;$attempt++){
+        Set-TranslationNativeStage "$phase-foreground"
+        Focus-FixtureBrowser
+        # Each physical click must produce fresh selection, not a title
+        # carried over from the earlier consent on the same fixture page.
+        Set-TranslationNativeStage "$phase-select"
+        $previousTitle=$p.MainWindowTitle
+        Click-FixturePage .36 .16 $false
+        $null=Await {$p.MainWindowTitle -like 'Probe-Selected-*' -and $p.MainWindowTitle -cne $previousTitle} 'fresh synthetic selected span'
+        Set-TranslationNativeStage "$phase-popup"
+        $serial=[regex]::Match($p.MainWindowTitle,'\AProbe-Selected-([1-4])(?![0-9])')
+        if(!$serial.Success){throw 'No bounded fresh synthetic selection identifier'}
+        $sequence=[int]$serial.Groups[1].Value
+        foreach($category in 'ready','hit','selection'){
+            if($s.Loads("/translate-context-$sequence-$category") -ne 0){throw 'Unexpected preexisting context witness'}
+        }
+        Click-FixturePage .36 .16 $true
+        $popup=Menu
+        $identity=[PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup)
+        if($identity -ceq 'translation'){break}
+        if($identity -cne 'generic'){
+            Set-TranslationNativeStage "$phase-menu-$identity"
+            throw 'Could not verify the native fixture popup and its exact caption'
+        }
+
+        # The verified generic menu is safe to dismiss, never to activate.
+        # Retry once only if no command has been executed.
+        Set-TranslationNativeStage "$phase-menu-dismiss"
+        [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
+        Menu-Gone
+        $witness=Context-Witness $sequence
+        if($attempt -eq 1){
+            if($witness -ceq 'ready'){Set-TranslationNativeStage "$phase-context-native-ineligible"}
+            else{Set-TranslationNativeStage "$phase-context-$witness"}
+            throw 'The native context did not offer the first translation command'
+        }
     }
     Set-TranslationNativeStage "$phase-dispatch"
     [PageToolsFixture]::SelectTranslation($owner,$p.Id,$popup)
@@ -181,6 +224,13 @@ try{
             $fixture=$client.DownloadString("$($s.Url)/translate")
             foreach($term in 'Ordinary selected thyme','Neighbor Cedar','Editable Amber','Hidden Rowan'){
                 if(!$fixture.Contains($term)){throw 'Missing a synthetic selection control'}
+            }
+            foreach($category in 'ready','hit','selection'){
+                $route="/translate-context-2-$category"
+                $null=$client.DownloadString("$($s.Url)$route")
+                if($s.Loads($route) -ne 1 -or $s.Loads("/translate-context-1-$category") -ne 0){
+                    throw 'Synthetic context witness was not recorded independently per attempt'
+                }
             }
             $conn=[Net.Sockets.TcpClient]::new()
             try{$conn.Connect('127.0.0.1',([uri]$trip.Url).Port);$null=Await {$trip.Attempts -eq 1} 'closed proxy detects local attempts'}
@@ -392,8 +442,8 @@ try{
     Set-TranslationNativeStage 'editable-refusal'
     Click-FixturePage .4 .64 $true
     $popup=Menu
-    if([PageToolsFixture]::IsTranslationMenu($owner,$p.Id,$popup)){
-        throw 'Translation was offered in a prohibited page context'
+    if([PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup) -cne 'generic'){
+        throw 'Expected the verified generic menu in a prohibited page context'
     }
     [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone
@@ -416,8 +466,8 @@ try{
     Click-FixturePage .36 .16 $false
     Click-FixturePage .36 .16 $true
     $popup=Menu
-    if([PageToolsFixture]::IsTranslationMenu($owner,$p.Id,$popup)){
-        throw 'Translation was offered in a prohibited page context'
+    if([PageToolsFixture]::PagePopupIdentity($owner,$p.Id,$popup) -cne 'generic'){
+        throw 'Expected the verified generic menu in a prohibited page context'
     }
     [PageToolsFixture]::DismissPageMenu($owner,$p.Id,$popup)
     Menu-Gone

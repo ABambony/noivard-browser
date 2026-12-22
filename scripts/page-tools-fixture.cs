@@ -57,15 +57,35 @@ public static class PageToolsFixture {
             if(GetWindow(h,4)==owner && IsWindowVisible(h))return h;
         return IntPtr.Zero;
     }
-    static bool VerifiedPopup(IntPtr owner,int pid,IntPtr popup) {
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="GetWindowTextW",ExactSpelling=true)]
+    static extern int GetWindowText(IntPtr h,StringBuilder text,int capacity);
+    static string PopupWindowIdentity(IntPtr owner,int pid,IntPtr popup) {
+        if(owner==IntPtr.Zero || ReadyBrowserFrame(pid)!=owner)return "owner";
+        if(popup==IntPtr.Zero || Owned(owner,"NOIVARDPopup")!=popup)return "popup";
         uint actual;
-        return popup!=IntPtr.Zero && ReadyBrowserFrame(pid)==owner &&
-            ServiceSmoke.GetForegroundWindow()==owner && Owned(owner,"NOIVARDPopup")==popup &&
-            GetWindowThreadProcessId(popup,out actual)!=0 && actual==(uint)pid;
+        if(GetWindowThreadProcessId(popup,out actual)==0 || actual!=(uint)pid)return "pid";
+        return ServiceSmoke.GetForegroundWindow()==owner ? "verified" : "foreground";
+    }
+    static bool VerifiedPopup(IntPtr owner,int pid,IntPtr popup) {
+        return PopupWindowIdentity(owner,pid,popup)=="verified";
+    }
+    public static string PagePopupIdentity(IntPtr owner,int pid,IntPtr popup) {
+        var identity=PopupWindowIdentity(owner,pid,popup);
+        if(identity!="verified")return identity;
+        // Read only this top-level native caption, never remote controls or item text.
+        var caption=new StringBuilder(96);
+        var length=GetWindowText(popup,caption,caption.Capacity);
+        identity=PopupWindowIdentity(owner,pid,popup);
+        if(identity!="verified")return identity;
+        if(length<=0)return "caption-unreadable";
+        switch(caption.ToString()) {
+            case "NOIVARD — Меню: Перевести выделенное…": return "translation";
+            case "NOIVARD — Меню": return "generic";
+            default: return "caption-other";
+        }
     }
     public static bool IsTranslationMenu(IntPtr owner,int pid,IntPtr popup) {
-        return VerifiedPopup(owner,pid,popup) &&
-            ServiceSmoke.Title(popup)=="NOIVARD — Меню: Перевести выделенное…";
+        return PagePopupIdentity(owner,pid,popup)=="translation";
     }
     public static void SelectTranslation(IntPtr owner,int pid,IntPtr popup) {
         // The menu does not activate. Foreground SendKeys can land in the

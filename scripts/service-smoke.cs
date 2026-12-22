@@ -484,8 +484,31 @@ public static class ServiceSmoke {
     }
     [DllImport("user32.dll")] static extern void keybd_event(byte vk,byte scan,uint flags,UIntPtr extra);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    public static bool IsFixtureBrowserFrame(IntPtr owner,int pid) {
+        if(owner==IntPtr.Zero || pid<=0)return false;
+        IntPtr h=IntPtr.Zero,found=IntPtr.Zero;
+        while((h=FindWindowEx(IntPtr.Zero,h,"NOIVARDWindow",null))!=IntPtr.Zero){
+            uint actual;
+            if(GetWindowThreadProcessId(h,out actual)==0 || actual!=(uint)pid ||
+               !IsWindowVisible(h) || GetWindow(h,4)!=IntPtr.Zero)continue;
+            if(found!=IntPtr.Zero)return false;
+            found=h;
+        }
+        return found==owner && IsWindowEnabled(owner);
+    }
+    public static void PressSettingsShortcut(IntPtr owner,int pid) {
+        if(pid<=0)throw new ArgumentOutOfRangeException(nameof(pid));
+        PressSettingsShortcutCore(owner,pid);
+    }
     public static void PressSettingsShortcut(IntPtr owner) {
-        if(!BelongsTo(GetForegroundWindow(),owner) || GetAsyncKeyState(0x11)<0 ||
+        PressSettingsShortcutCore(owner,0);
+    }
+    static bool SettingsShortcutForeground(IntPtr owner,int pid) {
+        return pid>0 ? IsFixtureBrowserFrame(owner,pid) && GetForegroundWindow()==owner :
+            BelongsTo(GetForegroundWindow(),owner);
+    }
+    static void PressSettingsShortcutCore(IntPtr owner,int pid) {
+        if(!SettingsShortcutForeground(owner,pid) || GetAsyncKeyState(0x11)<0 ||
            GetAsyncKeyState(0x10)<0 || GetAsyncKeyState(0x12)<0)
             throw new Exception("Settings shortcut needs the foreground browser and released modifiers");
         // Exercise the same Ctrl+Comma accelerator a person would use. Keep
@@ -494,7 +517,7 @@ public static class ServiceSmoke {
         keybd_event(0x11,0,0,UIntPtr.Zero);
         try {
             System.Threading.Thread.Sleep(30);
-            if(!BelongsTo(GetForegroundWindow(),owner))
+            if(!SettingsShortcutForeground(owner,pid))
                 throw new Exception("Browser lost the foreground before the Settings chord");
             keybd_event(0xbc,0,0,UIntPtr.Zero); // VK_OEM_COMMA, not typed text
             try {System.Threading.Thread.Sleep(85);}

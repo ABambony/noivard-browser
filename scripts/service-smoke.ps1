@@ -60,6 +60,30 @@ function Invoke-ServiceSmoke([string]$executable,[string]$prefsFile,[string]$www
         if (![ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner)) {throw 'Refusing keys: browser is not foreground'}
         $shell.SendKeys($keys)
     }
+    function Assert-InitialServiceForeground([IntPtr]$owner) {
+        if ($page.HasExited -or ![ServiceSmoke]::IsFixtureBrowserFrame($owner,$page.Id) -or
+            [ServiceSmoke]::GetForegroundWindow() -ne $owner) {
+            throw 'Refusing initial service input outside the exact fixture frame'
+        }
+    }
+    function Focus-InitialServiceFrame([IntPtr]$owner) {
+        $activation=[Diagnostics.Stopwatch]::StartNew()
+        $null=Wait-ServiceState {
+            if($page.HasExited){throw 'Initial service fixture exited before activation'}
+            if(![ServiceSmoke]::IsFixtureBrowserFrame($owner,$page.Id)){return $false}
+            if([ServiceSmoke]::GetForegroundWindow() -eq $owner){return $true}
+            if($activation.ElapsedMilliseconds -ge 240){
+                $null=$shell.AppActivate($page.Id)
+                $activation.Restart()
+            }
+            return $false
+        } 'exact initial service fixture foreground'
+        Assert-InitialServiceForeground $owner
+    }
+    function SendToInitialServiceFrame([IntPtr]$owner,[string]$keys) {
+        Assert-InitialServiceForeground $owner
+        $shell.SendKeys($keys)
+    }
     function WaitOwnerTitle([IntPtr]$owner,[string]$pattern) {
         Wait-ServiceState { $s=[ServiceSmoke]::Title($owner); if($s -like $pattern){$s} } "owner title: $pattern"
     }
@@ -69,6 +93,11 @@ function Invoke-ServiceSmoke([string]$executable,[string]$prefsFile,[string]$www
     # These static checkpoints may be relayed by the disposable worker.
     # Never add window titles, URLs, paths, OCR, handle values or exceptions.
     function Set-FullDownloadsStage([ValidateSet(
+        'initial-fixture','initial-default-page','initial-default-input',
+        'initial-default-settings','initial-default-save','initial-default-restore',
+        'initial-optin-search','initial-optin-save','initial-overlay-page',
+        'initial-overlay-input','initial-overlay-open','initial-overlay-search',
+        'initial-overlay-escape','initial-overlay-dom',
         'overlay-input','overlay-click','overlay-open','overlay-layout','overlay-return','overlay-dom',
         'optout-settings','optout-settings-title','optout-settings-card','optout-settings-search','optout-save','optout-promote','optout-return',
         'tab-input','tab-click','tab-open','tab-session','cleanup'
@@ -77,6 +106,7 @@ function Invoke-ServiceSmoke([string]$executable,[string]$prefsFile,[string]$www
     }
     $cardClass='NOIVARDServiceWindow'
     try {
+        Set-FullDownloadsStage 'initial-fixture'
         [IO.File]::WriteAllText($prefsFile,$prefs.Replace("O`t27`t1`n","O`t27`t0`n"))
         # Each document has its own nonpersisted nonce; typed text also lives only in this DOM.
         # A recreated or navigated WebView cannot pass by showing the old saved title.
@@ -88,59 +118,69 @@ function show(){document.title='Surface-'+id+'-'+input.value}
 input.addEventListener('input',show); show()
 </script>
 '@ | Set-Content -LiteralPath (Join-Path $wwwDir 'service-probe.html') -Encoding utf8
+        Set-FullDownloadsStage 'initial-default-page'
         $page=Start-Process $executable -ArgumentList '--new-window',$url -PassThru
         Wait-Title $page 'Surface-*'
         $owner=CurrentOwner
-        $null=$shell.AppActivate($page.Id)
-        $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner) } 'foreground browser'
+        Set-FullDownloadsStage 'initial-default-input'
+        Focus-InitialServiceFrame $owner
         [ServiceSmoke]::ClickLivePage($owner)
-        SendToBrowser $owner 'alpha'
+        SendToInitialServiceFrame $owner 'alpha'
         $null=WaitOwnerTitle $owner 'Surface-*-alpha — NOIVARD'
-        SendToBrowser $owner '^,'
+        Set-FullDownloadsStage 'initial-default-settings'
+        [ServiceSmoke]::PressSettingsShortcut($owner,$page.Id)
         $null=WaitOwnerTitle $owner 'Основные — NOIVARD'
         if ([ServiceSmoke]::Child($owner,$cardClass,$null) -ne [IntPtr]::Zero) {throw 'Default unexpectedly opened overlay'}
         # Prove this is a real extra tab and survives session storage, not a title change on the old tab.
+        Set-FullDownloadsStage 'initial-default-save'
         StopClean
         $rows=[IO.File]::ReadAllLines($prefsFile)
         $tabs=@($rows | Where-Object {$_ -cmatch '^(?:[TU]\t|N$)'})
         if ($rows -cnotcontains "A`t1" -or $tabs.Count -ne 2 -or !$tabs[0].EndsWith("`t$url") -or $tabs[1] -cne "U`tnoivard://settings") {
             throw "Settings did not persist alongside the originating tab: $($tabs -join '; ')"
         }
+        Set-FullDownloadsStage 'initial-default-restore'
         $page=Start-Process $executable -PassThru
         Wait-Title $page 'Основные — NOIVARD'
         $owner=CurrentOwner
-        $null=$shell.AppActivate($page.Id)
-        $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner) } 'foreground browser'
+        Set-FullDownloadsStage 'initial-optin-search'
+        Focus-InitialServiceFrame $owner
         [ServiceSmoke]::FilterServiceOverlay($owner)
         # Wait for the renderer to update filter results before pressing the first (and only) match.
         Start-Sleep -Milliseconds 450
         [ServiceSmoke]::SelectFirstSettingsResult($owner)
         $null=Wait-ServiceState { [IO.File]::ReadAllText($prefsFile).Contains("O`t49`t1`n") } 'persisted opt-in'
-        SendToBrowser $owner '^w'
+        Set-FullDownloadsStage 'initial-optin-save'
+        SendToInitialServiceFrame $owner '^w'
         $prior=WaitOwnerTitle $owner 'Surface-*- — NOIVARD'
         # Restart after closing Settings: opt-in is rewritten by the app and then reloaded from disk.
         StopClean
+        Set-FullDownloadsStage 'initial-overlay-page'
         $page=Start-Process $executable -PassThru
         Wait-Title $page 'Surface-*- — NOIVARD' $prior
         $owner=CurrentOwner
-        $null=$shell.AppActivate($page.Id)
-        $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$owner) } 'foreground browser'
+        Set-FullDownloadsStage 'initial-overlay-input'
+        Focus-InitialServiceFrame $owner
         [ServiceSmoke]::ClickLivePage($owner)
-        SendToBrowser $owner 'live'
+        SendToInitialServiceFrame $owner 'live'
         $before=WaitOwnerTitle $owner 'Surface-*-live — NOIVARD'
-        SendToBrowser $owner '^,'
+        Set-FullDownloadsStage 'initial-overlay-open'
+        [ServiceSmoke]::PressSettingsShortcut($owner,$page.Id)
         $card=Wait-ServiceState {
             $h=[ServiceSmoke]::Child($owner,$cardClass,'Служебное окно NOIVARD')
             if ($h -ne [IntPtr]::Zero) {$h}
         } 'visible Settings overlay'
+        Set-FullDownloadsStage 'initial-overlay-search'
         [ServiceSmoke]::AssertCardAndWeb($owner,$card)
         $null=Wait-ServiceState { [ServiceSmoke]::SearchVisible($owner) } 'first Settings overlay native search'
         [ServiceSmoke]::AssertSearchInServiceCard($owner,$card)
-        SendToBrowser $owner '{ESC}'
+        Set-FullDownloadsStage 'initial-overlay-escape'
+        SendToInitialServiceFrame $owner '{ESC}'
         $null=Wait-ServiceState { [ServiceSmoke]::Child($owner,$cardClass,$null) -eq [IntPtr]::Zero } 'dismissed overlay'
         $null=WaitOwnerTitle $owner $before
         # Do not click or refocus the web page: Escape must return focus to the same DOM.
-        SendToBrowser $owner 'again'
+        Set-FullDownloadsStage 'initial-overlay-dom'
+        SendToInitialServiceFrame $owner 'again'
         $after=$before.Replace('live —','liveagain —')
         $null=WaitOwnerTitle $owner $after
         $edgeReport=$null
