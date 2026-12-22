@@ -22,7 +22,7 @@ $installedFixture=$null
 Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs'),(Join-Path $PSScriptRoot 'browser-import-fixture.cs'),
     (Join-Path $PSScriptRoot 'omnibox-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-fixture.cs'),(Join-Path $PSScriptRoot 'page-tools-origin.cs')
 $s=[PageToolsOrigin]::new();$trip=[ImportTripwire]::new($true)
-$p=$null;$provider=$null;$guard=$null;$runtimeProcess=$null;$firewallName=$null;$fenceAuthorized=$false;$saved=@{}
+$p=$null;$provider=$null;$guard=$null;$loopbackProbe=$null;$runtimeProcess=$null;$firewallName=$null;$fenceAuthorized=$false;$saved=@{}
 $positiveParentId=0;$positiveStart=$null
 $t=[char]9;$n=[char]10;$utf8=[Text.UTF8Encoding]::new($false)
 $root=Join-Path ([IO.Path]::GetTempPath()) ('noivard-translation-'+[guid]::NewGuid().ToString('N'))
@@ -184,7 +184,28 @@ try{
             Install-TranslationEgressFence $firewallName $runtimeImage
         }
         $fenceAuthorized=$true
-        Write-Host 'Verified Medium private fixture, exact reserved CONNECT, and active program-only WebView2 egress fence'
+        # Only the reserved synthetic endpoint may be tried now, never the
+        # provider. A fresh post-arm CONNECT must reach the same closed
+        # IPv4 loopback proxy with the same attested private runtime alive.
+        Set-TranslationNativeStage 'armed-loopback'
+        $canaryBefore=$trip.TranslationCanaries
+        $loopbackProbe=New-Browser @('--private','--new-window','https://noivard-translation-proxy.test/')
+        $null=Await {
+            if($guard.HasExited -or $runtimeProcess.HasExited -or $loopbackProbe.HasExited){
+                throw 'Private runtime or synthetic loopback probe exited after arming'
+            }
+            $trip.TranslationCanaries -gt $canaryBefore
+        } 'fresh reserved loopback CONNECT under the active egress block'
+        $armedRuntime=Get-TranslationPrivateRuntime $privateWeb
+        if(!$armedRuntime -or $armedRuntime.ProcessId -ne $runtimeProcess.Id -or
+           $armedRuntime.CreationDate -ne $runtime.CreationDate -or $armedRuntime.ExecutablePath -cne $runtimeImage){
+            throw 'The attested private runtime changed during the fenced loopback check'
+        }
+        if(!$loopbackProbe.CloseMainWindow() -or !$loopbackProbe.WaitForExit(12000) -or $loopbackProbe.ExitCode -ne 0){
+            throw 'Synthetic fenced loopback browser did not close'
+        }
+        $loopbackProbe.Dispose();$loopbackProbe=$null
+        Write-Host 'Verified Medium private fixture, fresh reserved loopback CONNECT and active program-only WebView2 egress block'
     }
     Set-TranslationNativeStage 'ordinary-launch'
     $p=New-Browser @()
@@ -291,7 +312,7 @@ try{
     if((Get-FileHash -LiteralPath $file).Hash -cne $hash){throw 'Private attempt changed the ordinary profile'}
     'PASS: selected text only, provider choice, default cancel, non-copy empty private handoff intercepted locally, no automatic action in editable/private context.'
 }finally{
-    foreach($active in $provider,$p,$guard){
+    foreach($active in $provider,$p,$loopbackProbe,$guard){
         if($active){
             if(!$active.HasExited){
                 $active.Kill($true)

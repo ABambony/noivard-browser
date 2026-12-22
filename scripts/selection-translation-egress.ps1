@@ -19,6 +19,10 @@ function Get-TranslationPrivateRuntime([string]$PrivateWeb) {
     if($runtimes.Count -eq 1){return $runtimes[0]}
     if($runtimes.Count -gt 1){throw 'Private WebView fixture has more than one candidate runtime'}
 }
+function Test-TranslationAnyFilter($Value) {
+    $tokens=@($Value)
+    return $tokens.Count -eq 1 -and [string]$tokens[0] -ieq 'Any'
+}
 function Test-TranslationEgressPolicy([string]$Name,[string]$Image) {
     $profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
     if($profiles.Count -ne 3 -or @($profiles|Where-Object {
@@ -36,12 +40,25 @@ function Test-TranslationEgressPolicy([string]$Name,[string]$Image) {
     if(![StringComparer]::OrdinalIgnoreCase.Equals([string]$app.Program,$Image)){
         throw 'Egress rule is not scoped to the proven WebView2 executable'
     }
-    $remote=@(($rules[0]|Get-NetFirewallAddressFilter).RemoteAddress)
-    # Windows can preserve ::/0 or normalize it to the equivalent IPv6 range.
-    if($remote.Count -ne 3 -or $remote -notcontains '0.0.0.0-126.255.255.255' -or
-       $remote -notcontains '128.0.0.0-255.255.255.255' -or
-       ($remote -notcontains '::/0' -and $remote -notcontains '::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')){
-        throw 'Active WebView2 egress block did not cover all non-loopback IPv4 and all IPv6'
+    # NetSecurity's semantic Any covers both families; unlike a zero-length
+    # prefix it is a supported firewall scope. Never infer it from an empty filter.
+    $address=@($rules[0]|Get-NetFirewallAddressFilter)
+    $ports=@($rules[0]|Get-NetFirewallPortFilter)
+    $interfaces=@($rules[0]|Get-NetFirewallInterfaceFilter)
+    $types=@($rules[0]|Get-NetFirewallInterfaceTypeFilter)
+    if($address.Count -ne 1 -or !(Test-TranslationAnyFilter $address[0].LocalAddress) -or
+       !(Test-TranslationAnyFilter $address[0].RemoteAddress)){
+        throw 'Active WebView2 egress block did not cover all local and remote addresses'
+    }
+    if($ports.Count -ne 1 -or
+       (!(Test-TranslationAnyFilter $ports[0].Protocol) -and [string]$ports[0].Protocol -cne '256') -or
+       !(Test-TranslationAnyFilter $ports[0].LocalPort) -or !(Test-TranslationAnyFilter $ports[0].RemotePort)){
+        throw 'Active WebView2 egress block did not cover all protocols and ports'
+    }
+    if($interfaces.Count -ne 1 -or $types.Count -ne 1 -or
+       !(Test-TranslationAnyFilter $interfaces[0].InterfaceAlias) -or
+       !(Test-TranslationAnyFilter $types[0].InterfaceType)){
+        throw 'Active WebView2 egress block did not cover all network interfaces'
     }
 }
 function Install-TranslationEgressFence([string]$Name,[string]$Image) {
@@ -71,7 +88,7 @@ function Install-TranslationEgressFence([string]$Name,[string]$Image) {
     }
     $null=New-NetFirewallRule -PolicyStore PersistentStore -Name $Name -DisplayName $Name -Direction Outbound -Action Block `
         -Description "Only synthetic NOIVARD translation QA: $Name" `
-        -Program $item.FullName -Profile Any -Enabled True -RemoteAddress @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::/0')
+        -Program $item.FullName -Profile Any -Enabled True -RemoteAddress Any
     Test-TranslationEgressPolicy $Name $item.FullName
 }
 
