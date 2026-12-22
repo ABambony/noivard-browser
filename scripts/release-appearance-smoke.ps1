@@ -38,6 +38,19 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -Path (Join-Path $PSScriptRoot 'service-smoke.cs')
 . (Join-Path $PSScriptRoot 'service-smoke.ps1')
 $keyboard=New-Object -ComObject WScript.Shell
+function Focus-QABrowserFrame([Diagnostics.Process]$app,[IntPtr]$win,[string]$name) {
+ $activation=[Diagnostics.Stopwatch]::StartNew()
+ $null=Wait-ServiceState {
+  if($app.HasExited){throw "Browser exited before activation in $name"}
+  if(![ServiceSmoke]::IsFixtureBrowserFrame($win,$app.Id)){return $false}
+  if([ServiceSmoke]::GetForegroundWindow() -eq $win){return $true}
+  if($activation.ElapsedMilliseconds -ge 240){
+   $null=$keyboard.AppActivate($app.Id)
+   $activation.Restart()
+  }
+  return $false
+ } "exact fixture foreground $name"
+}
 function Save-QAFrame([IntPtr]$hwnd,[string]$name,[int]$expectedRgb=-1) {
  if ($hwnd -eq [IntPtr]::Zero) {throw "Missing handle for $name"}
  $size=[ServiceSmoke]::CaptureSize($hwnd)
@@ -122,8 +135,7 @@ foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($back in 
   } "browser $name"
   $dpi=[ServiceSmoke]::WindowDpi($win)
   if($ExpectedDpi -gt 0 -and $dpi -ne $ExpectedDpi){throw "Expected $ExpectedDpi DPI but saw $dpi for $name"}
-  $null=$keyboard.AppActivate($app.Id)
-  $null=Wait-ServiceState { [ServiceSmoke]::BelongsTo([ServiceSmoke]::GetForegroundWindow(),$win) } "foreground $name"
+  Focus-QABrowserFrame $app $win "$name Start"
   if($private -ne ([ServiceSmoke]::Title($win) -like '*Приватно*')){throw "Wrong private-window state $name"}
   $index=$presets*$light+$back
   $expected=$frame[$index]
@@ -137,8 +149,22 @@ foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($back in 
   # now uses a gradient, so do not look for the flat underlying base there.
   if($workspace){$expected=Blend-Rgb $expected $expectedPanel 128}
   Save-QAFrame $win "$name-start" $expected
-  $keyboard.SendKeys('^,')
-  $null=Wait-ServiceState { [ServiceSmoke]::Title($win) -like 'Основные* — NOIVARD*' -and [ServiceSmoke]::SearchVisible($win) } "visible Settings tab $name"
+  # Capture/PNG encoding is not part of the foreground input lease.
+  Focus-QABrowserFrame $app $win "$name Settings"
+  [ServiceSmoke]::PressSettingsShortcut($win,$app.Id)
+  try {
+   $null=Wait-ServiceState {
+    if($app.HasExited -or ![ServiceSmoke]::IsFixtureBrowserFrame($win,$app.Id)){throw 'Settings fixture frame disappeared'}
+    ([ServiceSmoke]::Title($win) -like 'Основные* — NOIVARD*') -and [ServiceSmoke]::SearchVisible($win)
+   } "visible Settings tab $name"
+  } catch {
+   $frameAlive=!$app.HasExited -and [ServiceSmoke]::IsFixtureBrowserFrame($win,$app.Id)
+   $foreground=$frameAlive -and ([ServiceSmoke]::GetForegroundWindow() -eq $win)
+   $settingsTitle=$frameAlive -and ([ServiceSmoke]::Title($win) -like 'Основные* — NOIVARD*')
+   $search=$frameAlive -and [ServiceSmoke]::SearchVisible($win)
+   $overlay=$frameAlive -and ([ServiceSmoke]::Child($win,'NOIVARDServiceWindow',$null) -ne [IntPtr]::Zero)
+   throw "$($_.Exception.Message); frame=$frameAlive foreground=$foreground settingsTitle=$settingsTitle searchVisible=$search overlay=$overlay"
+  }
   if([ServiceSmoke]::Child($win,'NOIVARDServiceWindow',$null) -ne [IntPtr]::Zero){throw 'Unexpected overlay'}
   Save-QAFrame $win "$name-settings" $expected
   [ServiceSmoke]::ClickDownloadsArrow($win)

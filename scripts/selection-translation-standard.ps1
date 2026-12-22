@@ -188,7 +188,8 @@ try{
         # Only fixed, synthetic checkpoints may cross from the worker into CI.
         $detail='unknown'
         $vetoPattern='\A(?:default|provider)-consent-context-native-(?:foreground|tab-missing|ticket-not-live|ticket-busy|ticket-crashed|ticket-controller|ticket-suspend-pending|ticket-suspend-interface|ticket-suspend-query|ticket-asleep|ticket-document|ticket-source|ticket-source-mismatch|ticket-url|request-document|document-mismatch|sender-mismatch|target-query|target-missing|kind-query|editable-query|main-query|selection-query|kind-page|kind-image|kind-audio|kind-video|kind-unknown|editable|not-main|no-native-selection|uri-query|uri-invalid|uri-mismatch|callback-not-main-selected|callback-not-main-no-selection|callback-selected-post-selected-not-main|callback-selected-post-empty-not-main|callback-empty-post-selected-not-main|callback-empty-post-empty-not-main|callback-not-main-post-qualified-main|callback-not-main-post-main-no-selection|callback-not-main-post-unavailable)\z'
-        if($where -ceq 'native' -and $complete.detail -is [string] -and ($complete.detail -cmatch $vetoPattern -or $complete.detail -cin @(
+        $defaultPattern='\A(?:default|provider)-consent-button-(?:modal|layout|fallback|cancel-missing|dm-positive|dm-other|focus-unavailable|focus-positive|focus-other|dm-unknown-no-style|modifiers)\z'
+        if($where -ceq 'native' -and $complete.detail -is [string] -and ($complete.detail -cmatch $vetoPattern -or $complete.detail -cmatch $defaultPattern -or $complete.detail -cin @(
             'bootstrap','installed-profile','fixture-seed','canary-launch','canary-connect','runtime-discovery',
             'guard-exited','arm-permit','armed-loopback-launch','armed-loopback-frame','armed-loopback-connect',
             'armed-loopback-probe-exit','armed-loopback-guard-exit','armed-loopback-runtime',

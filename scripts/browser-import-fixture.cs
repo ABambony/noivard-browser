@@ -143,6 +143,100 @@ public static class ImportUi {
         ulong value=result.ToUInt64();
         return (value >> 16)==0x534B ? (int)(value & 0xffff) : 0;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct DialogRect { public int Left,Top,Right,Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct DialogThreadInfo {
+        public int Size,Flags;
+        public IntPtr Active,Focus,Capture,Menu,MoveSize,Caret;
+        public DialogRect CaretRect;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread,ref DialogThreadInfo info);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window,StringBuilder name,int capacity);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
+
+    static IntPtr TranslationButton(IntPtr dialog,int id) {
+        var button=GetDlgItem(dialog,id);
+        if(button==IntPtr.Zero || !IsWindowVisible(button) || !IsWindowEnabled(button))
+            return IntPtr.Zero;
+        var cls=new StringBuilder(32);
+        return GetClassName(button,cls,cls.Capacity)>0 &&
+            cls.ToString().Equals("Button",StringComparison.OrdinalIgnoreCase) ? button : IntPtr.Zero;
+    }
+
+    static IntPtr TranslationDialogFocus(IntPtr dialog,uint thread) {
+        var info=new DialogThreadInfo{Size=Marshal.SizeOf(typeof(DialogThreadInfo))};
+        return GetGUIThreadInfo(thread,ref info) && info.Active==dialog ? info.Focus : IntPtr.Zero;
+    }
+
+    static string TranslationCancelCheck(IntPtr owner,int pid,IntPtr dialog,bool requireTaskDialog,
+                                         out uint thread,out IntPtr cancel) {
+        thread=0;
+        cancel=IntPtr.Zero;
+        // Read only the exact foreground modal belonging to the launched fixture.
+        // Never change focus to manufacture a safe default, and never use text
+        // from the preview in a diagnostic.
+        const string title="Перевод выделенного текста";
+        if(dialog==IntPtr.Zero || pid<=0 || GetForegroundWindow()!=dialog ||
+           Dialog(owner,pid,title)!=dialog || ServiceSmoke.Title(dialog)!=title)
+            return "modal";
+        uint process;
+        thread=GetWindowThreadProcessId(dialog,out process);
+        if(thread==0 || process!=(uint)pid)return "modal";
+
+        var copy=TranslationButton(dialog,100);
+        var open=TranslationButton(dialog,101);
+        var yes=TranslationButton(dialog,6);
+        var no=TranslationButton(dialog,7);
+        bool task=copy!=IntPtr.Zero && open!=IntPtr.Zero && yes==IntPtr.Zero && no==IntPtr.Zero;
+        bool fallback=yes!=IntPtr.Zero && no!=IntPtr.Zero && copy==IntPtr.Zero && open==IntPtr.Zero;
+        if(!task && !fallback)return "layout";
+        if(requireTaskDialog && !task)return "fallback";
+        int cancelId=task ? 2 : 7;
+        cancel=TranslationButton(dialog,cancelId);
+        if(cancel==IntPtr.Zero)return "cancel-missing";
+
+        int declared=DefaultButton(dialog);
+        if(declared==100 || declared==101 || declared==6)return "dm-positive";
+        if(declared!=0 && declared!=cancelId)return "dm-other";
+
+        var focus=TranslationDialogFocus(dialog,thread);
+        if(focus==IntPtr.Zero)return "focus-unavailable";
+        if(focus!=cancel)
+            return focus==copy || focus==open || focus==yes ? "focus-positive" : "focus-other";
+
+        if(declared==cancelId)return "ready-dm";
+        // Some dialogs do not expose DM_GETDEFID to a different process.
+        // Only accept its absence with the actual focused Button positively
+        // identifying itself as DLGC_DEFPUSHBUTTON (WM_GETDLGCODE).
+        UIntPtr code;
+        if(Send(cancel,0x0087,IntPtr.Zero,IntPtr.Zero,2,1300,out code)==IntPtr.Zero ||
+           (code.ToUInt64()&0x10)==0)return "dm-unknown-no-style";
+        return "ready-style";
+    }
+
+    public static string TranslationCancelState(IntPtr owner,int pid,IntPtr dialog,bool requireTaskDialog) {
+        return TranslationCancelCheck(owner,pid,dialog,requireTaskDialog,out _,out _);
+    }
+
+    public static string PressTranslationCancelEnter(IntPtr owner,int pid,IntPtr dialog) {
+        uint thread,process;
+        IntPtr cancel;
+        string state=TranslationCancelCheck(owner,pid,dialog,false,out thread,out cancel);
+        if(state!="ready-dm" && state!="ready-style")return state;
+        if(GetAsyncKeyState(0x0d)<0 || GetAsyncKeyState(0x11)<0 || GetAsyncKeyState(0x10)<0 ||
+           GetAsyncKeyState(0x12)<0 || GetAsyncKeyState(0x5b)<0 || GetAsyncKeyState(0x5c)<0)
+            return "modifiers";
+        if(GetWindowThreadProcessId(dialog,out process)!=thread || process!=(uint)pid ||
+           GetWindow(dialog,4)!=owner || GetForegroundWindow()!=dialog)return "modal";
+        if(TranslationDialogFocus(dialog,thread)!=cancel)return "focus-other";
+        keybd_event(0x0d,0x1c,0,UIntPtr.Zero);
+        try {System.Threading.Thread.Sleep(35);}
+        finally {keybd_event(0x0d,0x1c,2,UIntPtr.Zero);}
+        return state;
+    }
+
     public static bool HasConfirmationButtons(IntPtr dialog) {
         return GetDlgItem(dialog,6)!=IntPtr.Zero && GetDlgItem(dialog,7)!=IntPtr.Zero;
     }

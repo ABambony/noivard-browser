@@ -168,6 +168,14 @@ function Preview-Selection([string]$name,[string]$phase) {
     Assert-FixtureConsent $dlg
     return $dlg
 }
+function Assert-TranslationDefault([IntPtr]$dialog,[string]$phase,[bool]$requireTaskDialog) {
+    Set-TranslationNativeStage "$phase-button"
+    $verification=[ImportUi]::TranslationCancelState($owner,$p.Id,$dialog,$requireTaskDialog)
+    if($verification -cnotin 'ready-dm','ready-style'){
+        Set-TranslationNativeStage "$phase-button-$verification"
+        throw "Consent default could not be verified: $verification"
+    }
+}
 function Get-ConsentText([IntPtr]$h) {
     # Only interrogate the exact modal owned by the fixture browser. TaskDialog
     # content is sometimes an accessibility Text node rather than a STATIC.
@@ -375,16 +383,19 @@ try{
     $clip=[PageToolsFixture]::GetClipboardSequenceNumber()
     $base=$trip.Attempts
     $dlg=Preview-Selection 'Google Translate' 'default-consent'
-    Set-TranslationNativeStage 'default-consent-button'
-    $default=[ImportUi]::DefaultButton($dlg)
-    if($default -notin 2,7){throw "Consent did not default to Cancel/No ($default)"}
+    Assert-TranslationDefault $dlg 'default-consent' $false
     Set-TranslationNativeStage 'default-consent-proxy'
     if($trip.Attempts -ne $base){throw 'Displaying a preview unexpectedly touched the proxy'}
     Set-TranslationNativeStage 'default-consent-clipboard'
     if([PageToolsFixture]::GetClipboardSequenceNumber() -ne $clip){throw 'Displaying a preview changed Clipboard sequence'}
     Set-TranslationNativeStage 'default-consent-cancel'
     Assert-FixtureConsent $dlg
-    [ImportUi]::ClickButton($dlg,$default)
+    # Exercise Enter without changing focus or choosing a button by ID.
+    $sent=[ImportUi]::PressTranslationCancelEnter($owner,$p.Id,$dlg)
+    if($sent -cnotin 'ready-dm','ready-style'){
+        Set-TranslationNativeStage "default-consent-button-$sent"
+        throw "Refusing Enter without the same safe native default: $sent"
+    }
     $null=Await {[ImportUi]::Dialog($owner,$p.Id,'Перевод выделенного текста') -eq [IntPtr]::Zero} 'consent cancelled'
     Start-Sleep -Milliseconds 400
     Set-TranslationNativeStage 'default-cancel-child'
@@ -441,10 +452,7 @@ try{
     Focus-FixtureBrowser
     Keys '^1';$null=Await {$p.MainWindowTitle -like 'Probe-Translate*'} 'same reloaded local article after Settings'
     $dlg=Preview-Selection 'DeepL' 'provider-consent'
-    Set-TranslationNativeStage 'provider-consent-button'
-    if([ImportUi]::DefaultButton($dlg) -ne 2){
-        throw 'This runtime only offers the MessageBox fallback; do not exercise positive copy in the automated fixture'
-    }
+    Assert-TranslationDefault $dlg 'provider-consent' $true
     Set-TranslationNativeStage 'positive-permit'
     # No actual provider URL may be triggered unless the same private runtime
     # is still pinned under the active, independently verified OS egress block.

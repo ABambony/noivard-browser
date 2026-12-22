@@ -60,7 +60,14 @@ unsafe fn consent(h: H, service: Provider, text: &str) -> i32 {
     ));
     let copy = wide("Скопировать и открыть");
     let open = wide("Открыть без копирования");
+    let cancel = wide("Отмена");
+    // IDCANCEL is both the explicit default and the first native button.
+    // If a platform falls back to the first button, Enter still cancels.
     let buttons = [
+        Button {
+            id: CANCEL,
+            text: cancel.as_ptr(),
+        },
         Button {
             id: COPY_OPEN,
             text: copy.as_ptr(),
@@ -75,7 +82,7 @@ unsafe fn consent(h: H, service: Provider, text: &str) -> i32 {
         owner: h,
         instance: 0,
         flags: 0x1008, // Relative to owner, Escape/close cancel. No hyperlinks.
-        common: 0x8,   // TDCBF_CANCEL_BUTTON
+        common: 0,    // All three buttons are explicit; never duplicate IDCANCEL.
         title: title.as_ptr(),
         instruction: heading.as_ptr(),
         content: content.as_ptr(),
