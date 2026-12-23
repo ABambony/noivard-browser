@@ -95,11 +95,16 @@ if($stableProfile -and (Test-Path -LiteralPath $stableProfile)){
  [IO.Directory]::Move($stableProfile,$saved)
  $previousProfile=$saved
 }
-foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($back in 0..($presets-1)){
- $name=('p{0}-l{1}-b{2}' -f [int]$private,$light,$back)
+$backgroundCases=@(0..($presets-1) | ForEach-Object { @{theme=$_;style=0} })
+# Cover the saved theme/style combination that used to crash the installed app.
+if($workspace){$backgroundCases+=@{theme=4;style=1}}
+foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($case in $backgroundCases){
+ $back=$case.theme
+ $style=$case.style
+ $name=('p{0}-l{1}-b{2}-s{3}' -f [int]$private,$light,$back,$style)
  $profileRoot=Join-Path ([IO.Path]::GetTempPath()) ('noivard-appearance-'+[guid]::NewGuid())
  $null=New-Item -ItemType Directory -Path $profileRoot
- $prefs="NOIVARD4`nO`t5`t$light`nO`t6`t$back`nO`t27`t0`nO`t29`t0`nO`t49`t0`n"
+ $prefs="NOIVARD4`nO`t5`t$light`nO`t6`t$back`nO`t45`t$style`nO`t27`t0`nO`t29`t0`nO`t49`t0`n"
  # Use the real installed browser root on a hosted runner, otherwise isolated preview.
  if($stableProfile){
   $fixtureArchive=Join-Path ([IO.Path]::GetDirectoryName($stableProfile)) ('appearance-fixture-'+[guid]::NewGuid())
@@ -201,7 +206,7 @@ foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($back in 
   [ServiceSmoke]::ClickDownloadsArrow($win)
   Wait-StablyClosedFlyout $win
   if(!$app.CloseMainWindow() -or !$app.WaitForExit(10000) -or $app.ExitCode -ne 0){throw "Graceful exit failed for $name"}
-  $log.Add([pscustomobject]@{case=$name;private=$private;light=$light;backdrop=$back;dpi=$dpi;status='passed'})
+  $log.Add([pscustomobject]@{case=$name;private=$private;light=$light;backdrop=$back;style=$style;dpi=$dpi;status='passed'})
  } finally {
   if(!$app.HasExited){$app.Kill();if(!$app.WaitForExit(10000)){throw 'Test executable still owns fixture profile'}}
   $app.Dispose()
@@ -215,7 +220,7 @@ foreach($private in @($false,$true)){foreach($light in @(0,1)){foreach($back in 
  }
  if($previousProfile){[IO.Directory]::Move($previousProfile,$stableProfile)}
 }
-if($log.Count -ne (4*$presets)){throw 'Appearance matrix incomplete'}
+if($log.Count -ne (4*$backgroundCases.Count)){throw 'Appearance matrix incomplete'}
 [pscustomobject]@{
  exeSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
  mode=if($stableProfile){'installed'}else{'portable-preview'}

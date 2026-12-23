@@ -79,11 +79,12 @@ jobs:
       - name: Install pinned x64 MSVC Rust toolchain
         run: |
           rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
-      - name: Verify last-window session ownership and native Cyrillic Settings fonts
+      - name: Verify session ownership, native Cyrillic fonts and wallpaper rendering
         run: |
           $tests = @(
             'tests::secondary_only_takes_the_unlocked_session_on_meaningful_graceful_exit',
-            'win::native_type::tests::settings_faces_cover_cyrillic_at_common_dpis'
+            'win::native_type::tests::settings_faces_cover_cyrillic_at_common_dpis',
+            'win::surface::tests::saved_new_theme_waves_render_without_crashing'
           )
           foreach($test in $tests) {
             $argsForTest = @("+$env:RUST_TOOLCHAIN", 'test', '--locked', '--color', 'never',

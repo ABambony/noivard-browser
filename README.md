@@ -1,6 +1,6 @@
 # NOIVARD Browser
 
-Браузер NOIVARD Studio для Windows 10 и 11 x64. Интерфейс написан на Rust и Win32, сайты открываются в Microsoft Edge WebView2. Эта справка описывает сборку 0.8.10 из текущих исходников. Установщик и список изменений каждой опубликованной версии находятся в [GitHub Releases](https://github.com/ABambony/noivard-browser/releases).
+Браузер NOIVARD Studio для Windows 10 и 11 x64. Интерфейс написан на Rust и Win32, сайты открываются в Microsoft Edge WebView2. Эта справка описывает сборку 0.8.11 из текущих исходников. Установщик и список изменений каждой опубликованной версии находятся в [GitHub Releases](https://github.com/ABambony/noivard-browser/releases).
 
 ## Установка
 

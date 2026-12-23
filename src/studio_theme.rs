@@ -35,6 +35,16 @@ pub(crate) fn theme_name(light: bool, wallpaper: usize) -> &'static str {
         .unwrap_or("Нейтральный")
 }
 
+// Only the three original palettes ship raster wave assets. Other palettes
+// use the procedural renderer; a saved theme must never index this table.
+pub(crate) fn wave_asset(theme: usize, style: usize) -> Option<&'static str> {
+    if style == 1 {
+        ["ice", "ember", "mono"].get(theme).copied()
+    } else {
+        None
+    }
+}
+
 pub(crate) fn for_app(a: &App) -> Palette {
     for_mode(a.prefs.v[5] == 1, a.prefs.v[6], a.private)
 }
@@ -197,6 +207,27 @@ mod tests {
             assert_eq!(theme_name(light == 1, TRICOLOR), "НАШИНСКАЯ");
         }
     }
+    #[test]
+    fn saved_wave_style_is_safe_for_every_palette() {
+        let expected = [Some("ice"), Some("ember"), Some("mono"), None, None];
+        for light in [0, 1] {
+            for theme in 0..THEME_COUNT {
+                for style in [0, 1] {
+                    let mut p = Prefs::default();
+                    p.v[5] = light;
+                    p.v[6] = theme;
+                    p.v[45] = style;
+                    let restored = Prefs::decode(&p.encode());
+                    assert_eq!(restored.v[6], theme);
+                    assert_eq!(restored.v[45], style);
+                    let asset = wave_asset(restored.v[6], restored.v[45]);
+                    assert_eq!(asset, if style == 1 { expected[theme] } else { None });
+                }
+            }
+        }
+        assert_eq!(wave_asset(usize::MAX, 1), None);
+    }
+
     #[test]
     fn optional_palette_keeps_readable_main_and_secondary_ink() {
         for light in [false, true] {

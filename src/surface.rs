@@ -124,8 +124,8 @@ pub(super) unsafe fn backdrop(
                 for c in surface.pixels() {
                     *c = crate::motion::mix(*c, base, [0.27, 0.50, 0.72][tint]);
                 }
-            } else if theme != 3 && style == 1 {
-                graphics::draw(surface.dc, ["ice", "ember", "mono"][theme], [0, 0, w, h]);
+            } else if let Some(asset) = crate::studio_theme::wave_asset(theme, style) {
+                graphics::draw(surface.dc, asset, [0, 0, w, h]);
                 for c in surface.pixels() {
                     *c = crate::motion::mix(*c, base, if light { 0.83 } else { 0.23 });
                 }
@@ -225,6 +225,37 @@ unsafe fn aurora(s: &mut Surface, theme: usize, light: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_new_theme_waves_render_without_crashing() {
+        // Go through the actual native backdrop dispatcher and DIB cache, not
+        // the SVG preview, which previously skipped this crashing branch.
+        unsafe {
+            let mut target = Surface::new(320, 180).unwrap();
+            for light in [false, true] {
+                for theme in 0..crate::studio_theme::THEME_COUNT {
+                    for style in [0, 1] {
+                        forget_wall();
+                        target.pixels().fill(0);
+                        backdrop(target.dc, [0, 0, 320, 180], theme, light, style, "", 1);
+                        let pixels = target.pixels();
+                        assert!(pixels.iter().any(|p| p & 0xffffff != 0),
+                            "empty backdrop for {theme}/{style}/{light}");
+                        if theme == crate::studio_theme::TRICOLOR && style == 1 {
+                            let first = pixels[0] & 0xffffff;
+                            assert!(pixels.iter().any(|p| p & 0xffffff != first),
+                                "tricolor waves must retain visible texture");
+                            let expected = pixels.to_vec();
+                            target.pixels().fill(0);
+                            backdrop(target.dc, [0, 0, 320, 180], theme, light, style, "", 1);
+                            assert_eq!(target.pixels(), expected.as_slice());
+                        }
+                    }
+                }
+            }
+            forget_wall();
+        }
+    }
 
     #[test]
     fn chrome_join_has_no_dark_pixels_at_native_monitor_scales() {
