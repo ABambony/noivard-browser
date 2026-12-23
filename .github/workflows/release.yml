@@ -94,7 +94,7 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or $catalog.Count -ne 1 -or $catalog[0] -cne ($test + ': test')) {
               throw "Required native regression missing from test catalog: $test"
             }
-            $result = @(cargo @argsForTest --color never)
+            $result = @(cargo @argsForTest --color never --nocapture)
             $exitCode = $LASTEXITCODE
             $result | ForEach-Object { Write-Host $_ }
             if ($exitCode -ne 0 -or @($result -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
